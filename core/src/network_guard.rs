@@ -109,9 +109,16 @@ impl Record {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayLookupContext {
-    pub blocked: bool,
+    pub status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<Inputs>,
+}
+
+impl GatewayLookupContext {
+    pub fn disabled() -> Self { Self { status: "disabled", context: None } }
+    pub fn blocked() -> Self { Self { status: "blocked", context: None } }
+    pub fn allowed(context: Option<Inputs>) -> Self { Self { status: "allowed", context } }
+    pub fn is_blocked(&self) -> bool { self.status == "blocked" }
 }
 
 pub enum TakeOverOutcome {
@@ -541,6 +548,7 @@ impl Guard {
         if inputs.login_port.is_none() || !inputs.tunnel_if.is_empty() { return Err("登录保护规则无效".into()); }
         let mut state = self.state.lock().unwrap();
         if Self::is_stale(&state, holder) { return Err("连接请求已过期".into()); }
+        crate::dns_forwarder::GatewayPermit::invalidate_all();
         self.clear_login_deadline(&mut state);
         let mut next = inputs.clone();
         next.allow_networks = state.login.on(&inputs.physical_if);
@@ -966,13 +974,13 @@ impl Guard {
     pub fn gateway_lookup_context_locked(&self) -> GatewayLookupContext {
         let s = self.state.lock().unwrap();
         if s.record.as_ref().is_some_and(|r| r.inputs.login_port.is_some() && r.inputs.tunnel_if.is_empty()) {
-            return GatewayLookupContext { blocked: true, context: None };
+            return GatewayLookupContext::blocked();
         }
         let context = s.record.as_ref().and_then(|current| {
             (s.active_own.as_deref() == Some(current.holder.as_str()) && !Self::is_stale(&s, &current.holder))
                 .then(|| current.inputs.clone())
         });
-        GatewayLookupContext { blocked: false, context }
+        GatewayLookupContext::allowed(context)
     }
 
     /// The App's networks changed while a set is held. Returns whether a
@@ -996,6 +1004,7 @@ impl Guard {
     pub fn refresh_bootstrap_dns(self:&Arc<Self>, physical: &str, servers: &[String]) -> bool {
         let mut s = self.state.lock().unwrap();
         let Some(mut current) = s.record.clone() else { return true };
+        if current.inputs.login_port.is_some() && current.inputs.tunnel_if.is_empty() { return false; }
         if current.inputs.login_port.is_some() || !(current.inputs.strict_dns || current.inputs.direct_table) { return true; }
         if s.active_own.as_deref()==Some(current.holder.as_str())&&!Self::is_stale(&s,&current.holder) {
             return current.inputs.physical_if==physical&&current.inputs.local_dns_servers==servers;

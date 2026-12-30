@@ -492,7 +492,7 @@ esac"#,
     });
     // update_held_allow_networks must return login_held = true under state.lock().
     assert!(guard.update_held_allow_networks(&["10.0.0.0/8".into()]));
-    assert!(guard.gateway_lookup_context_locked().blocked);
+    assert!(guard.gateway_lookup_context_locked().is_blocked());
     assert!(guard.is_holding_locked());
     assert!(guard.owner_lost(false), "owner_lost must report held=true under lock");
     assert_eq!(t1.join().unwrap(), Ok(()));
@@ -503,4 +503,30 @@ esac"#,
     assert!(guard.release(Some(&holder), reason::USER), "failed pfctl -F must report still_holding=true");
     std::fs::remove_file(dir.path().join("fail-unload")).unwrap();
     assert!(!guard.release(Some(&holder), reason::USER), "successful pfctl -F must report still_holding=false");
+}
+
+#[test]
+fn install_login_invalidates_existing_gateway_permits() {
+    // Regression (§144): a GatewayPermit claimed before install_login starts
+    // must become inactive as soon as install_login runs, and refresh_bootstrap_dns
+    // must reject pre-login holds so a racing lookup can never send DNS packets.
+    let dir = tempfile::tempdir().unwrap();
+    let tool = write_pfctl_stub(dir.path(), "");
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let permit = crate::dns_forwarder::GatewayPermit::claim().expect("permit claimed");
+    assert!(permit.active(), "permit starts active before pre-login block");
+    let holder = guard.new_own_holder();
+    let login = Inputs::login("en0", vec!["198.51.100.7".into()], 443);
+    assert_eq!(guard.install_login(&holder, &login), Ok(()));
+    assert!(!permit.active(), "install_login must invalidate previously claimed gateway permits");
+    assert!(crate::dns_forwarder::resolve_gateway_with(&permit, "203.0.113.1", &[], "lo0").is_empty());
+    assert!(!guard.refresh_bootstrap_dns("en0", &["192.168.1.1".into()]),
+        "refresh_bootstrap_dns must reject pre-login holds");
+    assert!(!guard.release(Some(&holder), reason::USER));
 }

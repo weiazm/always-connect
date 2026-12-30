@@ -136,18 +136,29 @@ final class NetworkGuard {
         return (held.holder, held.inputs)
     }
 
-    enum GatewayLookupContext {
+    enum GatewayLookupContext: Equatable {
         case blocked
         case allowed(Inputs?)
     }
 
-    func gatewayLookupContextLocked() -> GatewayLookupContext {
-        struct Payload: Decodable { var blocked: Bool; var context: Inputs? }
-        guard let json = Self.take(ac_gateway_lookup_context_locked()),
+    /// Decode Rust's locked gateway-lookup response. Missing JSON, decode
+    /// errors and unknown statuses fail closed (`.blocked`); only an explicit
+    /// `"disabled"` (guard not initialized) or `"allowed"` permits lookup (§144).
+    static func decodeGatewayLookupContext(_ json: String?) -> GatewayLookupContext {
+        struct Payload: Decodable { var status: String; var context: Inputs? }
+        guard let json,
               let payload = try? JSONDecoder().decode(Payload.self, from: Data(json.utf8)) else {
-            return .allowed(nil)
+            return .blocked
         }
-        return payload.blocked ? .blocked : .allowed(payload.context)
+        switch payload.status {
+        case "disabled": return .allowed(nil)
+        case "allowed": return .allowed(payload.context)
+        default: return .blocked
+        }
+    }
+
+    func gatewayLookupContextLocked() -> GatewayLookupContext {
+        Self.decodeGatewayLookupContext(Self.take(ac_gateway_lookup_context_locked()))
     }
 
     func supersedeOwnHolders() { ac_guard_supersede_own_holders() }

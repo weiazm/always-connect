@@ -6,7 +6,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 // MARK: - Upstream exchanges
 
@@ -289,8 +289,9 @@ pub fn write_framed<W: Write>(w: &mut W, message: &[u8]) -> io::Result<()> {
 /// through the root service. Never a general resolver or a system fallback.
 /// Direct/company site queries continue through the split forwarder.
 static GATEWAY_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+static GATEWAY_GENERATION: AtomicU64 = AtomicU64::new(0);
 pub(super) const MAX_GATEWAY_INFLIGHT: usize = 4;
-pub struct GatewayPermit { pub(super) deadline: Instant }
+pub struct GatewayPermit { pub(super) deadline: Instant, generation: u64 }
 impl GatewayPermit {
     pub(crate) fn claim() -> Option<Self> {
         let mut count=GATEWAY_INFLIGHT.load(Ordering::Acquire);
@@ -300,9 +301,19 @@ impl GatewayPermit {
                 Ok(_) => break, Err(actual) => count=actual,
             }
         }
-        Some(Self {deadline: Instant::now()+Duration::from_millis(2400)})
+        Some(Self {
+            deadline: Instant::now()+Duration::from_millis(2400),
+            generation: GATEWAY_GENERATION.load(Ordering::Acquire),
+        })
     }
-    pub(crate) fn active(&self) -> bool { remaining(self.deadline).is_some() }
+    /// Invalidates every in-flight gateway lookup permit when a pre-login block
+    /// is installed so a permit claimed just before the block cannot resolve (§144).
+    pub(crate) fn invalidate_all() {
+        GATEWAY_GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+    pub(crate) fn active(&self) -> bool {
+        self.generation == GATEWAY_GENERATION.load(Ordering::Acquire) && remaining(self.deadline).is_some()
+    }
 }
 impl Drop for GatewayPermit { fn drop(&mut self) { GATEWAY_INFLIGHT.fetch_sub(1,Ordering::AcqRel); } }
 pub fn resolve_gateway(host: &str, servers: &[String], physical_if: &str) -> Vec<String> {

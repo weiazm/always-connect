@@ -7263,7 +7263,7 @@ expect = [
   "8 个只读状态 XPC 仍走快照，在 4 秒慢 pfctl 期间于 0.8 秒内返回",
 ]
 refs = ["DESIGN §一百四十四"]
-notes = "2026-12-30 排查 0.7.34 提交 1a370500 的通用根因：逐处审计发现 8 个决策点在慢 pfctl 期间读旧快照会导致真实漏流量（suspend_dynamic_direct / rearm_direct_after_sync / resolveGatewayIPv4）或断网（setDropProtection(false) / take_over_held_set / reconcileProxyOnly），在 v0.7.35 上全部红灯复现；通用分离快照读与持锁决策/原子操作并加架构门禁拦截。"
+notes = "2026-12-30 排查 0.7.34 提交 1a370500 的通用根因：逐处审计发现 8 个决策点在慢 pfctl 期间读旧快照会导致真实漏流量（suspend_dynamic_direct / rearm_direct_after_sync / resolveGatewayIPv4）或断网（setDropProtection(false) / take_over_held_set / reconcileProxyOnly），在 v0.7.35 上全部红灯复现、在 v0.7.33 对照 10/10 全过；通用分离快照读与持锁决策/原子操作（含 gatewayLookupContextLocked 故障关闭解码与 install_login 作废在途 GatewayPermit），并加架构门禁拦截。"
 
 [[case]]
 id = "OBS-00"

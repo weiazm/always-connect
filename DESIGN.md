@@ -7951,14 +7951,15 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - `Guard::release -> bool`：在已持有的 `state.lock()` 退出前直接返回 `still_holding`，`finish_manual_stop` 零额外加锁、不增加断开耗时；
   - `Guard::owner_lost -> bool`：在 `state.lock()` 内返回 `s.record.is_some() || session_active`，`ownerGone` 直接据此决定是否拉起 App；
   - `Guard::update_held_allow_networks -> bool`：在 `state.lock()` 内返回是否处于 `login_port` 拦截；
-  - `Guard::gateway_lookup_context_locked`：单次 `state.lock()` 内原子判定是否处于登录拦网并读取引导上下文，`resolveGatewayIPv4` 放到 `.utility` 并发队列执行不堵 XPC 队列；
+  - `Guard::gateway_lookup_context_locked`：显式区分 `status: "disabled"`（仅闸门未初始化）、`"blocked"` 与 `"allowed"`，Swift 侧 `decodeGatewayLookupContext` 对 `nil`、解析失败和未知状态一律按 `.blocked` 故障关闭；`resolveGatewayIPv4` 先获取 `GatewayLookupLease` 再持锁检查，`install_login` 与 `login_deadline::apply_deadline_rules` 调用 `GatewayPermit::invalidate_all()` 作废所有在途租约，且 `refresh_bootstrap_dns` 在登录拦网期返回 `false`，彻底封死「检查与拿租约之间并发装登录拦截」的窗口；
   - `Guard::direct_gate_state_locked`：单次 `state.lock()` 为 `settle_gate` 同步返回 `(dynamic_direct_enabled, direct_addresses)`；
   - `HelperDaemon.setDropProtection(false)`（无引擎）：先 `supersedeOwnHolders()` 串行在途装载并作废旧登录票据，再按 `isHoldingLocked` 释放。
 - **锁顺序与无阻塞保证**：`oc_engine::Core` / `HelperSession.queue` → `NetworkGuard::state` 严格单向，`NetworkGuard` 回调均异步派发，无 AB-BA 死锁；8 个只读状态 XPC 继续全走快照，不被慢 `pfctl` 阻塞；`ManagedManager` 不再触碰 `NetworkGuard`。
 - **架构门禁（`scripts/arch-guard-check.py`）**：新增三条 `RESTRICTED` 规则，按文件与精确次数白名单锁定 Rust `*_snapshot`、`local_network_held_snapshot` 与 Swift `*Snapshot` 的全部允许位置，禁止任何决策代码新增快照读取（附单元测试 `test_decision_code_cannot_read_guard_snapshots`）。
 
 ### 144.3 验证级别
-- Rust 单测（`core/src/oc_engine/tests/session_and_policy_tests.rs`、`core/src/network_guard/tests.rs`、`core/src/split_proxy/tests.rs`）：5 条 `oc_engine` 中段装载用例修复前在 v0.7.35 上 5/5 失败红灯，修复后全部通过；另含 `decision_ops_wait_for_slow_pfctl_and_return_locked_truth`、`status_reads_do_not_wait_for_slow_pfctl`、`managed_active_tunnel_interface_comes_from_sync_on_path`。
-- Swift 整环（`scripts/session-test.sh`，登记为 `DROP-18`）：`drop-protection-off-mid-load`、`proxy-only-mid-load`、`resolve-gateway-mid-load` 修复前在 v0.7.35 上 3/3 失败红灯，修复后与 `update-allow-networks-mid-load`、`owner-gone-mid-load`、`status-reads-never-wait-for-slow-pfctl` 及全套 51 项全部通过。
-- 架构门禁与 FFI ABI 检查：`scripts/arch-guard-check.py`、`scripts/arch-guard-check-test.py`、`scripts/ffi-abi-check.py` 通过。
-- 签名虚拟机回归：全部 `DROP-*`、全部 `OWN-TUN-*` 与 `CHAOS-01` 六个种子（插电运行，结果记录于本次合并与验证回报）。
+- **v0.7.33 对照验证**：将全部 10 条中段装载用例（5 条 Rust `oc_engine` + 5 条 Swift `SessionHarness`）连同 `own-replace`（30 次）与 `own-replace-mid-load`（10 次）移植至 `v0.7.33` 对照运行，结果 **10/10 + 30/30 + 10/10 全部通过**，证实该批中段装载缺陷仅存在于 `0.7.34` 与 `0.7.35`，`0.7.33` 及更早版本不存在。
+- Rust 单测（`core/src/oc_engine/tests/session_and_policy_tests.rs`、`core/src/network_guard/tests.rs`、`core/src/split_proxy/tests.rs`）：5 条 `oc_engine` 中段装载用例修复前在 v0.7.35 上 5/5 失败红灯，修复后全部通过；另含 `decision_ops_wait_for_slow_pfctl_and_return_locked_truth`、`install_login_invalidates_existing_gateway_permits`、`status_reads_do_not_wait_for_slow_pfctl`、`managed_active_tunnel_interface_comes_from_sync_on_path`。
+- Swift 整环（`scripts/session-test.sh`，登记为 `DROP-18`）：`drop-protection-off-mid-load`、`proxy-only-mid-load`、`resolve-gateway-mid-load`（含 `decodeGatewayLookupContext` 故障关闭/disabled 分支及 `installLogin` 作废在途租约断言）修复前在 v0.7.35 上 3/3 失败红灯，修复后与 `update-allow-networks-mid-load`、`owner-gone-mid-load`、`status-reads-never-wait-for-slow-pfctl`（0.000s）及全套 51 项全部通过。
+- 架构门禁与 FFI ABI 检查：`scripts/arch-guard-check.py`、`scripts/arch-guard-check-test.py`、`scripts/ffi-abi-check.py`、`scripts/gateway-resolution-test.sh` 通过。
+- 签名虚拟机回归（发版前必要集）：全部 `DROP-*`、`OWN-TUN-*`、`EGR-*`、`DNS-*`、`IMM-*`、`RCV-*` 与 `CHAOS-01` 六个种子；发版后补跑全量虚拟机回归。

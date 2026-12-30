@@ -1242,13 +1242,14 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     }
 
     func resolveGatewayIPv4(_ host: String, withReply reply: @escaping ([String]) -> Void) {
+        // Claim the lease BEFORE checking the locked guard state: if a pre-login
+        // block installs concurrently, install_login invalidates every active
+        // lease so this lookup cannot slip through with a fresh permit (§144).
+        guard let lease = GatewayLookupLease() else { reply([]); return }
         DispatchQueue.global(qos: .utility).async {
-            guard case .allowed(let context) = NetworkGuard.shared.gatewayLookupContextLocked() else {
-                reply([]); return
-            }
-            guard let lease = GatewayLookupLease() else { reply([]); return }
             withExtendedLifetime(lease) {
-                guard ac_gateway_active(lease.handle),
+                guard case .allowed(let context) = NetworkGuard.shared.gatewayLookupContextLocked(),
+                      ac_gateway_active(lease.handle),
                       let network = PhysicalNetwork.current(on: context?.physicalIf ?? "") else { reply([]); return }
                 let servers = context?.localDNSServers ?? LocalDNS.servers(for: network.interface)
                 let csv = NetworkGuard.take(ac_resolve_gateway(lease.handle, host, servers.joined(separator: ","), network.interface)) ?? ""

@@ -162,7 +162,7 @@ pub extern "C" fn ac_gateway_system_bootstrap(held:i32)->bool {
 pub extern "C" fn ac_gateway_lookup_context_locked() -> *mut c_char {
     let value = crate::network_guard::shared()
         .map(|guard| guard.gateway_lookup_context_locked())
-        .unwrap_or(crate::network_guard::GatewayLookupContext { blocked: false, context: None });
+        .unwrap_or_else(crate::network_guard::GatewayLookupContext::disabled);
     serde_json::to_string(&value).ok().map(owned).unwrap_or(std::ptr::null_mut())
 }
 

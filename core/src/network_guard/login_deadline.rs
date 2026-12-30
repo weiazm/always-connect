@@ -243,6 +243,7 @@ impl Guard {
         holder: &str,
         inputs: &Inputs,
     ) -> Result<(), String> {
+        crate::dns_forwarder::GatewayPermit::invalidate_all();
         state.login_deadline_needs_recovery = true;
         let rules = text(false, inputs).ok_or("登录保护规则无效")?;
         state

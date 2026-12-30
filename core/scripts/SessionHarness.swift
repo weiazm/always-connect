@@ -1276,8 +1276,19 @@ struct SessionHarness {
             unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD")
             NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
         case "resolve-gateway-mid-load":
-            // HelperDaemon.swift:1242: resolveGatewayIPv4 during slow installLogin
-            // must wait for the in-flight login hold and refuse direct DNS lookup.
+            // HelperDaemon.swift:1242 & NetworkGuard.swift: decode fail-closed on
+            // nil/malformed JSON, explicit "disabled" allowed, pre-login invalidates
+            // existing gateway leases, and resolveGatewayIPv4 waits for slow installLogin.
+            check(NetworkGuard.decodeGatewayLookupContext(nil) == .blocked,
+                  "missing gateway lookup JSON must fail closed (.blocked)")
+            check(NetworkGuard.decodeGatewayLookupContext("{malformed") == .blocked,
+                  "malformed gateway lookup JSON must fail closed (.blocked)")
+            check(NetworkGuard.decodeGatewayLookupContext("{\"status\":\"unknown\"}") == .blocked,
+                  "unknown gateway lookup status must fail closed (.blocked)")
+            check(NetworkGuard.decodeGatewayLookupContext("{\"status\":\"disabled\"}") == .allowed(nil),
+                  "explicit disabled status permits gateway lookup")
+            let earlyLease = ac_gateway_claim()
+            check(earlyLease != nil && ac_gateway_active(earlyLease!), "gateway lease active before installLogin")
             setenv("FAKE_PFCTL_SLEEP_ON_LOAD", "0.6", 1)
             defer { unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD") }
             let h = NetworkGuard.shared.newOwnHolder()
@@ -1291,6 +1302,9 @@ struct SessionHarness {
             let ips: [String]? = sync { session.resolveGatewayIPv4("localhost", withReply: $0) }
             let elapsed = Date().timeIntervalSince(started)
             check(loadDone.wait(timeout: .now() + 5) == .success, "in-flight load finished")
+            check(earlyLease != nil && !ac_gateway_active(earlyLease!),
+                  "installLogin must invalidate gateway lease claimed before the block")
+            if let earlyLease { ac_gateway_free(earlyLease) }
             // On v0.7.35 it returns immediately or resolves via lease without waiting for installLogin!
             check(ips == [] && elapsed >= 0.35,
                   "resolveGatewayIPv4 must wait for in-flight login hold and return [] (ips=\(String(describing: ips)), elapsed=\(String(format: "%.3f", elapsed))s)")
