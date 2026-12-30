@@ -36,8 +36,8 @@ def own_tun_event_lines(directory)
     rescue StandardError
       nil
     ensure
-      File.unlink(req) if File.exist?(req)
-      File.unlink(reply) if File.exist?(reply)
+      FileUtils.rm_f(req)
+      FileUtils.rm_f(reply)
     end
   end
   path = File.join(directory, 'events.jsonl')

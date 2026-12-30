@@ -260,8 +260,12 @@ def case_env_04(scratch)
           { reconnected_s: connected_again(session, before) }
         end
         observed[:reconnected_s] = observed.dig(:reconnect_leak_check, :reconnected_s)
-        observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
+        # gvproxy's SECOND_ROUTER (192.168.127.253) forwards IP/HTTPS but does not
+        # serve DNS on port 53, so verify direct HTTPS recovery by IP while hotspot
+        # is active, then confirm full DNS+HTTPS recovery once back on en0.
+        observed[:disconnect] = env_verify_disconnect_restores(session, id, seq, dns_down: true)
       end
+      wait_until(12, 'Direct DNS+HTTPS did not recover after leaving hotspot') { online? }
       observed
     end
   end
