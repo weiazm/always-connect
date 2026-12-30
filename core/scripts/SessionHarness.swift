@@ -2280,6 +2280,112 @@ struct SessionHarness {
             check(info?.0 == 1, "orphan engine ended via grace disconnect (reasonCode=\(info?.0 ?? -1))")
             check(!NetworkGuard.shared.isHoldingLocked && !CLIOrchestrator.localNetworkHeldLocked(),
                   "no held state after grace expiry")
+        case "prepare-restart-refreshes-relay-and-interface":
+            // R4-B1:
+            // (1) prepareRestart must refresh stale physical interface and new relay gateway
+            //     even when preparedLogin already has the same target server.
+            // (2) startEngineInstance failing closed without preparation must publish a
+            //     non-empty detail instead of trapping the user behind blank detail.
+            let server = "vpn.example.test"
+            let target = GatewayAddress(server)!
+            check(prepareRelay(session, gateway: "198.51.100.8"), "prepared relay with backup gateway")
+            let refreshed: (String, [String])? = session.queue.sync {
+                session.preparedLogin = (target, ["198.51.100.7"], "en99", true)
+                session.prepareRestart(server: server)
+                return session.preparedLogin.map { ($0.physical, $0.gateways) }
+            }
+            check(refreshed?.0 == "en0", "prepareRestart refreshed stale physical interface (got \(refreshed?.0 ?? "nil"))")
+            check(refreshed?.1.contains("198.51.100.8") == true && refreshed?.1.contains("198.51.100.7") == true,
+                  "prepareRestart kept verified peer and added current relay gateway (got \(refreshed?.1 ?? []))")
+            // Missing preparation fails closed with a non-empty user-visible detail.
+            session.queue.sync {
+                session.requiresLoginPreparation = true
+                session.preparedLogin = nil
+            }
+            check(connect(session) == false, "unprepared protected connect rejected")
+            check(NetworkGuard.shared.isHoldingLocked, "unprepared protected connect still armed fail-closed PF")
+            check(statusDetail(session).contains("缺少已验证的登录网关地址"),
+                  "unprepared failure published non-empty detail (got '\(statusDetail(session))')")
+            check(disconnect(session), "released failure hold")
+            assertReleased(scenario)
+        case "prelogin-stops-proxy-only-and-distinguishes-pf-hold":
+            // R4-B3:
+            // (1) Starting pre-login protection stops any running proxy-only session
+            //     so it cannot stay active behind a pre-login PF block.
+            // (2) While PF holds (normal protection hold), reconcileProxyOnly reports
+            //     "网络已拦截，只开代理已暂停" rather than misreporting "本地网络恢复未确认".
+            let rules = "proxy:0:127.0.0.1:18080:http\nproxyrule:0:example.test\n"
+            check(sync { session.setDirectRuleText(rules, withReply: $0) } == true, "proxy rules set")
+            let started: (Bool, String)? = sync { reply in
+                session.setProxyOnly(true) { running, reason in reply((running, reason)) }
+            }
+            check(started?.0 == true, "proxy-only running before protected login")
+            let cutoff = DispatchTime.now() + .milliseconds(2500)
+            let prelogin: (UInt64, Bool, String)? = sync { reply in
+                session.requestProtectedLogin("vpn.example.test", candidate: "", rejected: false,
+                                              allowPreparation: false, deadline: cutoff.uptimeNanoseconds) {
+                    ticket, ok, _, notice in reply((ticket, ok, notice))
+                }
+            }
+            check(prelogin?.1 == false && NetworkGuard.shared.isHoldingLocked,
+                  "uncached protected login armed pre-login PF block")
+            let proxyStillRunning: Bool = session.queue.sync { session.proxyOnly != nil }
+            check(!proxyStillRunning, "StartLoginHolder stopped proxy-only before pre-login PF")
+            let retryProxy: (Bool, String)? = sync { reply in
+                session.setProxyOnly(true) { running, reason in reply((running, reason)) }
+            }
+            check(retryProxy?.0 == false && retryProxy?.1 == "网络已拦截，只开代理已暂停",
+                  "reconcileProxyOnly distinguishes PF hold from unconfirmed recovery (got '\(retryProxy?.1 ?? "")')")
+            check(disconnect(session), "disconnect releases pre-login PF")
+            let resumed: Bool = waitFor(3) { session.queue.sync { session.proxyOnly != nil } }
+            check(resumed, "proxy-only resumed automatically after disconnect released PF")
+            _ = sync { reply in session.setProxyOnly(false) { running, _ in reply(running) } }
+            assertReleased(scenario)
+        case "prelogin-defers-direct-prep-while-stopping":
+            // R4-B5: while a previous engine is still unwinding during 0-5 s disconnect
+            // (activeEngine == nil, stoppingEngine != nil, PF already released),
+            // requestProtectedLogin for an uncached server with allowPreparation=true
+            // must NOT grant a direct-prep ticket or hijack stopping.intent before
+            // routes/DNS finish cleaning up; it returns requestExpired so App retries.
+            setenv("FAKE_STOP_DELAY", "1.0", 1)
+            setenv("FAKE_UP_SECONDS", "60", 1)
+            defer { unsetenv("FAKE_STOP_DELAY"); unsetenv("FAKE_UP_SECONDS") }
+            try! Data().write(to: root.appendingPathComponent("current.rules"))
+            check(connect(session) == true, "initial connect accepted")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.connected.rawValue }, "initial connected")
+            check(disconnect(session), "disconnect accepted")
+            let midStop = waitFor(0.5) {
+                session.queue.sync {
+                    session.handoverState.activeEngine == nil
+                        && session.handoverState.stoppingEngine != nil
+                        && !NetworkGuard.shared.isHoldingLocked
+                }
+            }
+            check(midStop, "in disconnecting teardown with stoppingEngine != nil and PF released")
+            let cutoff = DispatchTime.now() + .milliseconds(2500)
+            let duringStop: (UInt64, Bool, String)? = sync { reply in
+                session.requestProtectedLogin("uncached.example.test", candidate: "", rejected: false,
+                                              allowPreparation: true, deadline: cutoff.uptimeNanoseconds) {
+                    ticket, ok, _, notice in reply((ticket, ok, notice))
+                }
+            }
+            check(duringStop?.0 == 0 && duringStop?.1 == false
+                  && duringStop?.2 == ProtectedLoginNotice.requestExpired
+                  && !NetworkGuard.shared.isHoldingLocked && !NetworkGuard.shared.hasPendingLoginDeadlineLocked,
+                  "R4-B5: uncached prep deferred with requestExpired while stopping (got ticket=\(duringStop?.0 ?? 99) ok=\(duringStop?.1 ?? true) notice='\(duringStop?.2 ?? "")')")
+            // Once stopping finishes cleanly, the retry gets a real direct-prep ticket!
+            check(waitFor(5) { session.isIdle }, "disconnect teardown finished cleanly")
+            let afterStop: (UInt64, Bool, String)? = sync { reply in
+                let nextCutoff = DispatchTime.now() + .milliseconds(2500)
+                session.requestProtectedLogin("uncached.example.test", candidate: "", rejected: false,
+                                              allowPreparation: true, deadline: nextCutoff.uptimeNanoseconds) {
+                    ticket, ok, _, notice in reply((ticket, ok, notice))
+                }
+            }
+            check((afterStop?.0 ?? 0) != 0 && !NetworkGuard.shared.isHoldingLocked,
+                  "R4-B5: retry after teardown obtains direct-prep ticket")
+            check(disconnect(session), "cancelled prep ticket")
+            assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")
             failures += 1

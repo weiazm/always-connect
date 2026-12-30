@@ -131,7 +131,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// The service reports an active own-connection block or a hold
     /// remaining after disconnect (DESIGN.md §20.9, §103).
     @Published var networkHeld = false {
-        didSet { updateHoldReminder() }
+        didSet {
+            if networkHeld && proxyOnlyRunning { proxyOnlyRunning = false; updateEgressMonitoring() }
+            updateHoldReminder()
+        }
     }
     /// The restore did not get an answer from the background service
     /// in 5 s (DESIGN.md §25.5, F9): the panel then offers the forced
@@ -218,7 +221,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var stateLine: String {
         if gatewayTrustFailed { return StatusLook.certificateHeadline }
         if let progress = ownLoginProgressText { return progress }
-        if state == .disconnected && panelConnectionState == .connecting { return loginProtectionNotice ?? "正在准备 Cisco 连接" }
+        if state == .disconnected && panelConnectionState == .connecting {
+            return loginProtectionNotice ?? (detail == "等待网络恢复" ? detail : "正在准备 Cisco 连接")
+        }
         switch state {
         case .disconnected:
             if localNetworkRecoveryUnconfirmed { return detail }
@@ -403,7 +408,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// manual disconnect. AwaitingApproval keeps the switch on: the
     /// user is mid-flow, not disconnected.
     var switchIsOn: Bool {
-        state != .disconnected || preparingEngine || networkHeld || loginProtectionNotice != nil || gatewayTrustFailed
+        state != .disconnected || preparingEngine || protectedLoginRetryPending
+            || networkHeld || loginProtectionNotice != nil || gatewayTrustFailed
     }
 
     /// A protected login that stopped before connecting (its notice says

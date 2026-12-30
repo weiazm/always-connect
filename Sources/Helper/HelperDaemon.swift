@@ -237,6 +237,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     var egressConfigured = false
     var lastStateCode = 0 { didSet { publishReadSnapshot() } }
     var terminalDetail: String?
+    var stoppedHoldingDetail: String?
     var lastDetail = "" { didSet { publishReadSnapshot() } }
 
     override init() {
@@ -420,6 +421,15 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     func reconcileProxyOnly() {
         let engineActive = handoverState.engineActive
         let run = ProxyOnlySession.shouldRun(wanted: proxyOnlyWanted, engineActive: engineActive)
+        if run, NetworkGuard.shared.isHoldingLocked {
+            if proxyOnly != nil {
+                stopProxyOnly(handover: false)
+                if !engineActive { ac_managed_proxy_stop_all() }
+            }
+            cancelProxyOnlyRetry()
+            proxyOnlyState = .failed("网络已拦截，只开代理已暂停")
+            return
+        }
         if run, proxyOnly == nil {
             guard !CLIOrchestrator.localNetworkHeldLocked() else {
                 cancelProxyOnlyRetry()
@@ -620,14 +630,25 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         }
     }
 
-    /// Drop protection may have come on after this login, which then never
-    /// prepared a gateway address. A protected start without one is refused
-    /// and nobody tries again (§133.3). The running tunnel has verified its
-    /// gateway: the relay's, or the one remembered when it came up.
+    /// Drop protection may have come on after this login, or the active
+    /// interface / relay gateway may have changed since the initial login.
+    /// Refresh both physical interface and verified gateways so a restart
+    /// neither binds PF to a stale interface nor rejects the current relay peer
+    /// (§133.3, R4-B1).
     func prepareRestart(server: String) {
-        guard dropProtection, let target = GatewayAddress(server), preparedLogin?.target != target,
+        guard dropProtection, let target = GatewayAddress(server),
               let physical = loginPhysicalInterface() else { return }
-        let gateways = relay.map { [$0.gatewayIp] } ?? loginAddresses(for: target)
+        var gateways: [String] = []
+        if let peer = relay?.gatewayIp, isValidIPv4(peer) { gateways.append(peer) }
+        if let existing = preparedLogin, existing.target == target {
+            for ip in existing.gateways where isValidIPv4(ip) && !gateways.contains(ip) {
+                gateways.append(ip)
+            }
+        }
+        for ip in loginAddresses(for: target) where !gateways.contains(ip) {
+            gateways.append(ip)
+        }
+        gateways = Array(gateways.prefix(8))
         if !gateways.isEmpty { preparedLogin = (target, gateways, physical, false) }
     }
 
@@ -879,9 +900,19 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         queue.async {
             guard DispatchTime.now().uptimeNanoseconds < deadline else { reply(0, false, [], ProtectedLoginNotice.requestExpired); return }
             let firewall = NetworkGuard.shared
-            let canPrepare = allowPreparation && !rejected && candidate.isEmpty && self.pendingLogin == nil
-                && self.handoverState.activeEngine == nil && !firewall.isHoldingLocked
             let target = GatewayAddress(server)
+            if allowPreparation && !rejected && candidate.isEmpty && self.pendingLogin == nil
+                && self.handoverState.activeEngine == nil && self.handoverState.stoppingEngine != nil
+                && !firewall.isHoldingLocked,
+               let target, self.savedGatewayReadiness(target) == 0 {
+                // Previous engine is still unwinding routes/DNS during 0-5 s disconnect:
+                // defer direct preparation via the normal retry budget instead of probing
+                // over stale routes or installing a dead empty-gateway block (R4-B5).
+                reply(0, false, [], ProtectedLoginNotice.requestExpired)
+                return
+            }
+            let canPrepare = allowPreparation && !rejected && candidate.isEmpty && self.pendingLogin == nil
+                && !self.handoverState.engineActive && !firewall.isHoldingLocked
             let holder = self.startLoginHolder()
             func protect(blockOnly: Bool, notice: String = ProtectedLoginNotice.noTrustedAddress) {
                 self.installProtectedLogin(target: target, holder: holder, candidate: candidate,
