@@ -21,6 +21,12 @@ rescue StandardError
   false
 end
 
+def own_tun_unlink_quietly(path)
+  File.unlink(path)
+rescue Errno::ENOENT, Errno::ESTALE
+  nil
+end
+
 def own_tun_event_lines(directory)
   if own_tun_host_gateway?(directory) && File.file?(File.join(directory, 'ready.json'))
     stem = "events-sync-#{SecureRandom.hex(8)}"
@@ -36,8 +42,8 @@ def own_tun_event_lines(directory)
     rescue StandardError
       nil
     ensure
-      File.unlink(req) if File.exist?(req)
-      File.unlink(reply) if File.exist?(reply)
+      own_tun_unlink_quietly(req)
+      own_tun_unlink_quietly(reply)
     end
   end
   path = File.join(directory, 'events.jsonl')

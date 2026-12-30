@@ -6,7 +6,7 @@ require 'socket'
 require 'timeout'
 
 PROTECTION_TARGET = '192.0.2.29'.freeze
-PROTECTION_DNS_SERVERS = %w[1.1.1.1 8.8.8.8 9.9.9.9].freeze
+PROTECTION_DNS_PROBE = '192.0.2.53'.freeze
 
 def protection_blocked(message)
   raise VMFaults::Error.new('blocked', message)
@@ -63,18 +63,24 @@ def protection_no_dns(server)
   result.exitstatus
 end
 
-def protection_dns_baseline
-  trials = []
-  PROTECTION_DNS_SERVERS.each do |server|
-    answer, error, result = Open3.capture3('/usr/bin/dig', '-4', '+time=3', '+tries=1', "@#{server}", 'example.org')
-    control = { server: server, exit: result.exitstatus, rcode: answer[/status:\s*([A-Z0-9]{1,16})\b/, 1],
-                answer_count: answer[/ANSWER:\s*(\d+)/, 1]&.to_i,
-                no_reply_reported: (answer + error).match?(/no servers could be reached|timed out/i) }
-    return control if result.success? && control[:rcode] == 'NOERROR' && control[:answer_count].to_i.positive?
-
-    trials << control
+def protection_dns_probe_capture(id, index)
+  started = protection_request(id, "dns-capture-start-#{index}", seconds: 12)
+  check(started.fetch('capture_started') == true, 'The guest DNS packet capture did not start')
+  gateway = started.fetch('gateway')
+  dns_target = started.fetch('dns_target')
+  check(dns_target == PROTECTION_DNS_PROBE, 'Unexpected guest DNS capture target')
+  begin
+    probe_result = yield dns_target
+  ensure
+    # Send a LAN control ping that PF permits even while holding, proving
+    # tcpdump was actively recording outbound traffic on en0.
+    Open3.capture3('/sbin/ping', '-c', '2', '-t', '2', gateway)
+    lifecycle_mark(id, "dns-capture-stop-#{index}.request")
   end
-  raise VMFaults::Error.new('blocked', 'No public UDP DNS control responded before the hold', dns_controls: trials)
+  capture = protection_message(id, "dns-capture-result-#{index}", seconds: 12)
+  check(capture.fetch('kernel_drops').zero?, 'Guest DNS packet capture dropped packets in the kernel')
+  check(capture.fetch('gateway_ping_packets').positive?, 'Guest DNS packet capture missed its positive LAN control')
+  [probe_result, capture]
 end
 
 def protection_app_pid
@@ -208,16 +214,27 @@ end
 def case_drop_01(scratch)
   id = 'DROP-01'
   protection_guard(scratch, id) do |address|
-    dns_control = protection_dns_baseline
+    _, before_dns = protection_dns_probe_capture(id, 0) do |server|
+      Open3.capture3('/usr/bin/dig', '-4', '+time=1', '+tries=2', "@#{server}", 'example.org')
+    end
+    check(before_dns.fetch('dns_packets').positive?, 'Direct UDP/53 probe packets did not leave the guest interface before holding')
     protection_hold
     anchor = protection_block_rules(id, 'held-0')
     https = protection_https(address)
     check(protection_curl_is_blocked(https), 'Public HTTPS did not fail at transport while holding')
-    dns = protection_no_dns(dns_control.fetch(:server))
+    dns_exit, held_dns = protection_dns_probe_capture(id, 1) do |server|
+      protection_no_dns(server)
+    end
+    check(held_dns.fetch('dns_packets').zero?, 'UDP/53 packets left the guest interface while holding')
     check(lifecycle_status.fetch(:holding) == true, 'The hold ended during the denial probes')
     recovered = protection_release(id, 0, address, 'disconnect')
+    _, after_dns = protection_dns_probe_capture(id, 2) do |server|
+      Open3.capture3('/usr/bin/dig', '-4', '+time=1', '+tries=2', "@#{server}", 'example.org')
+    end
+    check(after_dns.fetch('dns_packets').positive?, 'Direct UDP/53 probe packets did not resume leaving the guest interface after disconnect')
     { holding: true, anchor_rules: anchor.fetch('rules'), block_rules: anchor.fetch('block_rules'),
-      dns_control: dns_control, held_https_exit: https, held_dns_exit: dns, disconnect: recovered }
+      dns_before_hold: before_dns, dns_while_holding: held_dns, dns_after_disconnect: after_dns,
+      held_https_exit: https, held_dns_exit: dns_exit, disconnect: recovered }
   end
 end
 
