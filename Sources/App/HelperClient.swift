@@ -282,25 +282,22 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// App run (DESIGN.md §21.12): every read by a rebuilt, ad-hoc
     /// signed App can raise the keychain password prompt, and a drop's
     /// re-login retries would otherwise prompt again and again. Memory
-    /// only; dropped when the account is edited.
-    private let passwordLock = NSLock()
-    private var cachedPassword: (key: String, value: String)?
+    /// only; dropped when the account is edited without blocking on an
+    /// open keychain dialog (§125.19).
+    private let passwordCache = PasswordCache()
 
     func storedPassword(server: String, username: String) -> String? {
         let key = "\(username)@\(server)"
-        passwordLock.lock()
-        defer { passwordLock.unlock() }
-        if let cached = cachedPassword, cached.key == key { return cached.value }
-        return ControlPrompt.during("keychain") {
-            if let password = KeychainStore.read(server: KeychainStore.accountKey, username: username) {
-                cachedPassword = (key, password)
+        return passwordCache.load(key: key) {
+            ControlPrompt.during("keychain") {
+                if let password = KeychainStore.read(server: KeychainStore.accountKey, username: username) {
+                    return password
+                }
+                // Saved per server by an older build: move it to the account.
+                guard let password = KeychainStore.read(server: server, username: username, moveToVault: false) else { return nil }
+                _ = KeychainStore.save(server: KeychainStore.accountKey, username: username, password: password)
                 return password
             }
-            // Saved per server by an older build: move it to the account.
-            guard let password = KeychainStore.read(server: server, username: username, moveToVault: false) else { return nil }
-            _ = KeychainStore.save(server: KeychainStore.accountKey, username: username, password: password)
-            cachedPassword = (key, password)
-            return password
         }
     }
 
@@ -309,9 +306,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             SettingsLink.shared.send(certificateChanged ? "loginCertificateChanged" : "credentialsChanged")
             return
         }
-        passwordLock.lock()
-        cachedPassword = nil
-        passwordLock.unlock()
+        passwordCache.invalidate()
         onDemand.credentialsChanged()
         applyCredentialsToRunningSession(certificateChanged: certificateChanged)
     }

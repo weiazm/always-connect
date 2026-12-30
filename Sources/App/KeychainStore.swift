@@ -270,3 +270,53 @@ enum SecretVault {
         return save(all, exists)
     }
 }
+
+/// In-memory password cache shared between background `storedPassword` reads
+/// and main-thread `credentialsChanged()` invalidations (DESIGN.md §21.12, §125.19).
+/// `cacheLock` is only held for short in-memory operations (never across blocking
+/// Keychain IPC), so main-thread `credentialsChanged()` never stalls while macOS
+/// shows a keychain authorization dialog; `readLock` serializes background reads
+/// so concurrent connects never stack two dialogs; `generation` ensures a late
+/// read started before `invalidate()` never writes a stale password back.
+final class PasswordCache {
+    private let cacheLock = NSLock()
+    private let readLock = NSLock()
+    private var cached: (key: String, value: String)?
+    private var generation: UInt64 = 0
+
+    func invalidate() {
+        cacheLock.lock()
+        cached = nil
+        generation &+= 1
+        cacheLock.unlock()
+    }
+
+    func load(key: String, reader: () -> String?) -> String? {
+        cacheLock.lock()
+        if let cached, cached.key == key {
+            cacheLock.unlock()
+            return cached.value
+        }
+        cacheLock.unlock()
+
+        readLock.lock()
+        defer { readLock.unlock() }
+
+        cacheLock.lock()
+        if let cached, cached.key == key {
+            cacheLock.unlock()
+            return cached.value
+        }
+        let startGeneration = generation
+        cacheLock.unlock()
+
+        guard let value = reader() else { return nil }
+
+        cacheLock.lock()
+        if generation == startGeneration {
+            cached = (key, value)
+        }
+        cacheLock.unlock()
+        return value
+    }
+}

@@ -129,6 +129,93 @@ struct SecretVaultTest {
             legacy = [:]
             check(!KeychainStore.exists(server: account, username: "carol"), "afterwards the keychain is looked at again")
         }
+
+        // Regression (OBS-02 / §125.19): while storedPassword() is blocked on
+        // the macOS keychain authorization dialog, main-thread credentialsChanged()
+        // must NOT block on the password lock, and a late-returning stale read
+        // must NOT overwrite the cache with the pre-change secret. Concurrent
+        // storedPassword() callers still serialize into a single keychain read.
+        do {
+            let client = TestHelperClient()
+            let promptEntered = DispatchSemaphore(value: 0)
+            let promptRelease = DispatchSemaphore(value: 0)
+            var currentSecret = "old-secret"
+            var readCount = 0
+            let readCountLock = NSLock()
+            SecretVault.load = { .missing }
+            SecretVault.names = { [] }
+            SecretVault.hasLegacy = { _, _ in true }
+            SecretVault.save = { _, _ in true }
+            SecretVault.readLegacy = { _, _ in
+                let callIndex = readCountLock.withLock { readCount += 1; return readCount }
+                if callIndex == 1 {
+                    promptEntered.signal()
+                    promptRelease.wait()
+                    return "old-secret"
+                }
+                return currentSecret
+            }
+
+            var firstResult: String?
+            let firstDone = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                firstResult = client.storedPassword(server: "VPN-A", username: "carol")
+                firstDone.signal()
+            }
+            check(promptEntered.wait(timeout: .now() + 2) == .success,
+                  "storedPassword entered blocking keychain read")
+            check(ControlPrompt.waiting == "keychain",
+                  "ControlPrompt reports waiting=keychain while keychain dialog is open")
+
+            // Main-thread credentialsChanged() while dialog is open must return immediately.
+            let changedDone = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                client.credentialsChanged()
+                changedDone.signal()
+            }
+            let unblocked = changedDone.wait(timeout: .now() + 0.5) == .success
+            check(unblocked,
+                  "credentialsChanged does not block while a keychain prompt is open")
+
+            // Update password before the old keychain dialog resolves.
+            currentSecret = "new-secret"
+            promptRelease.signal()
+            check(firstDone.wait(timeout: .now() + 2) == .success && firstResult == "old-secret",
+                  "in-flight keychain read completes once dialog is dismissed")
+            if !unblocked { _ = changedDone.wait(timeout: .now() + 2) }
+            check(ControlPrompt.waiting == nil,
+                  "ControlPrompt clears waiting once keychain read returns")
+
+            // Next storedPassword must NOT serve stale "old-secret" from cache.
+            let refreshed = client.storedPassword(server: "VPN-A", username: "carol")
+            check(refreshed == "new-secret",
+                  "late keychain read from before credentialsChanged does not poison cache")
+
+            // Two concurrent storedPassword calls serialize to a single keychain prompt.
+            client.credentialsChanged()
+            readCountLock.withLock { readCount = 0 }
+            let p2Entered = DispatchSemaphore(value: 0)
+            let p2Release = DispatchSemaphore(value: 0)
+            SecretVault.readLegacy = { _, _ in
+                readCountLock.withLock { readCount += 1 }
+                p2Entered.signal()
+                p2Release.wait()
+                return "shared-secret"
+            }
+            var r1: String?, r2: String?
+            let d1 = DispatchSemaphore(value: 0), d2 = DispatchSemaphore(value: 0)
+            Thread.detachNewThread { r1 = client.storedPassword(server: "VPN-A", username: "carol"); d1.signal() }
+            check(p2Entered.wait(timeout: .now() + 2) == .success, "first concurrent reader entered keychain")
+            Thread.detachNewThread { r2 = client.storedPassword(server: "VPN-A", username: "carol"); d2.signal() }
+            Thread.sleep(forTimeInterval: 0.1)
+            check(readCountLock.withLock { readCount } == 1,
+                  "second concurrent storedPassword waits instead of prompting twice")
+            p2Release.signal()
+            check(d1.wait(timeout: .now() + 2) == .success && d2.wait(timeout: .now() + 2) == .success,
+                  "both concurrent readers complete")
+            check(r1 == "shared-secret" && r2 == "shared-secret" && readCountLock.withLock { readCount } == 1,
+                  "second concurrent reader reuses cache from first without a second keychain read")
+        }
         print("FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }
