@@ -238,17 +238,14 @@ pub(crate) fn select_ipv4_for_router(
 }
 
 /// Preferred live IPv4 on `interface`, matching `router`'s subnet when given.
+/// Sole source-IP selection entry point across the crate so `System::physical`,
+/// `pin_gateway`, `check_paths`, and `ProxyOnly` never disagree on multi-IP cards.
 pub(crate) fn interface_ipv4_for_router(
     interface: &str,
     router: Option<Ipv4Addr>,
 ) -> Option<Ipv4Addr> {
     let entries = interface_ipv4_entries(interface);
     select_ipv4_for_router(&entries, router)
-}
-
-/// Primary live IPv4 address currently assigned to `interface`.
-pub(crate) fn interface_ipv4(interface: &str) -> Option<Ipv4Addr> {
-    interface_ipv4_for_router(interface, None)
 }
 
 #[cfg(target_os = "macos")]

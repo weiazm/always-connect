@@ -9598,6 +9598,33 @@ expect = [
 refs = ["DESIGN §148.6"]
 notes = "ENV-03 实跑复现：同网换 IP 后 macOS 内核保留静态主机路由旧 rt_ifa，导致网关连接反复报 POSIXErrorCode 49 (Can't assign requested address) 且 path check 仅看路由表误报「通」；本用例覆盖同网换 IP 的其余全部运行状态"
 
+[[case]]
+id = "ENV-11"
+feature = "route-ownership"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "network-faults"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_env_11"
+timeout_sec = 280
+title = "路由器兼作本机 DNS 时同网换 IP：全程不得删改系统局域网子网路由且路由器持续可达"
+actions = ["connect", "disconnect", "status"]
+steps = [
+  "建立自建隧道并把物理网卡本机 DNS 显式指向当前路由器（192.168.127.1）",
+  "触发同网换 IP（.2 -> .12 -> .2），期间与之后高频轮询内核 IPv4 路由表（netstat -rn -f inet）核对局域网直连子网路由（192.168.127 link# en0）全程不消失",
+  "核对后台服务日志无任何删除局域网子网路由的动作、路由器 ICMP 可达、隧道 DNS 与隧道网站正常、零泄漏，且断开 5 秒内恢复直连",
+]
+expect = [
+  "stale_ifa 路径仅修复自有登记路由，绝不删除或改写系统局域网直连子网路由与系统默认路由",
+  "局域网子网路由缺失采样数为 0，路由器全程可达，VPN 自动恢复且断开后直连正常",
+]
+refs = ["DESIGN §148.6"]
+notes = "交叉审查 #1 发现：当路由器兼本机 DNS 且同网换 IP 触发 stale_ifa 时，route_health 未限制仅动自有静态路由会发出 Fix::Delete(LAN/24) 删除系统局域网子网路由导致断网；本用例在真来宾里锁定路由器兼 DNS 场景全程防回归"
+
 # ───────────────────────── C-09 时间与过期（DESIGN §148） ─────────────────────────
 
 [[case]]

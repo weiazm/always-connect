@@ -644,12 +644,32 @@ impl DirectRoutes {
                     }
                 }
                 if !moved.is_empty() {
+                    // XNU can silently keep stale `rt_ifa` after `route change -ifa`.
+                    // Recheck with one NET_RT_DUMP snapshot and fall back to delete+add
+                    // (matching `repoint_entries`) before confirming ownership.
+                    if !self.skip_routes() {
+                        let check_ifa = self.ifa_snapshot(interface);
+                        for &entry in &moved {
+                            if !self.route_ifa_healthy_with_snapshot(entry, cur_local, interface, check_ifa.as_ref()) {
+                                let _ = self.command(&["-n", "delete", kind(entry), entry]);
+                                let _ = match &cur_local_s {
+                                    Some(lip) => self.command(&["-n", "add", kind(entry), entry, gateway, "-ifa", lip]),
+                                    None => self.command(&["-n", "add", kind(entry), entry, gateway]),
+                                };
+                            }
+                        }
+                    }
                     let output = self.table();
                     let table = output.ok.then(|| Table::parse(&output.text)).flatten();
+                    let after_ifa = (!self.skip_routes()).then(|| self.ifa_snapshot(interface)).flatten();
                     for entry in moved {
                         // Acknowledged: ours from now on. An unconfirmed readback
                         // keeps the install intent until the next drift check.
-                        let confirmed = table.as_ref().is_some_and(|t| t.path(entry, gateway, interface) == RoutePath::Matches);
+                        let table_ok = self.skip_routes()
+                            || table.as_ref().is_some_and(|t| t.path(entry, gateway, interface) == RoutePath::Matches);
+                        let ifa_ok = self.skip_routes()
+                            || self.route_ifa_healthy_with_snapshot(entry, cur_local, interface, after_ifa.as_ref());
+                        let confirmed = table_ok && ifa_ok;
                         state.active.insert(entry.clone(), OwnedRoute {
                             gateway: gateway.into(), interface: iface_s.clone(), local_ip: cur_local_s.clone(),
                             owned: true, pending: (!confirmed).then(|| gateway.to_owned()),

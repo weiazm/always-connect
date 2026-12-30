@@ -28,16 +28,50 @@ impl Role {
     }
 }
 
+/// A verified owned VPN gateway host route on a physical interface.
+/// Private fields make it impossible to construct `Fix::Refresh` for system
+/// routes (`default`, kernel `link#` LAN subnets, foreign `utun`, or unowned
+/// static routes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedGatewayRoute {
+    prefix: String,
+    router: String,
+}
+
+impl OwnedGatewayRoute {
+    fn from_hop(hop: &Hop, gateways: &[Ipv4Addr], router: Option<&str>) -> Option<Self> {
+        if hop.is_default()
+            || !hop.static_gateway
+            || !crate::physical_path::is_physical(hop.interface)
+        {
+            return None;
+        }
+        let host = hop.prefix.parse::<Ipv4Addr>().ok()?;
+        if !gateways.contains(&host) {
+            return None;
+        }
+        let router = router?;
+        Some(Self {
+            prefix: hop.prefix.clone(),
+            router: router.to_owned(),
+        })
+    }
+
+    pub(crate) fn prefix(&self) -> &str { &self.prefix }
+    pub(crate) fn router(&self) -> &str { &self.router }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Fix {
-    /// Moved to the current router: the default route, a VPN gateway's host route.
+    /// Moved to the current router: a dead default route or dead VPN gateway host route (§81).
     Change { prefix: String, router: String },
     /// Same `(interface, router)` in the table, but kernel `rt_ifa` is stale or
-    /// returns `EADDRNOTAVAIL`: try in-place `-ifa` refresh, else delete + add.
-    Refresh { prefix: String, router: String },
-    /// Tracked by the journal: its own repoint moves it (DirectRoutes).
+    /// returns `EADDRNOTAVAIL`: only constructible for our owned physical VPN
+    /// gateway host route (`OwnedGatewayRoute`).
+    Refresh(OwnedGatewayRoute),
+    /// Tracked by the DirectRoutes journal: its own repoint moves it.
     Ours(String),
-    /// Anyone else's dead route: deleted, the destination falls back to a live route.
+    /// Dead static physical route on a vanished next-hop: deleted so traffic falls back.
     Delete(String),
 }
 
@@ -50,21 +84,43 @@ pub(crate) struct Check {
     pub has_unhealthy_critical: bool,
 }
 
-fn fix_for(hop: &Hop, gateways: &[Ipv4Addr], router: Option<&str>, ours: &dyn Fn(&str) -> bool, refresh: bool) -> Option<Fix> {
+fn fix_for_dead(
+    hop: &Hop,
+    attached: &[(u32, u32)],
+    gateways: &[Ipv4Addr],
+    router: Option<&str>,
+    ours: &dyn Fn(&str) -> bool,
+) -> Option<Fix> {
+    if !hop.dead(attached) {
+        return None;
+    }
     let prefix = hop.prefix.clone();
-    if ours(&prefix) { return Some(Fix::Ours(prefix)); }
+    if ours(&prefix) {
+        return Some(Fix::Ours(prefix));
+    }
     let gateway_host = prefix.parse::<Ipv4Addr>().is_ok_and(|ip| gateways.contains(&ip));
     if hop.is_default() || gateway_host {
         // Without a live router there is nothing better to point it at.
-        return router.map(|router| {
-            if refresh {
-                Fix::Refresh { prefix, router: router.to_owned() }
-            } else {
-                Fix::Change { prefix, router: router.to_owned() }
-            }
-        });
+        return router.map(|router| Fix::Change { prefix, router: router.to_owned() });
     }
     Some(Fix::Delete(prefix))
+}
+
+/// Stale source-address repairs ONLY touch routes AlwaysConnect owns and
+/// registered: our `DirectRoutes` ledger entries or our pinned physical VPN
+/// gateway host route. Kernel-managed LAN subnet routes (`link#`), system
+/// `default`, foreign `utun` routes, and unowned static routes are never
+/// deleted or mutated—we wait for the OS to update them.
+fn fix_for_stale_ifa(
+    hop: &Hop,
+    gateways: &[Ipv4Addr],
+    router: Option<&str>,
+    ours: &dyn Fn(&str) -> bool,
+) -> Option<Fix> {
+    if hop.static_gateway && crate::physical_path::is_physical(hop.interface) && ours(&hop.prefix) {
+        return Some(Fix::Ours(hop.prefix.clone()));
+    }
+    OwnedGatewayRoute::from_hop(hop, gateways, router).map(Fix::Refresh)
 }
 
 /// `router` is the current physical router, only when it is itself on an
@@ -108,13 +164,13 @@ pub(crate) fn plan_with_health(
                     dead += 1;
                     has_unhealthy_critical = true;
                     on_path.push(hop.prefix.clone());
-                    add(fix_for(&hop, &gateways, router, ours, false), &mut fixes);
+                    add(fix_for_dead(&hop, attached, &gateways, router, ours), &mut fixes);
                 }
                 Some(Some(hop)) if stale_ifa(*ip) => {
                     stale_src += 1;
                     has_unhealthy_critical = true;
                     on_path.push(hop.prefix.clone());
-                    add(fix_for(&hop, &gateways, router, ours, true), &mut fixes);
+                    add(fix_for_stale_ifa(&hop, &gateways, router, ours), &mut fixes);
                 }
                 Some(Some(_)) => live += 1,
             }
@@ -132,12 +188,12 @@ pub(crate) fn plan_with_health(
         if hop.is_default() && hop.dead(attached) {
             parts.push("默认路由挂在失效下一跳上".into());
             on_path.push(hop.prefix.clone());
-            add(fix_for(&hop, &gateways, router, ours, false), &mut fixes);
+            add(fix_for_dead(&hop, attached, &gateways, router, ours), &mut fixes);
         }
     }
     let dead = table.dead_routes(attached);
     if sweep {
-        for hop in &dead { add(fix_for(hop, &gateways, router, ours, false), &mut fixes); }
+        for hop in &dead { add(fix_for_dead(hop, attached, &gateways, router, ours), &mut fixes); }
     }
     let others = dead.iter().filter(|hop| !on_path.contains(&hop.prefix)).count();
     if others > 0 { parts.push(format!("另有 {others} 条无关的失效路由{}", if sweep { "" } else { "（未改）" })); }
@@ -346,6 +402,38 @@ mod tests {
         // The escalation also repairs the unrelated dead routes.
         let swept = plan(&table, &critical, &[HOME], Some("198.51.100.1"), &ours, true);
         assert!(swept.fixes.contains(&Fix::Delete("203.0.113.50".into())) && swept.fixes.contains(&Fix::Delete("203.0.113.60".into())));
+    }
+
+    #[test]
+    fn stale_ifa_never_deletes_or_mutates_system_lan_default_or_foreign_routes() {
+        let text = "Destination Gateway Flags Netif Expire\n\
+                    default 192.168.1.1 UGScg en0\n\
+                    192.168.1/24 link#6 UCS en0\n\
+                    198.18/16 link#12 UCS utun5\n\
+                    10/8 192.168.1.1 UGSc en0\n";
+        let table = Table::parse(text).unwrap();
+        let home = (u32::from(ip("192.168.1.0")), u32::from(ip("192.168.1.255")));
+        let critical = [
+            (Role::Dns, ip("192.168.1.1")),     // router-as-DNS via kernel LAN link# route
+            (Role::Dns, ip("198.18.0.53")),     // foreign VPN utun route
+            (Role::Proxy, ip("10.1.2.3")),      // unowned static route
+            (Role::Proxy, ip("203.0.113.20")),  // system default route
+        ];
+        let check = plan_with_health(
+            &table,
+            &critical,
+            &[home],
+            Some("192.168.1.1"),
+            &|_| false,
+            false,
+            &|_| true,
+        );
+        assert!(check.has_unhealthy_critical, "stale critical paths still flagged unhealthy");
+        assert!(
+            check.fixes.is_empty(),
+            "stale_ifa must never delete or mutate system LAN, default, or unowned routes: {:?}",
+            check.fixes
+        );
     }
 
     #[test]
