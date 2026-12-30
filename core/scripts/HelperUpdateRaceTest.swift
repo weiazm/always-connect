@@ -115,6 +115,32 @@ struct HelperUpdateRaceTest {
             check(false, "expected startNow after reset to idle")
         }
 
+        // 5. Launch async callback race (review-a #2): getStatus returned idle (0),
+        //    but by the time the callback runs, the user already started login
+        //    (preparingEngine / awaitingCertificatePermission / protectedLoginRetryPending).
+        //    Passing the live snapshot MUST defer instead of starting immediately.
+        let launchCases: [(String, HelperUpdateCoordinator.Snapshot)] = [
+            ("launch callback while preparingEngine", snap(state: 0, preparing: true)),
+            ("launch callback while pendingProtectedStart", snap(state: 0, pendingStart: true)),
+            ("launch callback while protectedLoginRetryPending", snap(state: 0, retryPending: true)),
+            ("launch callback while awaitingCertificatePermission", snap(state: 0, certPerm: true)),
+            ("launch callback while connecting", snap(state: 1)),
+        ]
+        for (label, liveSnap) in launchCases {
+            let c = HelperUpdateCoordinator()
+            var finished = false
+            let decision = c.request(snapshot: liveSnap) { _ in finished = true }
+            if case .deferWait(let gen) = decision {
+                check(c.isWaiting && !finished, "\(label): defers instead of interrupting active login")
+                let resumed = c.tryResume(snapshot: snap(state: 0))
+                check(resumed == gen && c.phase == .installing, "\(label): resumes automatically once settled")
+                for cb in c.finish(generation: gen) { cb(.success(())) }
+                check(finished && c.phase == .idle, "\(label): completes cleanly after resume")
+            } else {
+                check(false, "\(label): expected deferWait, got \(decision)")
+            }
+        }
+
         exit(failures == 0 ? 0 : 1)
     }
 }
