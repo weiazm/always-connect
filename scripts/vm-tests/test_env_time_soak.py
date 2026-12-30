@@ -106,7 +106,7 @@ puts JSON.generate({{
         for fault in ("ipv6-only", "mtu-cap", "dhcp-renew-ip", "other-vpn",
                       "system-pac", "internet-sharing", "block-udp", "timezone"):
             self.assertIn(f"'{fault}' =>", text)
-        self.assertIn("offset != 0 && offset.abs.between?(1, 7200)", text)
+        self.assertIn("offset.between?(-7200, 7200) && offset != 0", text)
         self.assertIn("mode == 'hotspot'", text)
 
 

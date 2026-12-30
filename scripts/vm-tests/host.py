@@ -58,6 +58,7 @@ import quality_system_cases
 import quality_ui_cases
 import ui_flow_cases
 import ui_settings_cases
+import no_real_mac_cases
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -86,7 +87,9 @@ SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain"
 FALLBACK_PROBE_HOST = "www.apple.com"
 HYSTERIA_VAULT_CASES = ("HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07", "PRX-25", "PRX-27", "CFG-13")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
-CSTP_KEY_CASES = OWN_TUN_CASES | connected_cases.CASES | chaos_cases.CASES | env_time_soak_cases.CSTP_CASES | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-02", "UI-04", "UI-05", "UI-07"}
+CSTP_KEY_CASES = (OWN_TUN_CASES | connected_cases.CASES | chaos_cases.CASES | env_time_soak_cases.CSTP_CASES
+                  | no_real_mac_cases.TUNNEL_CASES
+                  | {"OWN-02", "SEC-06", "CFG-12", "DNS-21", "DNS-23", "UI-02", "UI-04", "UI-05", "UI-07"})
 CSTP_GATEWAY_NAME = "vm-cstp.example"
 CSTP_SECOND_NAME = "vm-cstp-b.example"
 CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
@@ -156,6 +159,8 @@ class Guest:
         self.boot_session = None
         self.dns_fixture = None
         self.ssh_control = None
+        self.vm_process = None
+        self.vm_launch_spec = None
         self.mark_phase = lambda _phase: None
         # SHA-256 of the staged test certificate when a prepared image already trusts it.
         self.fixture_trusted = None
@@ -357,6 +362,81 @@ class Guest:
             screen = Console(connection, secret)
             screen.macro("<shift-down><shift-up><wait1s>")
             self.unlock_screen(screen)
+
+    def pause(self, seconds, *, cycles=1, awake_between=1.0):
+        """Freeze the guest VM with SIGSTOP/SIGCONT to simulate lid-close or dark wake."""
+        if self.vm_process is None or self.vm_process.poll() is not None:
+            raise RuntimeError("Cannot pause a guest whose VM process is not running")
+        seconds = float(seconds)
+        awake_between = float(awake_between)
+        if not (0.5 <= seconds <= 1800):
+            raise ValueError("pause seconds must be between 0.5 and 1800")
+        if not isinstance(cycles, int) or not (1 <= cycles <= 30):
+            raise ValueError("pause cycles must be an integer between 1 and 30")
+        if not (0.0 <= awake_between <= 60.0):
+            raise ValueError("awake_between must be between 0 and 60 seconds")
+
+        wall_before = int(self.call("/bin/date", "+%s", capture_output=True, timeout=8).stdout.strip())
+        self.close_shared_ssh()
+        started = time.monotonic()
+        for index in range(cycles):
+            os.kill(self.vm_process.pid, signal.SIGSTOP)
+            try:
+                time.sleep(seconds)
+            finally:
+                with suppress(ProcessLookupError):
+                    os.kill(self.vm_process.pid, signal.SIGCONT)
+            if index + 1 < cycles and awake_between > 0:
+                time.sleep(awake_between)
+        elapsed = round(time.monotonic() - started, 3)
+        self.connect(same_boot=True)
+        wall_after = int(self.call("/bin/date", "+%s", capture_output=True, timeout=8).stdout.strip())
+        return {
+            "cycles": cycles,
+            "pause_seconds": seconds,
+            "awake_between": awake_between,
+            "host_elapsed_seconds": elapsed,
+            "guest_wall_delta_seconds": wall_after - wall_before,
+            "same_boot": True,
+        }
+
+    def power_cut_and_reboot(self):
+        """Hard-kill the VM process (simulated power loss) and boot it again on the same network."""
+        if self.vm_process is None or self.vm_launch_spec is None:
+            raise RuntimeError("Cannot power-cut a guest without an attached VM launch spec")
+        before_boot = self.boot_session
+        self.close_shared_ssh()
+        if self.vm_process.poll() is None:
+            with suppress(ProcessLookupError):
+                os.kill(self.vm_process.pid, signal.SIGKILL)
+            self.vm_process.wait(timeout=15)
+        network = self.vm_launch_spec["network"]
+        network.reopen_frames()
+        log = Path(self.vm_launch_spec["log"])
+        if log.is_file():
+            backup = log.with_name(f"{log.stem}-before-power-cut{log.suffix}")
+            backup.write_text(log.read_text(errors="replace"))
+        cmd = [
+            *(arg for arg in self.vm_launch_spec["cmd"] if not arg.startswith("--net-fd=")),
+            *network.tart_arguments(),
+        ]
+        with log.open("w") as stream:
+            self.vm_process = subprocess.Popen(
+                cmd,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                pass_fds=(network.fd,),
+                env=self.vm_launch_spec["env"],
+            )
+        self.connect(same_boot=False)
+        if before_boot and self.boot_session == before_boot:
+            raise RuntimeError("Guest kept the same boot session UUID after a hard power cut")
+        self.login()
+        return {
+            "boot_before": before_boot,
+            "boot_after": self.boot_session,
+            "boot_changed": True,
+        }
 
     @staticmethod
     def unlock_screen(screen):
@@ -2260,18 +2340,21 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         network = usernet.UserNetwork(WORK, run / "gvproxy.log", mac)
         network.__enter__()
         step("launch the clone")
+        boot, extra = display.runner(TART, WORK)
+        launch_cmd = [boot, "run", name, "--no-graphics", "--vnc-experimental",
+                      "--no-audio", "--no-clipboard", "--no-usb-accessories",
+                      *network.tart_arguments(),
+                      f"--dir=input:{WORK / 'input'}:ro", f"--dir=output:{output}"]
+        launch_env = os.environ | extra | {"TART_HOME": str(WORK / "store")}
         with log.open("w") as stream:
             boot_started = time.monotonic()
-            boot, extra = display.runner(TART, WORK)
-            process = subprocess.Popen([boot, "run", name, "--no-graphics", "--vnc-experimental",
-                                        "--no-audio", "--no-clipboard", "--no-usb-accessories",
-                                        *network.tart_arguments(),
-                                        f"--dir=input:{WORK / 'input'}:ro", f"--dir=output:{output}"],
-                                       stdout=stream, stderr=subprocess.STDOUT, pass_fds=(network.fd,),
-                                       env=os.environ | extra | {"TART_HOME": str(WORK / "store")})
+            process = subprocess.Popen(launch_cmd, stdout=stream, stderr=subprocess.STDOUT,
+                                       pass_fds=(network.fd,), env=launch_env)
         if record_boot is not None:
             record_boot(name, None)
         guest = Guest(name, log, network.ssh_port)
+        guest.vm_process = process
+        guest.vm_launch_spec = {"cmd": launch_cmd, "env": launch_env, "network": network, "log": log}
         # Group runners mark where fixtures end and cases begin.
         guest.mark_phase = step
         step("guest SSH and identity")
@@ -2342,24 +2425,25 @@ def _clone_lifecycle(source, name, *, prepared=None, keep_stopped=False, record_
         error.add_note(f"{phase}: {detail} (runs/{name}/environment.json)")
         raise
     finally:
-        if guest is not None and guest.address and process is not None and process.poll() is None:
+        active_process = guest.vm_process if guest is not None and guest.vm_process is not None else process
+        if guest is not None and guest.address and active_process is not None and active_process.poll() is None:
             with suppress(OSError, RuntimeError, subprocess.SubprocessError):
                 info["crash_reports"] = collect_crash_reports(guest, output)
         step("stop and delete the clone")
         try:
-            if process is not None and process.poll() is None:
+            if active_process is not None and active_process.poll() is None:
                 try:
                     tart("stop", name, timeout=45)
-                    process.wait(timeout=10)
+                    active_process.wait(timeout=10)
                 except (OSError, subprocess.SubprocessError):
                     with suppress(ProcessLookupError):
-                        process.terminate()
+                        active_process.terminate()
                     try:
-                        process.wait(timeout=15)
+                        active_process.wait(timeout=15)
                     except subprocess.TimeoutExpired:
                         with suppress(ProcessLookupError):
-                            process.kill()
-                        process.wait(timeout=10)
+                            active_process.kill()
+                        active_process.wait(timeout=10)
             if network is not None:
                 network.close()
             if created and not kept:
@@ -2575,7 +2659,8 @@ def run_case(guest, output, case_id, dns_control=None):
                       (protection_cases, lifecycle_cases, startup_cases, cli_extra_cases, service_cases,
                        release_recovery_cases, sharing_cases, connected_cases, chaos_cases, env_time_soak_cases,
                        cisco_import_cases, dns_picker_cases, security_cases, proxy_input_cases,
-                       quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases)
+                       quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases,
+                       no_real_mac_cases)
                       if hasattr(module, method)), globals().get(method))
     if host_case is not None:
         attachments = ()
@@ -2783,7 +2868,8 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
             report["cases"][case["id"]]["notes"] = "No individual batch entry"
     if not pending:
         return report
-    fault_case_ids = {"DNS-17", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "PRX-14", "PUB-06", "UPD-02"}
+    fault_case_ids = {"DNS-17", "EGR-14", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "PRX-14",
+                      "PUB-06", "UPD-02", "TRJ-03", "NQ-02", "SYS-02", "LAN-03", "ROUTE-03", "SLP-03"}
     # A fresh-base case may consume the guest (uninstall, recovery), so it
     # never shares its clone with the cases after it. Smoke deliberately
     # runs on one clone and orders such cases last.
@@ -2899,7 +2985,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                                                     for case_id in selected),
                        record_boot=record_boot,
                        install_app=not (len(selected) == 1 and selected[0] in
-                                        quality_system_cases.PERFORMANCE_CASES | {"UPD-03"}))
+                                        quality_system_cases.PERFORMANCE_CASES | {"UPD-03", "UPD-05", "PERF-01"}))
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
             notes = getattr(error, "__notes__", [])
             # The worker log keeps where clone setup or teardown failed.

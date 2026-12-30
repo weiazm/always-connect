@@ -28,7 +28,7 @@ pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 PARALLEL="ffi-abi arch-guard feature-coverage test-cases test-matrix state-matrix-check vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
 login-gateway system-roots egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui display-consistency uninstall
-privileged-bundle service-swap network-fallback connection-check quit settings-transport settings-recovery persisted-files upgrade-migration update-check install-script
+privileged-bundle service-swap network-fallback sleep-wake connection-check quit settings-transport settings-recovery persisted-files upgrade-migration update-check install-script
 install-policy dns-forwarder dns-picker credential-input helper-update-race rust-notices app-notices"
 # In this order, alone: port 4444 (gateway), the engine and pf checks,
 # the dumped vpnc-script, ports 4463/4464 (relay), and the harnesses that
@@ -184,6 +184,7 @@ check_uninstall() { "$REPO/scripts/uninstall-test.sh" > "$WORK/ac-uninstall.log"
 check_privileged-bundle() { "$REPO/scripts/privileged-bundle-test.sh" && pass privileged-bundle || fail privileged-bundle; }
 check_service-swap() { "$REPO/scripts/service-swap-test.sh" > "$WORK/ac-service-swap.log" 2>&1 && pass service-swap || { fail service-swap; grep FAIL "$WORK/ac-service-swap.log" || true; }; }
 check_network-fallback() { "$REPO/scripts/network-fallback-test.sh" && pass network-fallback || fail network-fallback; }
+check_sleep-wake() { "$REPO/scripts/sleep-wake-test.sh" && pass sleep-wake || fail sleep-wake; }
 check_connection-check() { "$REPO/scripts/connection-check-test.sh" > "$WORK/ac-connection-check.log" 2>&1 && pass connection-check || { fail connection-check; grep FAIL "$WORK/ac-connection-check.log" || true; }; }
 check_quit() { "$REPO/scripts/quit-test.sh" > "$WORK/ac-quit.log" 2>&1 && pass quit || { fail quit; grep FAIL "$WORK/ac-quit.log" || true; }; }
 check_settings-transport() { "$REPO/scripts/settings-transport-test.sh" && pass settings-transport || fail settings-transport; }

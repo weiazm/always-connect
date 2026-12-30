@@ -1,10 +1,19 @@
-# Mac 实测清单（本地 agent 用）
+# Mac 实测清单（历史记录与自动化替代对照）
 
-CI 证明不了的项都在这里。每一项跑完后，把实测结论写回 DESIGN.md
-对应章节（验证级别从"需 Mac 实测"改为实测结论），不要只口头汇报。
-前置条件：可信 Mac、公司网关账号（服务器 VPN-A、Group Staff）、能收登录确认的手机、
-家里 192.168 局域网。NE 透明代理另需 Apple Developer Program 权限与签名，
-普通 TUN PoC 只需管理员授权。
+> **状态说明（2026-12-30 起归档为历史记录 + 自动化对照表）**
+>
+> 维护者明确要求（2026-12-30）：「我们没有真机给你去测试用，这种依赖真机的地方，你自己想各种办法解决，mock也好还是模拟也好，你自己闭环掉」。
+>
+> 本清单中此前已勾选的 25 项作为真实 Mac 历史实测档案保留；此前全部未勾选/部分勾选条目（191 个具名项 + 109 个子项）已按 [spec/no-real-mac.md](../spec/no-real-mac.md) 逐条结掉（功能已删除/退役/非软件项）或闭环为自动化用例（`spec/vm-tests/cases.toml` 中 `method = "real"` 与 `method = "vm-approx"` 均已归零，共 376 条自动用例），**不再等待维护者真机验证**：
+>
+> - **真实网关协议对照与行为档案**：`SIM-01`（Linux CI 真实 `ocserv` vs 模拟网关 14 项对照）、`SIM-02`（已实测网关档案 + 未知变体）、`OWN-05`、`relay-test.sh`；
+> - **来宾模拟隧道、睡眠冻结、硬断电、磁盘满、弱网与界面**：`OWN-TUN-01`～`30`、`DROP-04`/`15`、`PRX-18`、`TRJ-03`、`DNS-20`、`TDNS-03`、`EGR-14`/`19`、`HY-05`、`IMM-08`、`SPD-03`、`LAN-03`、`ROUTE-03`、`UPD-05`、`RCV-05`、`DIAG-10`、`TRF-04`、`CIMP-02`、`APR-03`、`SLP-03`、`ADD-02`、`KEY-02`、`NTF-03`、`SEC-08`、`NQ-02`、`WIZ-02`、`SYS-01`、`SYS-02`、`PERF-01`；
+> - **睡眠折叠 / Wi-Fi 替身 / 清理失败 / 托管协议**：`SIM-03`、`SIM-04`、`SIM-05`、`SIM-06`、`SGP-01`；
+> - **真实 macOS 15 / Intel / macOS 26 实装与卸载（替代 N1–N6 与 C-14）**：GitHub Actions `macos-15-e2e`（`HWR-01`）、`macos-15-intel-e2e`（`HWR-02`）、`macos-26-e2e`（`HWR-03`）。
+>
+> 下方原文保留所有历史清单编号与记录以供 `spec/vm-tests/cases.toml` `refs` 追溯，详细映射与剩余物理差别保证见 [spec/no-real-mac.md](../spec/no-real-mac.md) 与 DESIGN §149。
+
+---
 
 ## 0. 无开发者团队时的准备（DESIGN.md §20.11）
 

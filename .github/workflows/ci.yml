@@ -664,6 +664,8 @@ jobs:
         run: scripts/uninstall-test.sh
       - name: Network recovery fallback installation (stub launchctl)
         run: scripts/network-fallback-test.sh
+      - name: Sleep, dark-wake, and clock-rollback contract (SIM-04)
+        run: scripts/sleep-wake-test.sh
       - name: Quit from any caller (terminateLater from main-queue blocks)
         # Sources/App/AppQuit.swift (DESIGN.md §37): the uninstall from
         # Settings and the one-click update quit from inside main-queue
