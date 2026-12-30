@@ -732,6 +732,151 @@ struct ConnectionsUITest {
         }
         client.applyRemoteSnapshot(#"{"state":4}"#)
 
+        // Review fixes (§152.3):
+        // (1) Clicking 退出 or 恢复网络 while the pointer rests on the toolbar keeps
+        // the toolbar Y stationary, shows the full confirmation text and both
+        // buttons above the divider inside the locked panel, and never places a
+        // confirmation button under the pointer.
+        // (2) updateTrackingAreas() transitioning pointerInToolbar true -> false
+        // without mouseExited must still flush the deferred resize.
+        do {
+            var rects: [String: CGRect] = [:]
+            var actions: [String: () -> Void] = [:]
+            let livePreview = PanelPreview(
+                speed: baseTotals, quality: okVerdict,
+                onLayout: { id, rect in rects[id] = rect },
+                onActions: { actions = $0 })
+            let liveHost = PanelHostingView(rootView: PanelView(
+                manager: client, profile: Profile(), onStart: {}, onStop: {},
+                preview: livePreview)
+                .background(Color(nsColor: .windowBackgroundColor)))
+            liveHost.sizingOptions = .intrinsicContentSize
+            let liveWin = NSWindow(contentRect: normalFrame, styleMask: [.borderless], backing: .buffered, defer: false)
+            liveWin.isReleasedWhenClosed = false
+            liveWin.appearance = NSAppearance(named: .aqua)
+            liveWin.contentView = liveHost
+            defer { liveWin.close() }
+            liveHost.frame = NSRect(origin: .zero, size: normalFrame.size)
+            func settleLive() {
+                liveHost.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+                liveHost.layoutSubtreeIfNeeded()
+            }
+            settleLive()
+
+            let panelBounds = CGRect(origin: .zero, size: normalFrame.size)
+            guard let toolbarBefore = rects["toolbar"],
+                  let quitToolBefore = rects["tool.退出"],
+                  let resetToolBefore = rects["tool.恢复网络"],
+                  let tapQuit = actions["退出"],
+                  let tapReset = actions["恢复网络"],
+                  let cancelQuit = actions["取消退出"] else {
+                fail("live panel did not publish toolbar layout/actions (rects=\(Array(rects.keys)))")
+            }
+            // SwiftUI "panel" space is top-down; NSWindow mouseLocationOutsideOfEventStream is bottom-up.
+            let quitPointerPanel = CGPoint(x: quitToolBefore.midX, y: quitToolBefore.midY)
+            let resetPointerPanel = CGPoint(x: resetToolBefore.midX, y: resetToolBefore.midY)
+            var currentMouseWindow: NSPoint? = NSPoint(x: quitPointerPanel.x, y: normalFrame.height - quitPointerPanel.y)
+            liveHost.mouseLocationOverride = { currentMouseWindow }
+            var hoverExitCount = 0
+            var deferredResizedFrame: NSRect?
+            var deferred = false
+            liveHost.onToolbarHoverExit = {
+                hoverExitCount += 1
+                if deferred {
+                    deferred = false
+                    deferredResizedFrame = PanelController.nextFrame(
+                        size: liveHost.fittingSize, current: liveWin.frame, placed: true,
+                        under: icon, in: screen, pointerOverToolbar: false)
+                }
+            }
+            liveHost.updateTrackingAreas()
+            check(liveHost.pointerInToolbar && hoverExitCount == 0,
+                  "pointer on 退出 button must mark pointerInToolbar=true (pt=\(String(describing: currentMouseWindow)))")
+
+            // Click 退出 while hovered on toolbar -> window stays locked at normalFrame.
+            tapQuit()
+            settleLive()
+            check(PanelController.nextFrame(size: liveHost.fittingSize, current: liveWin.frame, placed: true,
+                                            under: icon, in: screen, pointerOverToolbar: liveHost.pointerInToolbar) == nil,
+                  "clicking 退出 while hovering toolbar must keep panel frame locked")
+            deferred = true
+            guard let toolbarAfterQuit = rects["toolbar"],
+                  let quitToolAfter = rects["tool.退出"],
+                  let resetToolAfterQuit = rects["tool.恢复网络"],
+                  let quitTextRect = rects["quit.text"],
+                  let confirmQuitRect = rects["quit.断开并退出"],
+                  let cancelQuitRect = rects["quit.取消"] else {
+                fail("quit confirmation row missing rects after clicking 退出 (rects=\(Array(rects.keys)))")
+            }
+            check(abs(toolbarAfterQuit.minY - toolbarBefore.minY) <= 0.5
+                  && abs(quitToolAfter.minY - quitToolBefore.minY) <= 0.5
+                  && abs(resetToolAfterQuit.minY - resetToolBefore.minY) <= 0.5,
+                  "clicking 退出 moved toolbar Y (before=\(toolbarBefore.minY) after=\(toolbarAfterQuit.minY))")
+            for (desc, rect) in [("quit text", quitTextRect), ("断开并退出", confirmQuitRect), ("取消", cancelQuitRect)] {
+                check(rect.width > 10 && rect.height > 10 && panelBounds.insetBy(dx: -1, dy: -1).contains(rect),
+                      "\(desc) must be fully visible inside locked panel (\(rect) vs \(panelBounds))")
+                check(rect.maxY <= toolbarAfterQuit.minY + 0.5,
+                      "\(desc) must sit above the bottom toolbar (\(rect) vs toolbar \(toolbarAfterQuit))")
+            }
+            check(!confirmQuitRect.contains(quitPointerPanel) && !cancelQuitRect.contains(quitPointerPanel),
+                  "quit confirmation buttons must not appear under pointer (\(quitPointerPanel))")
+            if let outDir = ProcessInfo.processInfo.environment["AC_UI07_RENDER_DIR"], !outDir.isEmpty {
+                try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+                liveHost.displayIfNeeded()
+                if let rep = liveHost.bitmapImageRepForCachingDisplay(in: liveHost.bounds) {
+                    liveHost.cacheDisplay(in: liveHost.bounds, to: rep)
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(to: URL(fileURLWithPath: outDir).appendingPathComponent("quit-confirm.png"))
+                    }
+                }
+            }
+
+            // Dismiss quit confirm, move pointer to 恢复网络 on toolbar, click 恢复网络 -> same invariants.
+            cancelQuit()
+            settleLive()
+            currentMouseWindow = NSPoint(x: resetPointerPanel.x, y: normalFrame.height - resetPointerPanel.y)
+            liveHost.updateTrackingAreas()
+            check(liveHost.pointerInToolbar && hoverExitCount == 0,
+                  "moving across toolbar to 恢复网络 keeps pointerInToolbar=true")
+            tapReset()
+            settleLive()
+            guard let toolbarAfterReset = rects["toolbar"],
+                  let resetToolAfter = rects["tool.恢复网络"],
+                  let quitToolAfterReset = rects["tool.退出"],
+                  let resetTextRect = rects["reset.text"],
+                  let confirmResetRect = rects["reset.恢复网络"],
+                  let cancelResetRect = rects["reset.取消"] else {
+                fail("reset confirmation row missing rects after clicking 恢复网络 (rects=\(Array(rects.keys)))")
+            }
+            check(abs(toolbarAfterReset.minY - toolbarBefore.minY) <= 0.5
+                  && abs(resetToolAfter.minY - resetToolBefore.minY) <= 0.5
+                  && abs(quitToolAfterReset.minY - quitToolBefore.minY) <= 0.5,
+                  "clicking 恢复网络 moved toolbar Y (before=\(toolbarBefore.minY) after=\(toolbarAfterReset.minY))")
+            for (desc, rect) in [("reset text", resetTextRect), ("confirm 恢复网络", confirmResetRect), ("取消", cancelResetRect)] {
+                check(rect.width > 10 && rect.height > 10 && panelBounds.insetBy(dx: -1, dy: -1).contains(rect),
+                      "\(desc) must be fully visible inside locked panel (\(rect) vs \(panelBounds))")
+                check(rect.maxY <= toolbarAfterReset.minY + 0.5,
+                      "\(desc) must sit above the bottom toolbar (\(rect) vs toolbar \(toolbarAfterReset))")
+            }
+            check(!confirmResetRect.contains(resetPointerPanel) && !cancelResetRect.contains(resetPointerPanel),
+                  "reset confirmation buttons must not appear under pointer (\(resetPointerPanel))")
+
+            // Review point (2): updateTrackingAreas() flips pointerInToolbar true -> false
+            // without mouseExited; must still fire onToolbarHoverExit and flush deferred resize.
+            currentMouseWindow = NSPoint(x: 170, y: normalFrame.height - 80)
+            liveHost.updateTrackingAreas()
+            check(!liveHost.pointerInToolbar && hoverExitCount == 1,
+                  "updateTrackingAreas true->false must fire onToolbarHoverExit once (inside=\(liveHost.pointerInToolbar) count=\(hoverExitCount))")
+            guard let flushed = deferredResizedFrame else {
+                fail("deferred resize did not run when updateTrackingAreas transitioned true->false")
+            }
+            check(flushed.height > normalFrame.height + 20,
+                  "flushed deferred resize should expand panel for confirmation row (normal=\(normalFrame.height) flushed=\(flushed.height))")
+            liveHost.updateTrackingAreas()
+            check(hoverExitCount == 1, "subsequent updateTrackingAreas while outside must not re-fire exit")
+        }
+
         if let outDir = ProcessInfo.processInfo.environment["AC_UI07_RENDER_DIR"], !outDir.isEmpty {
             try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
             func savePanel(_ name: String, _ preview: PanelPreview, height: CGFloat) {
