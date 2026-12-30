@@ -85,28 +85,51 @@ SIGN_IDENTITY="$CERT_NAME" "$ROOT/scripts/build-local.sh"
 "$ROOT/scripts/check-app-bundle.sh" "$ROOT/.local-build/AlwaysConnect.app" "$ARCH"
 lipo -archs "$ROOT/.local-build/AlwaysConnect.app/Contents/MacOS/AlwaysConnect" | grep -qw "$ARCH"
 lipo -archs "$ROOT/.local-build/AlwaysConnect.app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy" | grep -qw "$ARCH"
-echo "PASS [1/6] signed bundle built and verified for $ARCH on macOS $OS_VER"
+echo "PASS [1/7] signed bundle built and verified for $ARCH on macOS $OS_VER"
 
-# 3. Real install into /Applications and LaunchDaemon helper install.
+# 3. Negative control: manual sudo dev-helper.sh install MUST reject an ad-hoc
+#    signed App (valid signature, no leaf certificate) without installing files.
+HELPER_BIN=/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper
+OC_BIN=/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect
+PROXY_BIN="/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy"
+PLIST=/Library/LaunchDaemons/com.alwaysconnect.app.helper.plist
+FALLBACK_PLIST=/Library/LaunchDaemons/com.alwaysconnect.app.network-fallback.plist
+FALLBACK_RESET="/Library/Application Support/AlwaysConnect/network-fallback/reset-network.sh"
+
+mkdir -p "$W/AdhocApp"
+ditto "$ROOT/.local-build/AlwaysConnect.app" "$W/AdhocApp/AlwaysConnect.app"
+codesign --force --sign - --timestamp=none --identifier com.alwaysconnect.app.helper \
+    "$W/AdhocApp/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
+codesign --force --sign - --timestamp=none "$W/AdhocApp/AlwaysConnect.app"
+codesign --verify --strict "$W/AdhocApp/AlwaysConnect.app"
+if sudo "$W/AdhocApp/AlwaysConnect.app/Contents/Resources/dev-helper.sh" install \
+    "$W/AdhocApp/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper" >"$W/adhoc-install.log" 2>&1; then
+    echo "FAIL manual sudo dev-helper.sh install accepted an ad-hoc signed App!" >&2
+    cat "$W/adhoc-install.log" >&2
+    exit 1
+fi
+for absent in "$HELPER_BIN" "$PLIST" "$FALLBACK_PLIST"; do
+    [ ! -e "$absent" ] || { echo "FAIL rejected ad-hoc install left behind: $absent" >&2; exit 1; }
+done
+echo "PASS [2/7] manual sudo dev-helper.sh install rejected ad-hoc bundle with zero residue"
+
+# 4. Real manual sudo install into /Applications and LaunchDaemon helper + fallback install.
 [ ! -e /Applications/AlwaysConnect.app ] || { echo "FAIL unexpected existing /Applications/AlwaysConnect.app" >&2; exit 1; }
 sudo ditto "$ROOT/.local-build/AlwaysConnect.app" /Applications/AlwaysConnect.app
 codesign --verify --strict --deep /Applications/AlwaysConnect.app
 sudo /Applications/AlwaysConnect.app/Contents/Resources/dev-helper.sh install \
     /Applications/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper
 
-HELPER_BIN=/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper
-OC_BIN=/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect
-PROXY_BIN="/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy"
-PLIST=/Library/LaunchDaemons/com.alwaysconnect.app.helper.plist
-
 [ -x "$HELPER_BIN" ] && [ -x "$OC_BIN" ] && [ -x "$PROXY_BIN" ] && [ -f "$PLIST" ]
+[ -f "$FALLBACK_PLIST" ] && [ -x "$FALLBACK_RESET" ]
 sudo launchctl print system/com.alwaysconnect.app.helper >/dev/null
+sudo launchctl print system/com.alwaysconnect.app.network-fallback >/dev/null
 APP_HASH=$(shasum -a 256 /Applications/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper | awk '{print $1}')
 INST_HASH=$(sudo shasum -a 256 "$HELPER_BIN" | awk '{print $1}')
 [ "$APP_HASH" = "$INST_HASH" ]
 "$OC_BIN" --version | grep -qi "GnuTLS"
 "$OC_BIN" --version | grep -qi "DTLS"
-echo "PASS [2/6] real App + LaunchDaemon helper installed and matched ($ARCH)"
+echo "PASS [3/7] manual sudo App + LaunchDaemon helper + fallback installed and matched ($ARCH)"
 
 # 4. Arm independent 60s root recovery watchdog before touching routes or pf.
 sudo /bin/sh -c 'sleep 60; printf "" | /sbin/pfctl -a com.apple/300.AlwaysConnect -f - 2>/dev/null || true; printf "" | /sbin/pfctl -a com.apple/301.AlwaysConnectProxy -f - 2>/dev/null || true; /sbin/route -n delete -net 198.18.200.0/24 2>/dev/null || true' &
@@ -213,7 +236,7 @@ if printf '%s\n' "$COOKIE" | "$OC_BIN" --non-inter --cookie-on-stdin \
     exit 1
 fi
 grep -q "401" "$W/reuse.log"
-echo "PASS [3/6] real utun CSTP tunnel ($TUNDEV), ICMP/DNS data plane, and sign-off cleanup"
+echo "PASS [4/7] real utun CSTP tunnel ($TUNDEV), ICMP/DNS data plane, and sign-off cleanup"
 
 # 6. Real pf rules validation, UID DNS barrier, loopback split-set, scoped block + recover.
 RULES=$(sudo -n /sbin/pfctl -s rules)
@@ -260,7 +283,7 @@ if [ -n "$PF_TOKEN" ]; then
     sudo /sbin/pfctl -X "$PF_TOKEN" >/dev/null 2>&1 || true
     PF_TOKEN=""
 fi
-echo "PASS [4/6] real pf rules, UID DNS barrier, loopback keep-alive, scoped block and recover"
+echo "PASS [5/7] real pf rules, UID DNS barrier, loopback keep-alive, scoped block and recover"
 
 # 7. Real installed proxy-engine through real utun (including nobody privilege drop).
 PROXY_ENGINE_STRICT_GO=1 PROXY_ENGINE_BUILD_TEST_SERVER="$W/proxy-test-server" \
@@ -270,18 +293,22 @@ sudo GITHUB_ACTIONS=true \
     AC_PROXY_ENGINE_BIN="$PROXY_BIN" \
     AC_PROXY_TEST_SERVER="$W/proxy-test-server" \
     "$ROOT/scripts/proxy-redirect-test.sh" "$ROOT/core/target/debug/examples/proxy-only-check"
-echo "PASS [5/6] installed proxy-engine real utun + exit protection ($ARCH)"
+echo "PASS [6/7] installed proxy-engine real utun + exit protection ($ARCH)"
 
 # 8. Clean uninstall and zero-residue verification.
 /Applications/AlwaysConnect.app/Contents/Resources/uninstall.sh --dry-run | grep -q "AlwaysConnect"
 sudo /bin/bash /Applications/AlwaysConnect.app/Contents/Resources/uninstall.sh
 for gone in /Applications/AlwaysConnect.app "$HELPER_BIN" /Library/PrivilegedHelperTools/AlwaysConnect-openconnect \
-            "/Library/Application Support/AlwaysConnect-proxy-engine" "$PLIST"; do
+            "/Library/Application Support/AlwaysConnect-proxy-engine" "$PLIST" "$FALLBACK_PLIST" "$FALLBACK_RESET"; do
     [ ! -e "$gone" ] || { echo "FAIL uninstall left behind: $gone" >&2; exit 1; }
 done
 if sudo launchctl print system/com.alwaysconnect.app.helper >/dev/null 2>&1; then
     echo "FAIL LaunchDaemon still loaded after uninstall" >&2
     exit 1
 fi
+if sudo launchctl print system/com.alwaysconnect.app.network-fallback >/dev/null 2>&1; then
+    echo "FAIL network-fallback LaunchDaemon still loaded after uninstall" >&2
+    exit 1
+fi
 [ -z "$(sudo /sbin/pfctl -a com.apple/300.AlwaysConnect -sr 2>/dev/null)" ]
-echo "PASS [6/6] clean uninstall verified with zero residue on macOS $OS_VER ($ARCH)"
+echo "PASS [7/7] clean uninstall verified with zero residue on macOS $OS_VER ($ARCH)"
