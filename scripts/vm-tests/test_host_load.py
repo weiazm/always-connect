@@ -105,6 +105,52 @@ class HostLoadTests(unittest.TestCase):
         self.assertEqual(final_status2, "pass")
         self.assertIsNone(env_reason2)
 
+    def test_host_sleep_clock_jump_detected_and_deferred_to_tail(self):
+        t0 = datetime(2026, 12, 30, 13, 30, 0, tzinfo=timezone.utc)
+        wall = [t0]
+        mono = [100.0]
+        calm = {"load1": 4.0, "swap_total_mb": 4096.0, "swap_used_mb": 1000.0, "swap_free_mb": 3096.0, "swap_used_pct": 24.4}
+        monitor = host_load.HostLoadMonitor(
+            probe=lambda: dict(calm),
+            now_fn=lambda: wall[0],
+            mono_fn=lambda: mono[0],
+            sleep_jump_seconds=15.0,
+        )
+        monitor.sample_now()
+        # Simulate Mac lid-close sleep: wall clock advances 40 min, monotonic clock advances 5 s.
+        wall[0] = t0 + timedelta(minutes=40)
+        mono[0] = 105.0
+        monitor.sample_now()
+        snap = monitor.snapshot()
+        self.assertEqual(snap["sleep_event_count"], 1)
+        self.assertGreater(snap["sleep_events"][0]["jump_seconds"], 2300.0)
+
+        attempt = {
+            "clone": "c1",
+            "status": "fail",
+            "notes": "SSH connection closed during lid close",
+            "started_at": (t0 + timedelta(seconds=10)).isoformat(),
+            "ended_at": wall[0].isoformat(),
+        }
+        ev = monitor.classify_sleep_failure(attempt, attempt["started_at"], attempt["ended_at"])
+        self.assertIsNotNone(ev)
+        annotated = host_load.annotate_host_sleep(attempt, ev)
+        self.assertEqual(annotated["env_reason"], host_load.HOST_SLEEP_LABEL)
+        self.assertTrue(annotated["host_sleep"])
+
+        action, final_status, _, env_reason = host_connectivity.decide_outcome([annotated])
+        self.assertEqual(action, "defer_host_sleep")
+        self.assertIsNone(final_status)
+        self.assertEqual(env_reason, host_load.HOST_SLEEP_LABEL)
+
+        action2, final_status2, _, env_reason2 = host_connectivity.decide_outcome([
+            annotated,
+            {"clone": "c2", "status": "pass"},
+        ])
+        self.assertEqual(action2, "final")
+        self.assertEqual(final_status2, "pass")
+        self.assertIsNone(env_reason2)
+
 
 if __name__ == "__main__":
     unittest.main()

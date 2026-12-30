@@ -109,31 +109,36 @@ TEST_ENV_MARKER_MAGIC = "alwaysconnect-test-env-v1\n"
 @contextmanager
 def test_env_marker(guest):
     """Create the root-owned test-env marker only for VM fixture update cases (DESIGN §149)."""
-    script = (
-        "import os, tempfile\n"
-        "target = %r\n"
-        "parent = os.path.dirname(target)\n"
-        "fd, tmp = tempfile.mkstemp(prefix='.ac-test-env-', dir=parent)\n"
-        "try:\n"
-        "    os.write(fd, %r)\n"
-        "    os.fsync(fd)\n"
-        "    os.close(fd)\n"
-        "    os.chown(tmp, 0, 0)\n"
-        "    os.chmod(tmp, 0o644)\n"
-        "    os.replace(tmp, target)\n"
-        "except Exception:\n"
-        "    try:\n"
-        "        os.unlink(tmp)\n"
-        "    except OSError:\n"
-        "        pass\n"
-        "    raise\n"
-    ) % (TEST_ENV_MARKER_PATH, TEST_ENV_MARKER_MAGIC.encode("ascii"))
-    guest.root("/usr/bin/python3", "-I", "-c", script)
+    depth = getattr(guest, "_test_env_marker_depth", 0)
+    guest._test_env_marker_depth = depth + 1
+    if depth == 0:
+        script = (
+            "import os, tempfile\n"
+            "target = %r\n"
+            "parent = os.path.dirname(target)\n"
+            "fd, tmp = tempfile.mkstemp(prefix='.ac-test-env-', dir=parent)\n"
+            "try:\n"
+            "    os.write(fd, %r)\n"
+            "    os.fsync(fd)\n"
+            "    os.close(fd)\n"
+            "    os.chown(tmp, 0, 0)\n"
+            "    os.chmod(tmp, 0o644)\n"
+            "    os.replace(tmp, target)\n"
+            "except Exception:\n"
+            "    try:\n"
+            "        os.unlink(tmp)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "    raise\n"
+        ) % (TEST_ENV_MARKER_PATH, TEST_ENV_MARKER_MAGIC.encode("ascii"))
+        guest.root("/usr/bin/python3", "-I", "-c", script)
     try:
         yield
     finally:
-        with suppress(RuntimeError, OSError, subprocess.SubprocessError):
-            guest.root("/bin/rm", "-f", TEST_ENV_MARKER_PATH)
+        guest._test_env_marker_depth = max(0, getattr(guest, "_test_env_marker_depth", 1) - 1)
+        if guest._test_env_marker_depth == 0:
+            with suppress(RuntimeError, OSError, subprocess.SubprocessError):
+                guest.root("/bin/rm", "-f", TEST_ENV_MARKER_PATH)
 
 
 class GuestNetworkUnavailable(RuntimeError):
@@ -1170,19 +1175,6 @@ def test_dns(guest, *, product_probe=False, control_dir=None, cstp_gateway=None,
             guest._dns_fixture_target = None
             guest._dns_fixture_depth = 0
             guest.root("/usr/sbin/networksetup", "-setdnsservers", service, *(original or ["Empty"]))
-            # Wait briefly for configd/mDNSResponder to settle restored unicast DNS
-            # (critical after link-down/DHCP cases like DROP-06 before reuse_gate verifies).
-            def dns_restored():
-                try:
-                    out = guest.call("/usr/sbin/scutil", "--dns", capture_output=True, timeout=6).stdout
-                    if not original and f"nameserver[0] : {address}" in out:
-                        return False
-                    return "nameserver[0]" in out
-                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                    return False
-
-            with suppress(RuntimeError):
-                await_condition(10, "Guest DNS did not settle after test_dns teardown", dns_restored)
 
             def dns_restored():
                 try:
@@ -1208,6 +1200,26 @@ def ensure_test_dns_active(guest, *, only_if_nested=True):
     """
     if only_if_nested and getattr(guest, "_dns_fixture_depth", 0) <= 1:
         return
+    target = getattr(guest, "_dns_fixture_target", None)
+    if not target or not getattr(guest, "dns_fixture", None):
+        return
+    service, address = target
+    guest.root("/usr/sbin/networksetup", "-setdnsservers", service, address)
+
+    def resolver_ready():
+        try:
+            received = guest.call("/usr/bin/dscacheutil", "-q", "host", "-a", "name", "example.com",
+                                  capture_output=True, timeout=6).stdout
+            return "ip_address: 203.0.113.32" in received
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return False
+
+    with suppress(RuntimeError):
+        await_condition(12, "Guest resolver did not re-adopt test_dns after link-down", resolver_ready)
+
+
+def ensure_test_dns_active(guest):
+    """Re-apply the active test_dns server on en0 after a link-down/DHCP fault."""
     target = getattr(guest, "_dns_fixture_target", None)
     if not target or not getattr(guest, "dns_fixture", None):
         return
@@ -2475,8 +2487,8 @@ def ui_test(guest, output, *, diagnostics_only=False):
 
 
 def case_diag_11(guest, output):
-    # The UI preferences, privacy marker and permission prompt stay in this case's clone.
-    return ui_test(guest, output, diagnostics_only=True)
+    with lifecycle_cases._saved_guest_config(guest):
+        return ui_test(guest, output, diagnostics_only=True)
 
 
 def clone_mac(name):
@@ -2863,7 +2875,8 @@ def run_case(guest, output, case_id, dns_control=None):
                         (case_dir / "quality-ui.png").write_bytes(screen.screenshot())
 
         try:
-            observed = host_case(guest, case_dir)
+            with (test_env_marker(guest) if case_id in GRAPHICAL_UPDATE_CASES else nullcontext()):
+                observed = host_case(guest, case_dir)
         except RuntimeError as error:
             capture_quality_failure()
             unsettled = (case_dir / "heartbeat").is_file() and not (case_dir / "exit-code").is_file()
@@ -2902,13 +2915,11 @@ def run_case(guest, output, case_id, dns_control=None):
                           if case_id in ("DIAG-01", "DIAG-05", "DIAG-12", "OBS-01") or case_id in OWN_TUN_CASES
                           else None)
     with ExitStack() as cleanup:
+        if case_id in GRAPHICAL_UPDATE_CASES:
+            cleanup.enter_context(test_env_marker(guest))
         if case_id in ("OBS-02", "OBS-06", "OBS-07", "OBS-09"):
             try:
-                lifecycle_cases._seed_hold_account(guest)
-                cleanup.callback(
-                    guest.graphical_call, "/bin/sh", "-c",
-                    '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vm-fixture@account >/dev/null 2>&1 || true',
-                )
+                cleanup.enter_context(lifecycle_cases._seeded_hold_account(guest))
                 if case_id in ("OBS-02", "OBS-07"):
                     # A protected login needs a gateway address it has seen before.
                     startup_cases.seed_gateway_cache(guest, "192.0.2.29")
@@ -3152,9 +3163,13 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                         if outage is not None:
                             attempt = host_connectivity.annotate_host_offline(attempt, outage)
                         elif load_mon is not None:
-                            spike = load_mon.classify_timeout_failure(attempt, started, ended)
-                            if spike is not None:
-                                attempt = host_load.annotate_host_busy(attempt, spike)
+                            sleep_ev = load_mon.classify_sleep_failure(attempt, started, ended)
+                            if sleep_ev is not None:
+                                attempt = host_load.annotate_host_sleep(attempt, sleep_ev)
+                            else:
+                                spike = load_mon.classify_timeout_failure(attempt, started, ended)
+                                if spike is not None:
+                                    attempt = host_load.annotate_host_busy(attempt, spike)
                     item["attempts"].append(attempt)
                     action, final_status, notes, env_reason = host_connectivity.decide_outcome(item["attempts"])
                     if action in ("retry_host_offline", "retry_product"):
@@ -3162,9 +3177,12 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                         item["status"] = "blocked" if action == "retry_host_offline" else evidence["status"]
                         if notes is not None:
                             item["notes"] = notes
-                    elif action == "defer_host_busy":
+                    elif action in ("defer_host_busy", "defer_host_sleep"):
                         if load_mon is not None:
-                            load_mon.record_busy_rerun(case_id)
+                            if action == "defer_host_sleep":
+                                load_mon.record_sleep_rerun(case_id)
+                            else:
+                                load_mon.record_busy_rerun(case_id)
                         retry_needed.pop(case_id, None)
                         if defer_busy is not None:
                             item["status"] = "not-run"

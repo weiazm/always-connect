@@ -194,12 +194,19 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None, defer
                 attempt = host_connectivity.annotate_host_offline(attempt, outage)
             else:
                 load_mon = host_load.active()
-                spike = (
-                    load_mon.classify_timeout_failure(attempt, evidence.get("started_at"), evidence.get("ended_at"))
+                sleep_ev = (
+                    load_mon.classify_sleep_failure(attempt, evidence.get("started_at"), evidence.get("ended_at"))
                     if load_mon is not None else None
                 )
-                if spike is not None:
-                    attempt = host_load.annotate_host_busy(attempt, spike)
+                if sleep_ev is not None:
+                    attempt = host_load.annotate_host_sleep(attempt, sleep_ev)
+                else:
+                    spike = (
+                        load_mon.classify_timeout_failure(attempt, evidence.get("started_at"), evidence.get("ended_at"))
+                        if load_mon is not None else None
+                    )
+                    if spike is not None:
+                        attempt = host_load.annotate_host_busy(attempt, spike)
         item["attempts"].append(attempt)
         if evidence.get("dirty_cleanup"):
             # Do not hide a dirty guest behind clone swapping or retry:
@@ -214,10 +221,13 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None, defer
         action, final_status, notes, env_reason = host_connectivity.decide_outcome(item["attempts"])
         if action == "retry_host_offline":
             retry.append((row, True))
-        elif action == "defer_host_busy":
+        elif action in ("defer_host_busy", "defer_host_sleep"):
             load_mon = host_load.active()
             if load_mon is not None:
-                load_mon.record_busy_rerun(case_id)
+                if action == "defer_host_sleep":
+                    load_mon.record_sleep_rerun(case_id)
+                else:
+                    load_mon.record_busy_rerun(case_id)
             if defer_busy is not None:
                 item["status"] = "not-run"
                 item["notes"] = notes

@@ -21,6 +21,7 @@ import time
 
 
 HOST_BUSY_LABEL = "宿主机繁忙"
+HOST_SLEEP_LABEL = "宿主机睡眠"
 DEFAULT_MAX_LOAD1 = 24.0
 DEFAULT_MAX_SWAP_PCT = 90.0
 DEFAULT_MIN_SWAP_FREE_MB = 512.0
@@ -31,7 +32,10 @@ DEFAULT_MAX_WAIT_SECONDS = 600.0
 DEFAULT_POLL_INTERVAL = 10.0
 DEFAULT_SAMPLE_INTERVAL = 5.0
 SPIKE_MARGIN_SECONDS = 15.0
+DEFAULT_SLEEP_JUMP_SECONDS = 15.0
+SLEEP_MARGIN_SECONDS = 30.0
 MAX_HOST_BUSY_RERUNS = 1
+MAX_HOST_SLEEP_RERUNS = 1
 FAILURE_STATUSES = frozenset(("fail", "blocked", "inject-failed"))
 
 _SWAP_FIELD = re.compile(r"\b(total|used|free)\s*=\s*([0-9]+(?:\.[0-9]+)?)([KMGTP]?)", re.I)
@@ -175,8 +179,23 @@ def annotate_host_busy(attempt, spike):
     return annotated
 
 
+def annotate_host_sleep(attempt, event):
+    """Mark a failed attempt as overlapping a host sleep/wake event."""
+    annotated = dict(attempt)
+    annotated["env_reason"] = HOST_SLEEP_LABEL
+    annotated["host_sleep"] = True
+    annotated["host_sleep_event"] = dict(event)
+    original = (annotated.get("notes") or "").strip()
+    detail = f"时钟跳变 {event['jump_seconds']:.1f}s"
+    if original and not original.startswith(HOST_SLEEP_LABEL):
+        annotated["notes"] = f"{HOST_SLEEP_LABEL}（{detail}；原失败信息：{original}）"
+    elif not original:
+        annotated["notes"] = f"{HOST_SLEEP_LABEL}（{detail}）"
+    return annotated
+
+
 class HostLoadMonitor:
-    """Background read-only host load & swap monitor with pre-case throttling."""
+    """Background read-only host load, swap & sleep monitor with pre-case throttling."""
 
     def __init__(
         self,
@@ -192,7 +211,10 @@ class HostLoadMonitor:
         poll_interval=DEFAULT_POLL_INTERVAL,
         sample_interval=DEFAULT_SAMPLE_INTERVAL,
         margin_seconds=SPIKE_MARGIN_SECONDS,
+        sleep_jump_seconds=DEFAULT_SLEEP_JUMP_SECONDS,
+        sleep_margin_seconds=SLEEP_MARGIN_SECONDS,
         now_fn=_utc_now,
+        mono_fn=time.monotonic,
         sleep_fn=None,
     ):
         self._probe = probe
@@ -206,7 +228,10 @@ class HostLoadMonitor:
         self.poll_interval = float(poll_interval)
         self.sample_interval = float(sample_interval)
         self.margin_seconds = float(margin_seconds)
+        self.sleep_jump_seconds = float(sleep_jump_seconds)
+        self.sleep_margin_seconds = float(sleep_margin_seconds)
         self._now = now_fn
+        self._mono = mono_fn
         self._sleep = sleep_fn
         self._lock = Lock()
         self._stop = Event()
@@ -219,6 +244,10 @@ class HostLoadMonitor:
         self._total_wait_seconds = 0.0
         self._waits = []
         self._busy_reruns = []
+        self._sleep_events = []
+        self._sleep_reruns = []
+        self._last_wall = None
+        self._last_mono = None
 
     def is_busy(self, sample):
         if sample.get("load1", 0.0) >= self.max_load1:
@@ -276,6 +305,7 @@ class HostLoadMonitor:
         except Exception:
             raw = {"load1": 0.0, "swap_total_mb": 0.0, "swap_used_mb": 0.0, "swap_free_mb": 0.0, "swap_used_pct": 0.0}
         stamp = self._now()
+        mono = float(self._mono())
         entry = {
             "at": _iso(stamp),
             "ts": stamp.timestamp(),
@@ -286,6 +316,21 @@ class HostLoadMonitor:
             "swap_used_pct": round(float(raw.get("swap_used_pct", 0.0)), 1),
         }
         with self._lock:
+            if self._last_wall is not None and self._last_mono is not None:
+                wall_delta = stamp.timestamp() - self._last_wall.timestamp()
+                mono_delta = max(0.0, mono - self._last_mono)
+                jump = wall_delta - mono_delta
+                if jump >= self.sleep_jump_seconds:
+                    self._sleep_events.append({
+                        "started_at": _iso(self._last_wall),
+                        "ended_at": _iso(stamp),
+                        "jump_seconds": round(jump, 1),
+                        "source": "clock_jump",
+                    })
+                    if len(self._sleep_events) > 100:
+                        self._sleep_events = self._sleep_events[-100:]
+            self._last_wall = stamp
+            self._last_mono = mono
             self._checks += 1
             if self.is_busy(entry):
                 self._busy_samples += 1
@@ -369,6 +414,36 @@ class HostLoadMonitor:
             "samples": len(spiking),
         }
 
+    def sleep_during(self, started_at, ended_at, *, margin_seconds=None):
+        """Return matching host sleep event if [started_at, ended_at] overlapped a sleep."""
+        margin = self.sleep_margin_seconds if margin_seconds is None else float(margin_seconds)
+        start_dt = _parse_iso(started_at)
+        end_dt = _parse_iso(ended_at) or start_dt
+        if start_dt is None or end_dt is None:
+            return None
+        if end_dt < start_dt:
+            start_dt, end_dt = end_dt, start_dt
+        win_start = start_dt.timestamp() - margin
+        win_end = end_dt.timestamp() + margin
+        with self._lock:
+            for event in reversed(self._sleep_events):
+                ev_start = _parse_iso(event["started_at"])
+                ev_end = _parse_iso(event["ended_at"])
+                if ev_start is None or ev_end is None:
+                    continue
+                if ev_start.timestamp() <= win_end and ev_end.timestamp() >= win_start:
+                    return dict(event)
+        return None
+
+    def classify_sleep_failure(self, attempt, started_at, ended_at):
+        """Classify any non-dirty failure overlapping a detected host sleep event."""
+        if not isinstance(attempt, dict) or attempt.get("dirty_cleanup"):
+            return None
+        if attempt.get("status") not in FAILURE_STATUSES:
+            return None
+        self.sample_now()
+        return self.sleep_during(started_at, ended_at)
+
     def classify_timeout_failure(self, attempt, started_at, ended_at):
         """Classify a timeout failure as host-busy if host load/swap spiked during execution."""
         if not is_timeout_failure(attempt):
@@ -380,6 +455,11 @@ class HostLoadMonitor:
         with self._lock:
             if case_id not in self._busy_reruns:
                 self._busy_reruns.append(case_id)
+
+    def record_sleep_rerun(self, case_id):
+        with self._lock:
+            if case_id not in self._sleep_reruns:
+                self._sleep_reruns.append(case_id)
 
     def snapshot(self):
         with self._lock:
@@ -396,5 +476,8 @@ class HostLoadMonitor:
                 "total_wait_seconds": self._total_wait_seconds,
                 "wait_count": len(self._waits),
                 "host_busy_rerun_ids": list(self._busy_reruns),
+                "host_sleep_rerun_ids": list(self._sleep_reruns),
+                "sleep_event_count": len(self._sleep_events),
+                "sleep_events": list(self._sleep_events[-20:]),
                 "waits": list(self._waits[-50:]),
             }
