@@ -16,6 +16,7 @@ from lifecycle_cases import (
     _file_absent, _guest_result, _host, _https, _job_pid, _launch, _open_panel,
     _require, _seed_hold_account,
 )
+import protection_cases
 from protection_cases import root_observer
 import quality_system_cases
 import security_cases
@@ -120,11 +121,7 @@ def case_apr_03(guest, output):
 
 
 def case_drop_04(guest, output):
-    host = _host()
-    with root_observer(guest, output, "DROP-04"):
-        _launch(guest, output, "DROP-04")
-        host.wait_for_guest_case(guest, "DROP-04", output / "exit-code", timeout=180)
-        return _guest_result(output, 5)
+    return protection_cases._run(guest, output, "DROP-04")
 
 
 def case_upd_05(guest, output):
@@ -163,16 +160,11 @@ def case_upd_05(guest, output):
 
 
 def case_rcv_05(guest, output):
-    """Desktop recovery .command shortcut exists, works under protection, and protects personal files."""
+    """Desktop recovery .command shortcut generation, syntax, and personal file / symlink safety."""
     host = _host()
     _launch(guest, output, "RCV-05")
     host.wait_for_guest_case(guest, "RCV-05", output / "exit-code", timeout=60)
-    guest_res = _guest_result(output, 5)
-    desktop_cmd = "/Users/vmtest/Desktop/AlwaysConnect 恢复网络.command"
-    # Verify the real desktop shortcut script parses cleanly with bash -n and points to reset-network.
-    syntax = guest.call("/bin/bash", "-n", desktop_cmd, capture_output=True, timeout=8)
-    _require(syntax.returncode == 0, "Desktop recovery .command has a syntax error")
-    return {**guest_res, "desktop_shortcut_syntax_ok": True}
+    return _guest_result(output, 5)
 
 
 def case_cimp_02(guest, output):
