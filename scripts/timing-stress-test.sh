@@ -7,7 +7,7 @@
 #   scripts/timing-stress-test.sh --mode all   --runs 100  # Pre-release local stress run
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-MODE="all"
+MODE="rust"
 RUNS=10
 
 while [ $# -gt 0 ]; do

@@ -7984,9 +7984,10 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   4. `[persisted_files]`：Rust 与 Swift 生产代码读写的落盘文件（当前 36 项）；
   5. `[system_notifications]`：`NSWorkspace` / `NotificationCenter` / `SCDynamicStore` / `NWPathMonitor` / `IOKit` / `PF_SYSTEM` / 信号处理订阅（当前 21 项）；
   6. `[cli_actions]`：`docs/cli-actions.txt` 全部命令行动作（当前 41 项）。
-- **状态 × 事件表（`[state_event_matrix]`）**：12 个连接状态 × 24 个核心事件（288 格），要求与顶层 `states` / `events` 完全对齐无空格。
-- **校验规则**：每格须为 `spec/vm-tests/cases.toml` 中已存在的非空不重复用例 ID 数组、`不适用：<具体理由>`（不少于 8 个有效字符且命中笼统废话黑名单即拒）或过渡期的 `待补：<负责批次>...`（`allow_todo = false` 或 `--strict` 时一律报错）；代码新增未登记、代码已删仍残留登记均报错。
-- **接入与验证级别**：已接入 `.github/workflows/ci.yml` 的 `checks` job 与 `scripts/local-checks.sh` 的 `PARALLEL` 列表；离线正反例测试 `scripts/test-matrix-check-test.py`（15 条）与仓库本体校验通过（当前登记总计 484 项：已对应 347、待补 108、不适用 29）。
+- **状态 × 事件表（唯一数据源）**：统一指向乙批的 `spec/test-matrix-c04.toml`（12 状态 × 67 入口 = 804 格），不重复维护两份；当该文件在仓库中存在时，`scripts/test-matrix-check.py` 一并校验 12 状态、全部 `oc_engine::Event` 变体、引用存在性与不适用理由。
+- **「已对应」门槛与校验规则**：用例必须实际执行到该入口并检查 V1～V8 中至少一条结果；每格须为 `spec/vm-tests/cases.toml` 中已存在的非空不重复用例 ID 数组、`不适用：<具体理由>`（不少于 8 个有效字符且禁止笼统废话及「很少见」类敷衍）或过渡期的 `待补：<负责批次>...`（`allow_todo = false` 或 `--strict` 时一律报错）；代码新增未登记、代码已删仍残留登记均报错。
+- **抽查与全量复核**：初稿随机抽查 40 项发现 9 项错配（22.5% > 5%），随后将全部 196 项逐项对照测试源码复核，剥离未实际执行或仅静态扫描的引用，调整为 **166 已对应、27 待补、3 不适用**（6 类代码资产合计 196 项；状态 × 事件 804 格待乙批 `spec/test-matrix-c04.toml` 合入后由同一检查器一并计入）。
+- **接入与验证级别**：已接入 `.github/workflows/ci.yml` 的 `checks` job 与 `scripts/local-checks.sh` 的 `PARALLEL` 列表；离线正反例测试 `scripts/test-matrix-check-test.py`（16 条，含 C-04 矩阵正反例）与仓库本体校验通过。
 
 ### 147.2 C-12 并发错误检查：锁顺序强制检查与线程检查器
 - **锁顺序检查器（`core/src/lock_order.rs`）**：为 `core/` 中会嵌套持有的互斥锁与读写锁建立全局单调层序 `LockRank`（覆盖 `oc_engine`、`dns_forwarder`、`dns_forwarder::self_probe`、`rule_dns::HttpsPool`、`network_guard`、`direct_routes`、`egress_control`、`split_proxy::{tunnel, redirect, managed}`、`proxy_only::StatusView`）。非测试构建（`#[cfg(not(test))]`）为 `#[repr(transparent)]` 零开销直通 `std::sync`；测试构建（`#[cfg(test)]`）按线程维护持锁栈，任一线程尝试获取 `rank <= 已持锁 rank` 时立即 panic 并打印完整持锁栈与调用位置。

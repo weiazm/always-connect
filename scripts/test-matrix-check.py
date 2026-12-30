@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Check spec/test-matrix.toml against source code and spec/vm-tests/cases.toml.
+"""Check spec/test-matrix.toml (and spec/test-matrix-c04.toml when present)
+against source code and spec/vm-tests/cases.toml.
 
 Automatically extracts six categories from production code (excluding comments,
 test files and #[cfg(test)] modules):
@@ -11,11 +12,14 @@ test files and #[cfg(test)] modules):
                             NWPathMonitor / IOKit / PF_SYSTEM / signal handlers)
   6. cli_actions           (docs/cli-actions.txt)
 
-And checks the state x event matrix ([state_event_matrix]) for completeness.
+And when `state_event_matrix_file` (default: spec/test-matrix-c04.toml) exists,
+validates the single shared state x event matrix (12 states x [[entry]] rows,
+including every production oc_engine::Event variant).
 
-Every entry must be one of:
+Every entry in spec/test-matrix.toml must be one of:
   - A non-empty list of distinct case IDs present in spec/vm-tests/cases.toml
-  - "不适用：<concrete reason>" (non-empty, >= 8 meaningful chars, not generic)
+    (the case MUST actually execute that entry point and assert >= 1 of V1-V8)
+  - "不适用：<concrete reason>" (non-empty, >= 8 meaningful chars, no vague/lazy excuse)
   - "待补：<batch>..." (must name 甲/乙/丙/丁; rejected when allow_todo = false or --strict)
 """
 
@@ -30,6 +34,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX_PATH = "spec/test-matrix.toml"
+DEFAULT_STATE_MATRIX_PATH = "spec/test-matrix-c04.toml"
 CASES_PATH = "spec/vm-tests/cases.toml"
 CLI_ACTIONS_PATH = "docs/cli-actions.txt"
 XPC_PATH = "Sources/Shared/HelperXPC.swift"
@@ -44,9 +49,28 @@ SECTIONS = (
     "cli_actions",
 )
 
+REQUIRED_C04_STATES = (
+    "disconnected",
+    "login_preparing",
+    "logging_in",
+    "awaiting_phone",
+    "awaiting_code",
+    "connected",
+    "reconnecting_held",
+    "paused_no_network",
+    "stopped_rejected",
+    "stopped_kicked",
+    "proxy_only",
+    "updating_helper",
+)
+
 CASE_ID_RE = re.compile(r"^(?:[A-Z]+-)+[0-9]{2}$")
 BATCH_RE = re.compile(r"[甲乙丙丁]")
 MEANINGFUL_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
+RUST_TEST_RE = re.compile(
+    r"#\[test\]\s*(?:#\[[^\]]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?fn\s+([a-zA-Z0-9_]+)\s*\("
+)
+SWIFT_CASE_RE = re.compile(r'case\s+"([a-zA-Z0-9_.-]+)"\s*:')
 
 GENERIC_REASONS = {
     "不需要", "不用测", "不用测试", "不适用", "无法测试", "测不了", "没法测",
@@ -57,8 +81,10 @@ GENERIC_REASONS = {
     "toohard", "untestable", "unused", "trivial", "other", "misc", "todo", "tbd",
 }
 
-# Dynamic Rust Command::new(<expr>) sites -> logical command name, or None when
-# the function is a generic helper whose callers pass literal paths scanned separately.
+FORBIDDEN_EXCUSE_SUBSTRINGS = (
+    "很少见", "不常见", "罕见", "几乎不会", "一般不会", "概率很低", "不太可能",
+)
+
 RUST_DYNAMIC_COMMANDS = {
     ("core/src/network_guard.rs", "self.path"): "pfctl",
     ("core/src/network_guard.rs", "path"): "pfctl",
@@ -71,23 +97,16 @@ RUST_DYNAMIC_COMMANDS = {
     ("core/src/network_fallback.rs", "program"): None,
 }
 
-# Dynamic Swift Process.executableURL = <expr> sites -> logical command name.
 SWIFT_DYNAMIC_COMMANDS = {
     ("Sources/App/AdminScript.swift", "executable"): "self-exec",
     ("Sources/App/SettingsProcess.swift", "executable"): "self-exec",
 }
 
-# Path literals in .join(...) / appendingPathComponent(...) that are directories,
-# ephemeral temp files, read-only app bundle resources, or OS paths rather than
-# product persisted files.
 NON_PERSISTED_LITERALS = {
-    # Directories / containers
     "AlwaysConnect", "GeoData", "relay", "support", "lib", "fd", "pending",
     "Library/Application Support/AlwaysConnect/GeoData",
-    # Ephemeral temp files (created and immediately unlinked or staged per call)
     "k.pem", "c.pem", "i.p12", "p.der", ".geosite.txt.tmp", ".version.tmp",
     "alwaysconnect-run-XXXXXX", ".alwaysconnect-export.XXXXXX",
-    # Bundled read-only scripts / remote asset names / external foreign files
     "reset-network.sh", "dev-helper.sh", "uninstall.sh", "dlc.dat", ".anyconnect",
     "Contents/Library/LaunchDaemons/AlwaysConnectHelper",
     "../docs/cli-actions.txt",
@@ -130,7 +149,6 @@ def blank(text):
 
 
 def strip_comments(text):
-    """Replace // and /* */ comments with spaces while keeping string literals and line numbers."""
     parts = []
     offset = 0
     while match := CODE_LITERAL.search(text, offset):
@@ -157,7 +175,6 @@ def strip_comments(text):
 
 
 def strip_comments_and_strings(text):
-    """Replace comments and string literals with spaces while keeping offsets."""
     parts = []
     offset = 0
     while match := CODE_LITERAL.search(text, offset):
@@ -188,7 +205,6 @@ def closing_brace(source, opening):
 
 
 def strip_rust_tests(source):
-    """Remove comments and inline #[cfg(test)] modules/functions from Rust source."""
     code = strip_comments(source)
     structural = strip_comments_and_strings(source)
     for pattern in (TEST_MODULE, TEST_FN):
@@ -247,7 +263,6 @@ def extract_engine_events(root):
         raise ValueError(f"{ENGINE_PATH}: enum Event not found")
     body = code[match.end():closing_brace(code, match.end() - 1)]
     events = []
-    # Split top-level comma-separated variants (ignoring commas inside {}, (), []).
     depth = 0
     chunk = []
     for ch in body:
@@ -272,7 +287,6 @@ def extract_engine_events(root):
     for item in events:
         if re.search(TEST_CFG, item):
             continue
-        # Remove leading Rust attributes like #[allow(...)]
         cleaned = re.sub(r"(?:#\s*\[[^\[\]]*\]\s*)+", "", item).strip()
         ident = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", cleaned)
         if ident:
@@ -349,7 +363,6 @@ def normalize_persisted(raw):
         return None
     if raw in PERSISTED_NORMALIZE:
         return PERSISTED_NORMALIZE[raw]
-    # Skip relative temp templates or hidden temp prefixes
     if raw.startswith(".") or "XXXXXX" in raw or raw.endswith(".tmp"):
         return None
     return raw
@@ -360,7 +373,6 @@ def extract_persisted_files(root):
 
     rust_cstr_re = re.compile(r'\bconst\s+[A-Z0-9_]+\s*:\s*&CStr\s*=\s*c"([^"]+)"')
     rust_const_str_re = re.compile(r'\bconst\s+(?:LEDGER|PROXY_ROUTES)\s*:\s*&str\s*=\s*"([^"]+)"')
-    # Only match path-like receivers for .join("...") to skip Vec::join(",") / slice::join("\n").
     rust_join_re = re.compile(
         r'(?:dir|support|support_dir|directory|pending\(\)|path|base|root|home|PathBuf::from\([^)]*\)|Path::new\([^)]*\))\s*\.join\(\s*"([^"]+)"\s*\)'
     )
@@ -414,7 +426,6 @@ def extract_system_notifications(root):
             if sig.startswith("SIG"):
                 items.add(f"Signal:{stem}:{sig}")
             else:
-                # Resolve `for <sig> in [SIGINT, SIGTERM]` in the same file.
                 for loop in for_sig_re.finditer(code):
                     if loop.group(1) == sig:
                         for name in re.findall(r"\bSIG[A-Z0-9]+\b", loop.group(2)):
@@ -461,6 +472,25 @@ def canonical_reason(text):
     return re.sub(r"[\s，。、；：！？,.;:!?\-—_()（）\[\]【】\"'“”‘’]+", "", text).lower()
 
 
+def validate_na_reason(label, reason, errors):
+    if not reason:
+        errors.append(f"{label}: '不适用' requires a concrete reason")
+        return False
+    norm = canonical_reason(reason)
+    meaningful = len(MEANINGFUL_CHAR_RE.findall(reason))
+    if norm in GENERIC_REASONS or meaningful < 8:
+        errors.append(
+            f"{label}: '不适用' reason is too vague ({reason!r}); "
+            f"explain concretely why it does not apply (>= 8 characters)"
+        )
+        return False
+    for bad in FORBIDDEN_EXCUSE_SUBSTRINGS:
+        if bad in reason:
+            errors.append(f"{label}: forbidden lazy excuse {bad!r} in {reason!r}")
+            return False
+    return True
+
+
 def validate_cell(label, value, known_cases, allow_todo, errors, counts):
     if isinstance(value, list):
         if not value:
@@ -491,18 +521,8 @@ def validate_cell(label, value, known_cases, allow_todo, errors, counts):
     text = value.strip()
     if text.startswith(("不适用：", "不适用:")):
         reason = text[4:].strip()
-        if not reason:
-            errors.append(f"{label}: '不适用' requires a concrete reason")
-            return
-        norm = canonical_reason(reason)
-        meaningful = len(MEANINGFUL_CHAR_RE.findall(reason))
-        if norm in GENERIC_REASONS or meaningful < 8:
-            errors.append(
-                f"{label}: '不适用' reason is too vague ({reason!r}); "
-                f"explain concretely why it does not apply (>= 8 characters)"
-            )
-            return
-        counts["na"] += 1
+        if validate_na_reason(label, reason, errors):
+            counts["na"] += 1
         return
 
     if text.startswith(("待补：", "待补:")):
@@ -521,6 +541,126 @@ def validate_cell(label, value, known_cases, allow_todo, errors, counts):
     )
 
 
+def collect_c04_inventory(root, known_cases):
+    rust_tests = set()
+    rust_root = root / "core/src"
+    if rust_root.is_dir():
+        for path in rust_root.rglob("*.rs"):
+            rust_tests.update(RUST_TEST_RE.findall(path.read_text(encoding="utf-8", errors="ignore")))
+    swift_scenarios = set()
+    swift_root = root / "core/scripts"
+    if swift_root.is_dir():
+        for path in swift_root.glob("*.swift"):
+            swift_scenarios.update(SWIFT_CASE_RE.findall(path.read_text(encoding="utf-8", errors="ignore")))
+    scripts = set()
+    scripts_root = root / "scripts"
+    if scripts_root.is_dir():
+        for pattern in ("*-test.sh", "*-test.py"):
+            scripts.update(path.name for path in scripts_root.glob(pattern))
+    return known_cases, rust_tests, swift_scenarios, scripts
+
+
+def check_c04_state_matrix(root, rel_path, engine_events, known_cases, allow_todo, errors):
+    """Validate the single shared C-04 state x event matrix (spec/test-matrix-c04.toml)."""
+    path = root / rel_path
+    if not path.is_file():
+        return None
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    if data.get("schema") != 1:
+        errors.append(f"{rel_path}: schema must be 1")
+    states = data.get("states", [])
+    if list(states) != list(REQUIRED_C04_STATES):
+        errors.append(f"{rel_path}: states must equal {list(REQUIRED_C04_STATES)}")
+    entries = data.get("entry", [])
+    if not isinstance(entries, list) or not entries:
+        errors.append(f"{rel_path}: missing [[entry]] rows")
+        return Counter()
+
+    inventory = collect_c04_inventory(root, known_cases)
+    case_ids, rust_tests, swift_scenarios, scripts = inventory
+    seen_ids = set()
+    engine_registered = set()
+    counts = Counter()
+
+    for entry in entries:
+        eid = entry.get("id")
+        if not isinstance(eid, str) or not eid.strip():
+            errors.append(f"{rel_path}: entry missing id")
+            continue
+        if eid in seen_ids:
+            errors.append(f"{rel_path}: duplicate entry id {eid!r}")
+        seen_ids.add(eid)
+        if entry.get("category") == "engine_event" or eid.startswith("eng."):
+            engine_registered.add(eid.split(".", 1)[1] if "." in eid else eid)
+
+        cells = entry.get("cells")
+        if not isinstance(cells, dict):
+            errors.append(f"{rel_path}: {eid} missing [entry.cells]")
+            continue
+        extra_states = set(cells.keys()) - set(REQUIRED_C04_STATES)
+        if extra_states:
+            errors.append(f"{rel_path}: {eid} has unknown state columns {sorted(extra_states)}")
+        for state in REQUIRED_C04_STATES:
+            label = f"{rel_path}[{eid} x {state}]"
+            val = cells.get(state)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"{label}: empty cell")
+                continue
+            text = val.strip()
+            if text.startswith(("不适用：", "不适用:")):
+                reason = text[4:].strip()
+                if validate_na_reason(label, reason, errors):
+                    counts["na"] += 1
+                continue
+            if text.startswith(("待补：", "待补:")):
+                detail = text[3:].strip()
+                if not allow_todo:
+                    errors.append(f"{label}: pending entry not allowed in strict mode ({text!r})")
+                elif not detail or not BATCH_RE.search(detail):
+                    errors.append(f"{label}: '待补' must specify the responsible batch (甲/乙/丙/丁)")
+                else:
+                    counts["todo"] += 1
+                continue
+            refs = [r.strip() for r in text.split(",") if r.strip()]
+            if not refs:
+                errors.append(f"{label}: no references")
+                continue
+            bad = False
+            for ref in refs:
+                if ref.startswith("rust:"):
+                    fn = ref.split(":", 1)[1]
+                    if fn not in rust_tests:
+                        errors.append(f"{label}: unknown Rust test {fn!r}")
+                        bad = True
+                elif ref.startswith("swift:"):
+                    sc = ref.split(":", 1)[1]
+                    if sc not in swift_scenarios:
+                        errors.append(f"{label}: unknown Swift scenario {sc!r}")
+                        bad = True
+                elif ref.startswith("script:"):
+                    sc = ref.split(":", 1)[1]
+                    if sc not in scripts:
+                        errors.append(f"{label}: unknown script {sc!r}")
+                        bad = True
+                elif CASE_ID_RE.fullmatch(ref):
+                    if ref not in case_ids:
+                        errors.append(f"{label}: unknown case ID {ref!r}")
+                        bad = True
+                else:
+                    errors.append(f"{label}: invalid reference {ref!r}")
+                    bad = True
+            if not bad:
+                counts["covered"] += 1
+
+    code_events = set(engine_events)
+    for missing in sorted(code_events - engine_registered):
+        errors.append(f"{rel_path}: oc_engine::Event::{missing} missing from [[entry]] (expected eng.{missing})")
+    for stale in sorted(engine_registered - code_events):
+        errors.append(f"{rel_path}: eng.{stale} registered but no longer in oc_engine::Event")
+
+    return counts
+
+
 def check(root, strict=False):
     root = Path(root)
     errors = []
@@ -533,6 +673,11 @@ def check(root, strict=False):
     matrix = tomllib.loads((root / MATRIX_PATH).read_text(encoding="utf-8"))
     if matrix.get("schema") != 1:
         errors.append(f"{MATRIX_PATH}: schema must be 1")
+    if "state_event_matrix" in matrix:
+        errors.append(
+            f"{MATRIX_PATH}: do not duplicate [state_event_matrix] here; "
+            f"point 'state_event_matrix_file' to the single shared C-04 matrix file"
+        )
     allow_todo = bool(matrix.get("allow_todo", False)) and not strict
 
     section_counts = {}
@@ -555,52 +700,16 @@ def check(root, strict=False):
         section_counts[section] = counts
         total_counts.update(counts)
 
-    # State x event matrix
-    states = matrix.get("states")
-    events = matrix.get("events")
-    se_table = matrix.get("state_event_matrix")
-    if not isinstance(states, list) or not states or not all(isinstance(s, str) and s.strip() for s in states):
-        errors.append(f"{MATRIX_PATH}: missing or invalid top-level 'states' list")
-    elif len(set(states)) != len(states):
-        errors.append(f"{MATRIX_PATH}: duplicate state in 'states'")
-    elif not isinstance(events, list) or not events or not all(isinstance(e, str) and e.strip() for e in events):
-        errors.append(f"{MATRIX_PATH}: missing or invalid top-level 'events' list")
-    elif len(set(events)) != len(events):
-        errors.append(f"{MATRIX_PATH}: duplicate event in 'events'")
-    elif not isinstance(se_table, dict):
-        errors.append(f"{MATRIX_PATH}: missing [state_event_matrix]")
+    c04_rel = matrix.get("state_event_matrix_file", DEFAULT_STATE_MATRIX_PATH)
+    if not isinstance(c04_rel, str) or not c04_rel.strip():
+        errors.append(f"{MATRIX_PATH}: state_event_matrix_file must be a non-empty relative path")
     else:
-        state_set = set(states)
-        event_set = set(events)
-        reg_states = set(se_table.keys())
-        for missing in sorted(state_set - reg_states):
-            errors.append(f"[state_event_matrix]: missing table for state {missing!r}")
-        for extra in sorted(reg_states - state_set):
-            errors.append(f"[state_event_matrix]: unknown state table {extra!r}")
-        counts = Counter()
-        for state in states:
-            row = se_table.get(state)
-            if not isinstance(row, dict):
-                if state in reg_states:
-                    errors.append(f"[state_event_matrix.{state}]: expected a table")
-                continue
-            row_events = set(row.keys())
-            for missing in sorted(event_set - row_events):
-                errors.append(f"[state_event_matrix.{state}]: missing event {missing!r}")
-            for extra in sorted(row_events - event_set):
-                errors.append(f"[state_event_matrix.{state}]: unknown event {extra!r}")
-            for event in events:
-                if event in row:
-                    validate_cell(
-                        f"[state_event_matrix.{state}].{event}",
-                        row[event],
-                        known_cases,
-                        allow_todo,
-                        errors,
-                        counts,
-                    )
-        section_counts["state_event_matrix"] = counts
-        total_counts.update(counts)
+        c04_counts = check_c04_state_matrix(
+            root, c04_rel, extracted["engine_events"], known_cases, allow_todo, errors
+        )
+        if c04_counts is not None:
+            section_counts["state_event_matrix"] = c04_counts
+            total_counts.update(c04_counts)
 
     return errors, section_counts, total_counts
 
@@ -632,6 +741,8 @@ def main(argv):
         for name, c in section_counts.items():
             sub = c["covered"] + c["todo"] + c["na"]
             print(f"  {name}: total={sub}, covered={c['covered']}, todo={c['todo']}, na={c['na']}")
+        if "state_event_matrix" not in section_counts:
+            print(f"  state_event_matrix: deferred (awaiting {DEFAULT_STATE_MATRIX_PATH})")
     print(
         f"test matrix: total={grand}, covered={total['covered']}, "
         f"todo={total['todo']}, na={total['na']}"
