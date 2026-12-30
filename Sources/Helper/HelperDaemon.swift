@@ -520,7 +520,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             // gateway address) must restart the engine too.
             let parameters = [server, group, username, password,
                               self.relay?.gatewayIp ?? "", self.relay?.serverPin ?? ""]
-            if self.activeParameters == parameters {
+            if self.activeParameters == parameters && self.preparedLogin == nil && self.pendingLogin == nil {
                 reply(true)
                 return
             }
@@ -535,6 +535,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     /// the start that waits: a later connect or a disconnect bumps the
     /// generation, so a superseded start never runs.
     var stoppingEngine: CLIOrchestrator?
+    var stoppingParameters: [String]?
     var stoppingDeadline: Date?
     var stopTimeout: TimeInterval = 5
     var startGeneration = 0
@@ -561,8 +562,15 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         var sameServer = false
         if let previous = engine, let running = activeParameters {
             stoppingEngine = previous
+            stoppingParameters = running
             // Same server, group and user: only the password or App's relay changed
             // (e.g. password/certificate update, reopened App, or another gateway IP).
+            sameLogin = Array(running.prefix(3)) == Array(parameters.prefix(3))
+            sameServer = running.first == parameters.first
+        } else if stoppingEngine != nil, let running = stoppingParameters {
+            // A second handover arrived while the previous engine is still winding down
+            // (e.g. rapid drop/egress toggle after restartForEgressChange): keep comparing
+            // against the outgoing handover's parameters so same-login does not wipe session.json.
             sameLogin = Array(running.prefix(3)) == Array(parameters.prefix(3))
             sameServer = running.first == parameters.first
         }
@@ -591,6 +599,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                     started = true
                     if self.stoppingEngine === stopping {
                         self.stoppingEngine = nil
+                        self.stoppingParameters = nil
                         self.stoppingDeadline = nil
                     }
                     guard generation == self.startGeneration else { reply(false); return }
@@ -781,6 +790,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         let outgoing = (activeParameters != nil) ? engine : nil
         if let outgoing {
             stoppingEngine = outgoing
+            stoppingParameters = nil
             engine = nil
             activeParameters = nil
         }
@@ -794,6 +804,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 self.queue.async {
                     if self.stoppingEngine === stopping {
                         self.stoppingEngine = nil
+                        self.stoppingParameters = nil
                         self.stoppingDeadline = nil
                     }
                     guard self.startGeneration == generation else { return }
@@ -806,6 +817,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 Self.log("disconnect: stopping engine did not finish within \(Int(timeout)) s; forcing child stop and local network restore")
                 guard self.startGeneration == generation else {
                     self.stoppingEngine = nil
+                    self.stoppingParameters = nil
                     self.stoppingDeadline = nil
                     stopping.killChild()
                     return
@@ -813,6 +825,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 _ = self.forceStopAndRestoreLocalNetwork(
                     engines: [stopping], reason: reason, proxyOnlyActive: self.proxyOnly != nil)
                 self.stoppingEngine = nil
+                self.stoppingParameters = nil
                 self.stoppingDeadline = nil
                 self.publishManualStop()
             }
