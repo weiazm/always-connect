@@ -312,7 +312,7 @@ struct SessionHarness {
             }, "engine attempted login through the dead cached peer")
             usleep(400_000)
             check(disconnect(session), "manual disconnect after unreachable login")
-            check(waitFor(10) { status(session) == SessionDriverClient.State.disconnected.rawValue && !NetworkGuard.shared.isHoldingLocked },
+            check(waitFor(10) { status(session) == SessionDriverClient.State.disconnected.rawValue && !NetworkGuard.shared.isHoldingLocked && session.isIdle },
                   "network released after unreachable cached login")
             check(LoginGatewayCache.lookup(in: support, target: target).isEmpty,
                   "unreachable cached peer is dropped after login fails to reach gateway")
@@ -553,7 +553,9 @@ struct SessionHarness {
             check(setProxyOnly(false) == false, "setProxyOnly(false) stops proxy-only immediately even with egress active")
             check(egressStatus() == "{}", "stopped proxy-only reports empty egress status")
         case "proxy-only-warning-lifecycle":
-            let warning = "本地网络恢复未确认，可点「恢复网络」"
+            // R4-B3: active PF hold now reports "网络已拦截，只开代理已暂停"
+            // instead of misreporting unconfirmed local network recovery.
+            let warning = "网络已拦截，只开代理已暂停"
             func proxyOnly(_ on: Bool) -> (Bool, String)? {
                 sync { reply in session.setProxyOnly(on) { running, error in reply((running, error)) } }
             }
@@ -1283,7 +1285,7 @@ struct SessionHarness {
             usleep(150_000)
             let proxyResult: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, err in reply((ok, err)) } }
             check(loadDone.wait(timeout: .now() + 5) == .success, "in-flight load finished")
-            check(proxyResult?.0 == false && (proxyResult?.1.contains("恢复网络") ?? false),
+            check(proxyResult?.0 == false && proxyResult?.1 == "网络已拦截，只开代理已暂停",
                   "setProxyOnly(true) must be rejected while PF load is in flight (got \(String(describing: proxyResult)))")
             unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD")
             NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
