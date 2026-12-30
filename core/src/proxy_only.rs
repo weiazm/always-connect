@@ -148,7 +148,7 @@ pub struct Network {
     pub dns: Vec<String>,
     /// The interface currently carrying the Mac's default IPv4 route.
     pub default_interface: Option<String>,
-    /// Current local IPv4 assigned to `interface` (§149: same-network DHCP IP change).
+    /// Current local IPv4 assigned to `interface` (§148.6: same-network DHCP IP change).
     pub local_ip: Option<String>,
 }
 
@@ -254,6 +254,7 @@ pub struct ProxyOnly {
     egress_probe: Option<ProbeHook>,
     egress: Option<Arc<Controller>>,
     addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget,
+    pending_ip_refresh: Option<Network>,
     view: StatusView,
 }
 
@@ -320,6 +321,7 @@ impl ProxyOnly {
             error: None,
             egress_cfg, egress_probe, egress: None,
             addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget::default(),
+            pending_ip_refresh: None,
             view,
         };
         match takeover {
@@ -518,7 +520,17 @@ impl ProxyOnly {
 
     /// The Mac moved to another network, changed local IPv4, or its DNS servers changed.
     pub fn update_network(&mut self, network: Network) {
-        if network == self.network { return; }
+        let _ = self.update_network_at(network, std::time::Instant::now());
+    }
+
+    /// Like `update_network`, returning `Some(cooldown)` when a rapid same-network
+    /// local IP change was throttled and saved in `pending_ip_refresh` so the caller
+    /// can schedule one deferred retry after the cooldown expires.
+    pub(crate) fn update_network_at(&mut self, network: Network, now: std::time::Instant) -> Option<Duration> {
+        if network == self.network {
+            self.pending_ip_refresh = None;
+            return None;
+        }
         let only_local_ip_changed = network.interface == self.network.interface
             && network.gateway == self.network.gateway
             && network.dns == self.network.dns
@@ -526,10 +538,30 @@ impl ProxyOnly {
             && self.network.local_ip.is_some()
             && network.local_ip.is_some()
             && network.local_ip != self.network.local_ip;
-        if only_local_ip_changed && !self.addr_refresh_budget.try_acquire(std::time::Instant::now()) {
-            network_guard::log("proxy only: address-change refresh throttled");
-            return;
+        if only_local_ip_changed && !self.addr_refresh_budget.try_acquire(now) {
+            let wait = self.addr_refresh_budget.cooldown(now)
+                .unwrap_or(Duration::from_secs(5))
+                .max(Duration::from_millis(50));
+            self.pending_ip_refresh = Some(network);
+            network_guard::log(&format!(
+                "proxy only: address-change refresh throttled, deferred {:.1}s",
+                wait.as_secs_f64()
+            ));
+            return Some(wait);
         }
+        self.pending_ip_refresh = None;
+        self.apply_network_change(network);
+        None
+    }
+
+    /// Applies the latest deferred local IP change once the cooldown window has
+    /// elapsed. Returns `Some(remaining)` if still inside cooldown.
+    pub(crate) fn flush_pending_ip_refresh(&mut self, now: std::time::Instant) -> Option<Duration> {
+        let pending = self.pending_ip_refresh.take()?;
+        self.update_network_at(pending, now)
+    }
+
+    fn apply_network_change(&mut self, network: Network) {
         self.network = network;
         #[cfg(test)]
         let allow_loopback = self.allow_loopback_upstream;

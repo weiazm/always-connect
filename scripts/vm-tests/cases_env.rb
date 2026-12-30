@@ -530,7 +530,7 @@ rescue StandardError => error
   raise foresight_wrap_failure(observed, error, attach_evidence: true)
 end
 
-# ENV-10 (DESIGN §149, regression, vm): Same-network IPv4 change matrix across
+# ENV-10 (DESIGN §148.6, regression, vm): Same-network IPv4 change matrix across
 # proxy-only, connected with drop-protection OFF, reconnecting, awaiting approval,
 # and offline 25s -> return with new IP.
 def case_env_10(scratch)

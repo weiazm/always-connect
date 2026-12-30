@@ -76,8 +76,9 @@ pub extern "C" fn ac_proxy_only_network_check_run(job: *mut ProxyCheckJob) -> *m
 /// The proxy-only session behind an opaque handle. `StatusView` serves status
 /// and egress reads without taking the session mutex (§141).
 pub struct ProxyOnlyHandle(
-    std::sync::Mutex<crate::proxy_only::ProxyOnly>,
+    std::sync::Arc<std::sync::Mutex<crate::proxy_only::ProxyOnly>>,
     crate::proxy_only::StatusView,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
 );
 
 impl ProxyOnlyHandle {
@@ -158,10 +159,11 @@ fn proxy_network(json: Option<String>) -> crate::proxy_only::Network {
     }
     let wire: Wire = json.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
     let default_interface = wire.default_interface.or_else(crate::connections::default_route_interface);
+    let router_ip = wire.gateway.as_deref().and_then(|g| g.parse::<std::net::Ipv4Addr>().ok());
     let local_ip = wire.local_ip.or_else(|| {
         wire.interface
             .as_deref()
-            .and_then(crate::route_owner::local_addr::interface_ipv4)
+            .and_then(|iface| crate::route_owner::local_addr::interface_ipv4_for_router(iface, router_ip))
             .map(|ip| ip.to_string())
     });
     crate::proxy_only::Network {
@@ -208,7 +210,11 @@ pub extern "C" fn ac_proxy_only_start_with_egress(
     match result {
         Ok(session) => {
             let view = session.status_view();
-            Box::into_raw(Box::new(ProxyOnlyHandle(std::sync::Mutex::new(session), view)))
+            Box::into_raw(Box::new(ProxyOnlyHandle(
+                std::sync::Arc::new(std::sync::Mutex::new(session)),
+                view,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )))
         }
         Err(reason) => {
             if !error.is_null() { unsafe { *error = owned(reason.to_owned()) }; }
@@ -235,10 +241,50 @@ pub extern "C" fn ac_proxy_only_update_egress(handle: *mut ProxyOnlyHandle, json
     handle.0.lock().unwrap().update_egress(cfg);
 }
 
+fn schedule_proxy_ip_retry(handle: &ProxyOnlyHandle, mut wait: std::time::Duration) {
+    use std::sync::atomic::Ordering;
+    if handle.2.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let weak = std::sync::Arc::downgrade(&handle.0);
+    let scheduled = std::sync::Arc::clone(&handle.2);
+    let spawned = std::thread::Builder::new()
+        .name("ac-proxy-ip-retry".into())
+        .stack_size(64 * 1024)
+        .spawn(move || loop {
+            std::thread::sleep(wait);
+            let Some(session) = weak.upgrade() else {
+                scheduled.store(false, Ordering::SeqCst);
+                return;
+            };
+            let next = session
+                .lock()
+                .unwrap()
+                .flush_pending_ip_refresh(std::time::Instant::now());
+            match next {
+                Some(more) => wait = more,
+                None => {
+                    scheduled.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
+    if spawned.is_err() {
+        handle.2.store(false, Ordering::SeqCst);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_update_network(handle: *mut ProxyOnlyHandle, network: *const c_char) {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return };
-    handle.0.lock().unwrap().update_network(proxy_network(c_str(network)));
+    let deferred = handle
+        .0
+        .lock()
+        .unwrap()
+        .update_network_at(proxy_network(c_str(network)), std::time::Instant::now());
+    if let Some(wait) = deferred {
+        schedule_proxy_ip_retry(handle, wait);
+    }
 }
 
 /// The panel's split status for this session (same keys as the engine's).

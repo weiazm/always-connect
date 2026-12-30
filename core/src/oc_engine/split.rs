@@ -1139,18 +1139,19 @@ impl Shared {
     /// Configd can change DNS without a routing event or a different router.
     /// All watchers feed this one reducer path. It reads the facts; only news,
     /// a repair whose turn has come or the minute's route audit goes further.
-    pub(super) fn physical_local_ip(&self, interface: &str) -> Option<std::net::Ipv4Addr> {
+    pub(super) fn physical_local_ip(&self, interface: &str, router: Option<&str>) -> Option<std::net::Ipv4Addr> {
         #[cfg(test)]
         if let Some(hook) = self.local_ip_hook.lock().unwrap().clone() {
             return hook(interface);
         }
-        crate::route_owner::local_addr::interface_ipv4(interface)
+        let router_ip = router.and_then(|r| r.parse::<std::net::Ipv4Addr>().ok());
+        crate::route_owner::local_addr::interface_ipv4_for_router(interface, router_ip)
     }
 
     pub(super) fn refresh_network(&self, c: &mut Core) {
         if self.is_stopping(c) { return; }
         let path = (self.hooks.physical_network)(&c.network_wish());
-        let local_ip = path.as_ref().and_then(|(_, interface)| self.physical_local_ip(interface));
+        let local_ip = path.as_ref().and_then(|(gateway, interface)| self.physical_local_ip(interface, Some(gateway)));
         let dns = path.as_ref().filter(|_| c.manages_split_dns()).map(|(_, interface)| (self.hooks.local_dns)(interface)).unwrap_or_default();
         let tunnel_present = c.tunnel_lease.as_ref().is_some_and(|lease| interface_index(&lease.name) == Some(lease.index));
         let facts = NetworkFacts { path: path.clone(), local_ip, dns: dns.clone(), tunnel_present };
@@ -1301,10 +1302,18 @@ impl Shared {
         let check = self.check_paths(c, "换网", false);
         if self.is_stopping(c) { return; }
         if !check.healthy {
-            c.need_repoint();
-            self.report(c, "网络已更新，路由仍在重建；断线保护保持");
+            c.stale_route_failures = c.stale_route_failures.saturating_add(1);
+            if c.stale_route_failures >= 3 {
+                let msg = "当前网络路由未能自动修复，可重新连接或点击恢复网络";
+                c.last_error = Some(msg.to_owned());
+                self.report(c, msg);
+            } else {
+                c.need_repoint();
+                self.report(c, "网络已更新，路由仍在重建；断线保护保持");
+            }
             return;
         }
+        c.stale_route_failures = 0;
         self.report(c, if c.tunnel_if.is_some() { "网络已更新，继续使用当前 VPN" } else { "网络已更新，等待确认 VPN 接口；断线保护保持" });
     }
 }

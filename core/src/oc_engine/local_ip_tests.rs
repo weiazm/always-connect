@@ -138,5 +138,35 @@ fn engine_same_network_ip_change_matrix_across_states_offline_return_and_triple_
         assert_eq!(c.physical_local_ip, Some(IP_D), "offline return with new IP must refresh");
     }
 
+    // 5. Unfixable critical route hits retry cap (3) and surfaces clear user-facing message.
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.no_routes = false;
+        c.config.test_active = false;
+        c.config.login_gateways = vec!["192.168.127.254".into()];
+        c.physical_gateway = Some(ROUTER.into());
+        c.physical_local_ip = Some(IP_B);
+        c.stale_route_failures = 0;
+        engine.shared.routes.test_local_ip_hook(Box::new(|_| Some(IP_B)));
+        engine.shared.routes.test_ifa_health_hook(Box::new(|_, _, _| {
+            crate::route_owner::local_addr::RouteIfaHealth::StaleIfa { observed: IP_A }
+        }));
+        engine.shared.routes.test_commands(
+            Box::new(|_| 1),
+            crate::network_check::Output {
+                ok: true,
+                text: "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            192.168.127.1      UGScIg              en0\n192.168.127.254    192.168.127.1      UGHS                en0\n".into(),
+            },
+        );
+        for _ in 0..3 {
+            engine.shared.follow_network(&mut c, ROUTER, "en0", false);
+        }
+        assert_eq!(c.stale_route_failures, 3);
+        assert_eq!(
+            c.last_error.as_deref(),
+            Some("当前网络路由未能自动修复，可重新连接或点击恢复网络")
+        );
+    }
+
     engine.stop(false, false);
 }

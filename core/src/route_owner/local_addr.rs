@@ -1,5 +1,5 @@
 //! Physical-interface local IPv4 identity, kernel `rt_ifa` health checks, and
-//! route-refresh throttling (DESIGN §149).
+//! route-refresh throttling (DESIGN §148.6).
 //!
 //! On macOS (XNU), a static host/net route (`route add -host <dst> <router>`)
 //! caches the interface's local IPv4 address (`rt_ifa`) inside the kernel
@@ -7,16 +7,19 @@
 //! router, `netstat -rn` still shows the same `(interface, router)` pair, but
 //! `connect(2)` fails immediately with `EADDRNOTAVAIL` (49). This module
 //! provides:
-//! 1. Local IPv4 lookup for a physical interface (`getifaddrs`).
-//! 2. Zero-packet kernel health checks (`PF_ROUTE` `RTM_GET` `RTA_IFA` plus
-//!    non-sending UDP `connect(2)` to detect `EADDRNOTAVAIL`).
-//! 3. A sliding-window rate limiter (`RouteRefreshBudget`) so rapid IP flapping
-//!    never triggers a route-rewrite storm.
+//! 1. Subnet-matched local IPv4 selection (`interface_ipv4_for_router`).
+//! 2. Single-shot `NET_RT_DUMP` routing-table snapshot (`dump_route_ifas`) so
+//!    bulk direct-route checks inspect `RTA_IFA` in O(1) memory with zero
+//!    per-route sockets, plus zero-packet UDP `connect(2)` reserved strictly
+//!    for critical destinations (VPN gateway, local DNS, proxy servers).
+//! 3. Sliding-window rate limiting (`RouteRefreshBudget`) shared across engine,
+//!    gateway-pinning, and proxy-only refresh paths.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 #[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Default rate limit for address-change / stale-ifa route refreshes:
@@ -25,23 +28,23 @@ use std::time::{Duration, Instant};
 pub(crate) const DEFAULT_MAX_REFRESHES: usize = 4;
 pub(crate) const DEFAULT_WINDOW: Duration = Duration::from_secs(60);
 
+/// One-shot `NET_RT_DUMP` map: `(masked_network_ip, prefix_len) -> (iface, rt_ifa)`.
+pub(crate) type RouteIfaSnapshot = HashMap<(Ipv4Addr, u8), (Option<String>, Ipv4Addr)>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RouteIfaHealth {
     Healthy,
-    /// Kernel route still pins an `rt_ifa` not present on the interface (or
-    /// differing from the expected current local address).
+    /// Kernel route still pins an `rt_ifa` no longer assigned to the interface.
     StaleIfa { observed: Ipv4Addr },
     /// Kernel `connect(2)` rejected the route with `EADDRNOTAVAIL` (49).
     AddrNotAvailable,
-    /// Kernel `connect(2)` reported network/host unreachable.
+    /// Kernel `connect(2)` reported network/host unreachable (offline/no carrier).
     Unreachable(i32),
 }
 
 impl RouteIfaHealth {
-    pub(crate) fn is_healthy(self) -> bool {
-        matches!(self, Self::Healthy)
-    }
-
+    /// Only true when the route's cached source address is stale or rejected
+    /// with `EADDRNOTAVAIL`. Offline `Unreachable` errors must NOT rewrite routes.
     pub(crate) fn needs_refresh(self) -> bool {
         matches!(self, Self::StaleIfa { .. } | Self::AddrNotAvailable)
     }
@@ -110,24 +113,50 @@ impl RouteRefreshBudget {
     }
 }
 
+static GATEWAY_REFRESH_BUDGET: OnceLock<Mutex<RouteRefreshBudget>> = OnceLock::new();
+
+pub(crate) fn try_acquire_gateway_refresh() -> bool {
+    GATEWAY_REFRESH_BUDGET
+        .get_or_init(|| Mutex::new(RouteRefreshBudget::default()))
+        .lock()
+        .unwrap()
+        .try_acquire(Instant::now())
+}
+
+/// Parses a direct route entry (host IP or CIDR) into `(masked_ip, prefix_len)`.
+pub(crate) fn entry_prefix(entry: &str) -> Option<(Ipv4Addr, u8)> {
+    if let Ok(ip) = entry.parse::<Ipv4Addr>() {
+        return Some((ip, 32));
+    }
+    let (base, bits) = entry.split_once('/')?;
+    let ip: Ipv4Addr = base.parse().ok()?;
+    let prefix: u8 = bits.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let mask = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+    Some((Ipv4Addr::from(u32::from(ip) & mask), prefix))
+}
+
 /// Picks a concrete IPv4 target to probe for a route entry (host IP or CIDR).
+#[cfg(test)]
 pub(crate) fn probe_target_ip(entry: &str) -> Option<Ipv4Addr> {
     if let Ok(ip) = entry.parse::<Ipv4Addr>() {
         return Some(ip);
     }
     let (lo, hi) = crate::dns_forwarder::cidr_range(entry)?;
-    // Prefer first host address inside a subnet when it has more than 2 IPs.
     let target = if hi.saturating_sub(lo) >= 2 { lo.saturating_add(1) } else { lo };
     Some(Ipv4Addr::from(target))
 }
 
-/// All live, non-loopback, non-link-local IPv4 addresses currently assigned to
-/// `interface` (`IFF_UP`), in kernel order.
-pub(crate) fn interface_ipv4s(interface: &str) -> Vec<Ipv4Addr> {
+/// All live, non-loopback, non-link-local IPv4 `(address, netmask)` pairs on
+/// `interface` (`IFF_UP`), sorted deterministically by `(address, netmask)` so
+/// kernel enumeration order changes cannot trigger spurious route rewrites.
+pub(crate) fn interface_ipv4_entries(interface: &str) -> Vec<(Ipv4Addr, u32)> {
     if interface.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    let mut out: Vec<(Ipv4Addr, u32)> = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
         return out;
@@ -154,21 +183,260 @@ pub(crate) fn interface_ipv4s(interface: &str) -> Vec<Ipv4Addr> {
         if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
             continue;
         }
-        if !out.contains(&ip) {
-            out.push(ip);
+        let mask = if !entry.ifa_netmask.is_null()
+            && unsafe { (*entry.ifa_netmask).sa_family } as i32 == libc::AF_INET
+        {
+            let m = unsafe { (*(entry.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr };
+            u32::from_be(m)
+        } else {
+            0
+        };
+        if !out.iter().any(|(existing, _)| *existing == ip) {
+            out.push((ip, mask));
         }
     }
     unsafe { libc::freeifaddrs(list) };
+    out.sort_unstable_by_key(|&(ip, mask)| (u32::from(ip), mask));
     out
+}
+
+/// All live, non-loopback, non-link-local IPv4 addresses currently assigned to
+/// `interface` (`IFF_UP`), sorted deterministically.
+pub(crate) fn interface_ipv4s(interface: &str) -> Vec<Ipv4Addr> {
+    interface_ipv4_entries(interface).into_iter().map(|(ip, _)| ip).collect()
+}
+
+/// Deterministic local IPv4 selection given `entries = [(ip, netmask)]` and an
+/// optional router. Prefers an address whose subnet contains `router` (most
+/// specific mask first, then lowest IP for determinism); falls back to the
+/// lowest live IPv4 on the interface.
+pub(crate) fn select_ipv4_for_router(
+    entries: &[(Ipv4Addr, u32)],
+    router: Option<Ipv4Addr>,
+) -> Option<Ipv4Addr> {
+    if entries.is_empty() {
+        return None;
+    }
+    if let Some(r) = router {
+        let r_u32 = u32::from(r);
+        let mut best: Option<(u32, Ipv4Addr)> = None;
+        for &(ip, mask) in entries {
+            if mask != 0 && (u32::from(ip) & mask) == (r_u32 & mask) {
+                let prefix_bits = mask.count_ones();
+                match best {
+                    Some((best_bits, best_ip))
+                        if best_bits > prefix_bits || (best_bits == prefix_bits && best_ip <= ip) => {}
+                    _ => best = Some((prefix_bits, ip)),
+                }
+            }
+        }
+        if let Some((_, ip)) = best {
+            return Some(ip);
+        }
+    }
+    entries.iter().map(|&(ip, _)| ip).min()
+}
+
+/// Preferred live IPv4 on `interface`, matching `router`'s subnet when given.
+pub(crate) fn interface_ipv4_for_router(
+    interface: &str,
+    router: Option<Ipv4Addr>,
+) -> Option<Ipv4Addr> {
+    let entries = interface_ipv4_entries(interface);
+    select_ipv4_for_router(&entries, router)
 }
 
 /// Primary live IPv4 address currently assigned to `interface`.
 pub(crate) fn interface_ipv4(interface: &str) -> Option<Ipv4Addr> {
-    interface_ipv4s(interface).into_iter().next()
+    interface_ipv4_for_router(interface, None)
 }
 
-/// Queries XNU's routing table via `PF_ROUTE` `RTM_GET` for the interface name
-/// (`RTA_IFP`) and cached interface address (`RTA_IFA`) bound to `dst`.
+#[cfg(target_os = "macos")]
+fn parse_rt_addrs(rtm_addrs: i32, mut payload: &[u8]) -> (Option<Ipv4Addr>, Option<u8>, Option<String>, Option<Ipv4Addr>) {
+    let mut dst = None;
+    let mut netmask_bits = None;
+    let mut iface = None;
+    let mut ifa = None;
+    for bit in 0..libc::RTAX_MAX {
+        let flag = 1 << bit;
+        if rtm_addrs & flag == 0 {
+            continue;
+        }
+        let Some(&len_byte) = payload.first() else { break };
+        let len = len_byte as usize;
+        let Some(addr_bytes) = payload.get(..len) else { break };
+        let family = addr_bytes.get(1).copied().unwrap_or_default() as i32;
+        match flag {
+            libc::RTA_DST if family == libc::AF_INET => {
+                if let Ok(octets) = <[u8; 4]>::try_from(addr_bytes.get(4..8).unwrap_or_default()) {
+                    dst = Some(Ipv4Addr::from(octets));
+                }
+            }
+            libc::RTA_NETMASK => {
+                // BSD truncated sockaddr_in netmask: bytes 4..len hold high
+                // octets of the mask (len==0 means /0 default).
+                let mut octets = [0u8; 4];
+                if len > 4 {
+                    let take = (len - 4).min(4);
+                    octets[..take].copy_from_slice(&addr_bytes[4..4 + take]);
+                }
+                let mask = u32::from_be_bytes(octets);
+                if mask.leading_ones() + mask.trailing_zeros() == 32 {
+                    netmask_bits = Some(mask.leading_ones() as u8);
+                }
+            }
+            libc::RTA_IFP if family == libc::AF_LINK => {
+                if let Some(&nlen) = addr_bytes.get(5) {
+                    if let Some(raw_name) = addr_bytes.get(8..8 + nlen as usize) {
+                        if let Ok(text) = std::str::from_utf8(raw_name) {
+                            if !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                                iface = Some(text.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            libc::RTA_IFA if family == libc::AF_INET => {
+                if let Ok(octets) = <[u8; 4]>::try_from(addr_bytes.get(4..8).unwrap_or_default()) {
+                    let ip = Ipv4Addr::from(octets);
+                    if !ip.is_unspecified() {
+                        ifa = Some(ip);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let step = len.max(1).next_multiple_of(4);
+        payload = payload.get(step..).unwrap_or_default();
+    }
+    (dst, netmask_bits, iface, ifa)
+}
+
+/// Parses a macOS `NET_RT_DUMP` buffer into `(masked_dst, prefix_len) -> (iface, rt_ifa)`.
+/// Uses `if_indextoname` fallback when `RTA_IFP` is absent from a dump entry.
+#[cfg(target_os = "macos")]
+pub(crate) fn parse_rt_dump(buf: &[u8]) -> RouteIfaSnapshot {
+    const HEADER: usize = std::mem::size_of::<libc::rt_msghdr>();
+    let mut map = HashMap::new();
+    let mut if_names: HashMap<u16, String> = HashMap::new();
+    let mut offset = 0usize;
+    while offset + HEADER <= buf.len() {
+        let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<libc::rt_msghdr>()) };
+        let msglen = hdr.rtm_msglen as usize;
+        if msglen < HEADER || offset + msglen > buf.len() {
+            break;
+        }
+        let payload = &buf[offset + HEADER..offset + msglen];
+        offset += msglen;
+        if hdr.rtm_flags & libc::RTF_UP == 0 || hdr.rtm_flags & libc::RTF_IFSCOPE != 0 {
+            continue;
+        }
+        let (dst, mask_bits, mut iface, ifa) = parse_rt_addrs(hdr.rtm_addrs, payload);
+        let (Some(dst), Some(ifa)) = (dst, ifa) else { continue };
+        let prefix = if hdr.rtm_flags & libc::RTF_HOST != 0 {
+            32
+        } else {
+            mask_bits.unwrap_or(32)
+        };
+        let mask = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+        let key = (Ipv4Addr::from(u32::from(dst) & mask), prefix);
+        if iface.is_none() && hdr.rtm_index != 0 {
+            iface = if_names.entry(hdr.rtm_index).or_insert_with(|| {
+                let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
+                let ptr = unsafe { libc::if_indextoname(hdr.rtm_index as u32, name.as_mut_ptr()) };
+                if ptr.is_null() {
+                    String::new()
+                } else {
+                    unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            }).clone().into();
+            if iface.as_deref() == Some("") {
+                iface = None;
+            }
+        }
+        map.entry(key).or_insert((iface, ifa));
+    }
+    map
+}
+
+/// Reads the entire IPv4 kernel routing table once via `NET_RT_DUMP` so bulk
+/// `rt_ifa` checks across hundreds/thousands of direct routes cost one syscall
+/// and O(1) hash lookups instead of per-route sockets.
+#[cfg(target_os = "macos")]
+pub(crate) fn dump_route_ifas() -> Option<RouteIfaSnapshot> {
+    let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, libc::AF_INET, libc::NET_RT_DUMP, 0];
+    for _ in 0..3 {
+        let mut len: libc::size_t = 0;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len + len / 8 + 4096];
+        let mut actual = buf.len();
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut actual,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            buf.truncate(actual);
+            return Some(parse_rt_dump(&buf));
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn dump_route_ifas() -> Option<RouteIfaSnapshot> {
+    None
+}
+
+/// Evaluates one direct-route entry against a single `NET_RT_DUMP` snapshot
+/// and the live IPv4 list of `interface` in O(1) memory, zero sockets.
+/// Any `rt_ifa` still assigned to `interface` is considered healthy.
+pub(crate) fn check_entry_from_snapshot(
+    entry: &str,
+    interface: &str,
+    live_ips: &[Ipv4Addr],
+    snapshot: &RouteIfaSnapshot,
+) -> RouteIfaHealth {
+    if live_ips.is_empty() {
+        return RouteIfaHealth::Healthy;
+    }
+    let Some(key) = entry_prefix(entry) else {
+        return RouteIfaHealth::Healthy;
+    };
+    let Some((observed_if, observed_ifa)) = snapshot.get(&key) else {
+        return RouteIfaHealth::Healthy;
+    };
+    let same_card = observed_if.as_deref().is_none_or(|name| name == interface);
+    if same_card && !live_ips.contains(observed_ifa) {
+        return RouteIfaHealth::StaleIfa { observed: *observed_ifa };
+    }
+    RouteIfaHealth::Healthy
+}
+
+/// Queries XNU's routing table via `PF_ROUTE` `RTM_GET` for one critical target
+/// (VPN gateway, local DNS, proxy server).
 #[cfg(target_os = "macos")]
 pub(crate) fn kernel_route_ifa(dst: Ipv4Addr) -> Option<(Option<String>, Option<Ipv4Addr>)> {
     const HEADER: usize = std::mem::size_of::<libc::rt_msghdr>();
@@ -222,50 +490,10 @@ pub(crate) fn kernel_route_ifa(dst: Ipv4Addr) -> Option<(Option<String>, Option<
         if reply.rtm_errno != 0 {
             return None;
         }
-        let mut iface = None;
-        let mut ifa = None;
-        let mut payload = bytes.get(HEADER..).unwrap_or_default();
-        for bit in 0..libc::RTAX_MAX {
-            let flag = 1 << bit;
-            if reply.rtm_addrs & flag == 0 {
-                continue;
-            }
-            let Some(&len_byte) = payload.first() else { break };
-            let len = len_byte as usize;
-            let Some(addr_bytes) = payload.get(..len) else { break };
-            let family = addr_bytes.get(1).copied().unwrap_or_default() as i32;
-            match flag {
-                libc::RTA_IFP if family == libc::AF_LINK => {
-                    if let Some(&nlen) = addr_bytes.get(5) {
-                        if let Some(raw_name) = addr_bytes.get(8..8 + nlen as usize) {
-                            if let Ok(text) = std::str::from_utf8(raw_name) {
-                                if !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                                    iface = Some(text.to_owned());
-                                }
-                            }
-                        }
-                    }
-                }
-                libc::RTA_IFA if family == libc::AF_INET => {
-                    if let Ok(octets) = <[u8; 4]>::try_from(addr_bytes.get(4..8).unwrap_or_default()) {
-                        iface_or_ifa_assign(&mut ifa, Ipv4Addr::from(octets));
-                    }
-                }
-                _ => {}
-            }
-            let step = len.max(1).next_multiple_of(4);
-            payload = payload.get(step..).unwrap_or_default();
-        }
+        let (_, _, iface, ifa) = parse_rt_addrs(reply.rtm_addrs, bytes.get(HEADER..).unwrap_or_default());
         return Some((iface, ifa));
     }
     None
-}
-
-#[cfg(target_os = "macos")]
-fn iface_or_ifa_assign(slot: &mut Option<Ipv4Addr>, ip: Ipv4Addr) {
-    if !ip.is_unspecified() {
-        *slot = Some(ip);
-    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -273,9 +501,9 @@ pub(crate) fn kernel_route_ifa(_dst: Ipv4Addr) -> Option<(Option<String>, Option
     None
 }
 
-/// Zero-packet UDP `connect(2)` against `dst`: exercises the kernel route
-/// lookup and `in_pcbladdr` source-address selection without transmitting any
-/// network packet, catching stale `rt_ifa` (`EADDRNOTAVAIL`) immediately.
+/// Zero-packet UDP `connect(2)` reserved strictly for critical destinations
+/// (VPN gateway, local DNS, proxy server): catches `EADDRNOTAVAIL` (49)
+/// without sending any packet.
 pub(crate) fn udp_connect_health(dst: Ipv4Addr) -> RouteIfaHealth {
     let Ok(socket) = crate::child_io::raw_socket(libc::AF_INET, libc::SOCK_DGRAM, 0) else {
         return RouteIfaHealth::Healthy;
@@ -309,11 +537,12 @@ pub(crate) fn udp_connect_health(dst: Ipv4Addr) -> RouteIfaHealth {
     }
 }
 
-/// Evaluates whether the kernel route currently selected for `dst` has a live
-/// source interface address on `interface`.
+/// Critical-target `rt_ifa` check (VPN gateway, local DNS, proxy server).
+/// Any `rt_ifa` currently present on `interface` is considered healthy (even
+/// when the interface holds multiple addresses or aliases).
 pub(crate) fn check_route_ifa(
     dst: Ipv4Addr,
-    expected_local: Option<Ipv4Addr>,
+    _expected_local: Option<Ipv4Addr>,
     interface: &str,
 ) -> RouteIfaHealth {
     let live_ips = interface_ipv4s(interface);
@@ -321,13 +550,6 @@ pub(crate) fn check_route_ifa(
         let same_card = observed_if.as_deref().is_none_or(|name| name == interface);
         if same_card && !live_ips.is_empty() && !live_ips.contains(&observed_ifa) {
             return RouteIfaHealth::StaleIfa { observed: observed_ifa };
-        }
-        if same_card {
-            if let Some(expected) = expected_local {
-                if observed_ifa != expected && !live_ips.contains(&observed_ifa) {
-                    return RouteIfaHealth::StaleIfa { observed: observed_ifa };
-                }
-            }
         }
     }
     udp_connect_health(dst)

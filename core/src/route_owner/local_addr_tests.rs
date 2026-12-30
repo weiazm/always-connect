@@ -112,7 +112,7 @@ impl Kernel for MockKernel {
         true
     }
 
-    fn local_ipv4(&self, _interface: &str) -> Option<Ipv4Addr> {
+    fn local_ipv4(&self, _interface: &str, _router: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
         *self.local.lock().unwrap()
     }
 
@@ -365,12 +365,186 @@ fn proxy_only_same_network_ip_change_refreshes_and_throttles_flapping() {
         let st: serde_json::Value = serde_json::from_str(&session.status_json()).unwrap();
         assert_eq!(st["proxyOnly"], true);
     }
-    // 4th succeeds; 5th+ within 60s are throttled without crashing or tearing down proxy-only.
-    session.update_network(net("192.168.127.13"));
+    // 4th succeeds; 5th+ within 60s are throttled and saved in pending_ip_refresh.
+    let t0 = Instant::now();
+    let _ = session.update_network_at(net("192.168.127.13"), t0);
+    let mut deferred = None;
     for i in 14..20 {
-        session.update_network(net(&format!("192.168.127.{i}")));
+        deferred = session.update_network_at(net(&format!("192.168.127.{i}")), t0 + Duration::from_secs(1));
     }
+    assert!(deferred.is_some(), "5th+ change must return cooldown duration for deferred retry");
+    // Before cooldown elapses, flush stays deferred.
+    assert!(session.flush_pending_ip_refresh(t0 + Duration::from_secs(5)).is_some());
+    // After cooldown expires, flush applies the LAST IP (.19) so proxy-only never gets stuck.
+    assert!(session.flush_pending_ip_refresh(t0 + Duration::from_secs(62)).is_none());
     let st: serde_json::Value = serde_json::from_str(&session.status_json()).unwrap();
     assert_eq!(st["proxyOnly"], true);
     session.stop();
+}
+
+#[test]
+fn select_ipv4_prefers_router_subnet_and_alias_on_same_card_is_healthy() {
+    let router: Ipv4Addr = "192.168.127.1".parse().unwrap();
+    let mask24 = u32::from(Ipv4Addr::new(255, 255, 255, 0));
+    let mask16 = u32::from(Ipv4Addr::new(255, 255, 0, 0));
+    let other_net: Ipv4Addr = "10.0.0.5".parse().unwrap();
+    let alias_a: Ipv4Addr = "192.168.127.20".parse().unwrap();
+    let alias_b: Ipv4Addr = "192.168.127.10".parse().unwrap();
+    // Order-independent: always picks subnet-matched lowest IP (192.168.127.10), not 10.0.0.5.
+    assert_eq!(
+        select_ipv4_for_router(&[(other_net, mask16), (alias_a, mask24), (alias_b, mask24)], Some(router)),
+        Some(alias_b)
+    );
+    assert_eq!(
+        select_ipv4_for_router(&[(alias_b, mask24), (other_net, mask16), (alias_a, mask24)], Some(router)),
+        Some(alias_b)
+    );
+    // Any live address on the same interface is healthy in snapshot check (no spurious refresh).
+    let mut snap = RouteIfaSnapshot::new();
+    snap.insert(("203.0.113.10".parse().unwrap(), 32), (Some("en0".into()), alias_a));
+    snap.insert(("203.0.113.11".parse().unwrap(), 32), (Some("en0".into()), "192.168.127.99".parse().unwrap()));
+    let live = vec![other_net, alias_b, alias_a];
+    assert_eq!(check_entry_from_snapshot("203.0.113.10", "en0", &live, &snap), RouteIfaHealth::Healthy);
+    assert!(check_entry_from_snapshot("203.0.113.11", "en0", &live, &snap).needs_refresh());
+}
+
+#[test]
+fn pin_gateway_ignores_offline_unreachable_and_throttles_refresh_storm() {
+    struct OfflineOrThrottledKernel {
+        health: Mutex<RouteIfaHealth>,
+        allow_refresh: Mutex<bool>,
+        commands: Mutex<Vec<Vec<String>>>,
+    }
+    impl Kernel for OfflineOrThrottledKernel {
+        fn table(&self) -> Option<String> {
+            Some(sample_table(&[
+                ("default", ROUTER, "UGScIg", "en0"),
+                (GW_IP, ROUTER, "UGHS", "en0"),
+            ]))
+        }
+        fn interface_exists(&self, _: &str) -> bool { true }
+        fn identities(&self, _: &Tunnel) -> Identity { Identity::Matches }
+        fn physical(&self, _: &crate::direct_routes::table::Table<'_>, _: Option<&Physical>) -> Option<Physical> {
+            Some(Physical::parse("en0", ROUTER)?.with_local(Some(IP_A)))
+        }
+        fn route(&self, args: &[&str]) -> bool {
+            self.commands.lock().unwrap().push(args.iter().map(|s| (*s).to_owned()).collect());
+            true
+        }
+        fn remove_dns(&self, _: &str) -> bool { true }
+        fn local_ipv4(&self, _: &str, _: Option<Ipv4Addr>) -> Option<Ipv4Addr> { Some(IP_A) }
+        fn allow_refresh(&self) -> bool { *self.allow_refresh.lock().unwrap() }
+        fn route_ifa_health(&self, _: Ipv4Addr, _: Option<Ipv4Addr>, _: &str) -> RouteIfaHealth {
+            *self.health.lock().unwrap()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = OfflineOrThrottledKernel {
+        health: Mutex::new(RouteIfaHealth::Unreachable(libc::ENETUNREACH)),
+        allow_refresh: Mutex::new(true),
+        commands: Mutex::new(Vec::new()),
+    };
+    let owner = RouteOwner { dir: dir.path(), boot: "B1", kernel: &kernel };
+    let path_a = Physical::parse("en0", ROUTER).unwrap().with_local(Some(IP_A));
+    let mut session = Session {
+        tunnel: Some(Tunnel { name: "utun4".into(), index: 4, address: "198.18.200.2".parse().unwrap() }),
+        physical: Some(path_a.clone()),
+        gateway: Some(GW_IP.parse().unwrap()),
+        gateway_owners: vec![path_a.clone()],
+        dns_tunnels: vec![],
+    };
+    // 1. Offline ENETUNREACH must NOT trigger any route rewrite.
+    owner.pin_gateway(&mut session, &path_a).expect("retains on offline unreachable");
+    assert!(kernel.commands.lock().unwrap().is_empty(), "offline Unreachable must never rewrite routes");
+
+    // 2. StaleIfa while throttled must NOT issue route mutations either.
+    *kernel.health.lock().unwrap() = RouteIfaHealth::StaleIfa { observed: IP_B };
+    *kernel.allow_refresh.lock().unwrap() = false;
+    owner.pin_gateway(&mut session, &path_a).expect("throttled refresh returns Ok without thrashing");
+    assert!(kernel.commands.lock().unwrap().is_empty(), "throttled refresh must not mutate kernel routes");
+}
+
+#[test]
+fn check_paths_rechecks_after_partial_repair_and_reports_unhealthy_when_other_critical_stays_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let direct = DirectRoutes::new(dir.path().join(LEDGER), "B1".into(), false);
+    let gw: Ipv4Addr = GW_IP.parse().unwrap();
+    let dns: Ipv4Addr = "192.0.2.53".parse().unwrap();
+    let gw_fixed = Arc::new(Mutex::new(false));
+    let gw_f_w = Arc::clone(&gw_fixed);
+    direct.test_local_ip_hook(Box::new(|_| Some(IP_B)));
+    // Gateway gets fixed, but local DNS stays stale even after repair.
+    let gw_f_h = Arc::clone(&gw_fixed);
+    direct.test_ifa_health_hook(Box::new(move |ip, _, _| {
+        if ip == gw && *gw_f_h.lock().unwrap() {
+            RouteIfaHealth::Healthy
+        } else {
+            RouteIfaHealth::StaleIfa { observed: IP_A }
+        }
+    }));
+    direct.test_route_table(
+        Box::new(move |args| {
+            if args.contains(&GW_IP) { *gw_f_w.lock().unwrap() = true; }
+            0
+        }),
+        Box::new(|| Output {
+            ok: true,
+            text: sample_table(&[
+                ("default", "198.18.200.2", "UGScg", "utun4"),
+                ("default", ROUTER, "UGScIg", "en0"),
+                (GW_IP, ROUTER, "UGHS", "en0"),
+                ("192.0.2.53", ROUTER, "UGHS", "en0"),
+            ]),
+        }),
+    );
+    direct.test_attached_networks(vec![(
+        u32::from(Ipv4Addr::new(192, 168, 127, 0)),
+        u32::from(Ipv4Addr::new(192, 168, 127, 255)),
+    )]);
+
+    let outcome = crate::route_owner::check_paths(
+        &direct,
+        dir.path(),
+        "B1",
+        &[(Role::Gateway, gw), (Role::Dns, dns)],
+        Some(ROUTER),
+        "en0",
+        "换网",
+        false,
+    );
+    assert!(outcome.repaired >= 1, "gateway was repaired");
+    assert!(!outcome.healthy, "must recheck and stay unhealthy while DNS is still stale");
+}
+
+#[test]
+fn benchmark_1000_direct_routes_snapshot_check_is_fast() {
+    let live = vec![IP_B];
+    let mut snapshot = RouteIfaSnapshot::with_capacity(1024);
+    let mut entries = Vec::with_capacity(1000);
+    for i in 0u32..1000 {
+        let ip = Ipv4Addr::new(198, 51, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+        let ifa = if i % 10 == 0 { IP_A } else { IP_B };
+        snapshot.insert((ip, 32), (Some("en0".into()), ifa));
+        entries.push(ip.to_string());
+    }
+    let started = Instant::now();
+    let stale: usize = entries
+        .iter()
+        .filter(|e| check_entry_from_snapshot(e, "en0", &live, &snapshot).needs_refresh())
+        .count();
+    let elapsed = started.elapsed();
+    // Also exercise real NET_RT_DUMP on macOS to verify single-syscall overhead.
+    let dump_started = Instant::now();
+    let real_dump = dump_route_ifas();
+    let dump_elapsed = dump_started.elapsed();
+    eprintln!(
+        "1000-route snapshot check: {:?} (stale={stale}), real NET_RT_DUMP: {:?} (rows={})",
+        elapsed,
+        dump_elapsed,
+        real_dump.as_ref().map_or(0, HashMap::len)
+    );
+    assert_eq!(stale, 100);
+    assert!(elapsed < Duration::from_millis(50), "1000-route check too slow: {elapsed:?}");
+    assert!(dump_elapsed < Duration::from_millis(50), "NET_RT_DUMP too slow: {dump_elapsed:?}");
 }

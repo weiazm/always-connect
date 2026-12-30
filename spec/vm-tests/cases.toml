@@ -8765,7 +8765,7 @@ expect = [
   "全部状态下静态路由按（网卡、路由器、本机地址）身份与内核 rt_ifa 核验重建，不再出现 EADDRNOTAVAIL 死循环",
   "断线保护开着时间隙全程零泄漏；关着时不误开启拦网；断开 5 秒内恢复直连",
 ]
-refs = ["DESIGN §149"]
+refs = ["DESIGN §148.6"]
 notes = "ENV-03 实跑复现：同网换 IP 后 macOS 内核保留静态主机路由旧 rt_ifa，导致网关连接反复报 POSIXErrorCode 49 (Can't assign requested address) 且 path check 仅看路由表误报「通」；本用例覆盖同网换 IP 的其余全部运行状态"
 
 # ───────────────────────── C-09 时间与过期（DESIGN §148） ─────────────────────────
