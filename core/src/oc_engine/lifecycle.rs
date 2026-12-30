@@ -1277,12 +1277,12 @@ impl Shared {
         }
     }
 
-    fn remove_manual_flag(&self, c: &mut Core) {
+    pub(super) fn remove_manual_flag(&self, c: &mut Core) {
         let _ = std::fs::remove_file(c.manual_flag_path());
         c.manual_flag_installed = false;
     }
 
-    fn install_manual_flag(&self, c: &mut Core) {
+    pub(super) fn install_manual_flag(&self, c: &mut Core) {
         if self.install_manual_flag_file() {
             c.manual_flag_installed = true;
         } else {

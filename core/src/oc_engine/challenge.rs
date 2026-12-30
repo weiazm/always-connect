@@ -44,7 +44,7 @@ const MAX_REPLY_BYTES: usize = 16 * 1024;
 
 #[derive(Default)]
 pub(super) struct State {
-    stdin: Option<ChildStdin>,
+    pub(super) stdin: Option<ChildStdin>,
     /// Accumulated `< ` body lines of the current HTTP reply.
     reply: String,
     /// The password inputs the login password goes into: the first one of a

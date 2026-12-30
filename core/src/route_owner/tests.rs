@@ -942,3 +942,92 @@ fn round2_route_owner_check_paths_and_high_risk_mutants_killed() {
     assert!(recorded.iter().any(|c| c.starts_with(&["-n".into(), "add".into(), "-host".into(), "192.0.2.53".into()])),
         "stale refresh fallback must re-add: {recorded:?}");
 }
+
+#[test]
+fn round2_check_paths_direct_moves_and_failure_accounting_mutants_killed() {
+    use crate::direct_routes::DirectRoutes;
+    use crate::network_check::Output;
+    use crate::route_health::Role;
+
+    // 1. direct_moves > 0 with unreadable table during repoint_via accounts failed += direct_moves and healthy=false.
+    let dir = tempfile::tempdir().unwrap();
+    let direct = DirectRoutes::new(dir.path().join(LEDGER), "B1".into(), false);
+    let added = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reads_after_arm = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let added_r = std::sync::Arc::clone(&added);
+    let added_w = std::sync::Arc::clone(&added);
+    let reads_r = std::sync::Arc::clone(&reads_after_arm);
+    let armed_r = std::sync::Arc::clone(&armed);
+    direct.test_attached_networks(vec![(
+        u32::from(Ipv4Addr::new(198, 51, 100, 0)),
+        u32::from(Ipv4Addr::new(198, 51, 100, 255)),
+    )]);
+    direct.test_route_table(
+        Box::new(move |args| {
+            if args.contains(&"add") {
+                added_w.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            0
+        }),
+        Box::new(move || {
+            if armed_r.load(std::sync::atomic::Ordering::SeqCst) {
+                let n = reads_r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n >= 1 {
+                    return Output { ok: false, text: String::new() };
+                }
+            }
+            Output {
+                ok: true,
+                text: if added_r.load(std::sync::atomic::Ordering::SeqCst) {
+                    "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n203.0.113.77 192.0.2.1 UGHS en0\n".into()
+                } else {
+                    "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n".into()
+                },
+            }
+        }),
+    );
+    assert!(direct.add_via(&["203.0.113.77".into()], "192.0.2.1", Some("en0")));
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out_fail = check_paths(
+        &direct,
+        dir.path(),
+        "B1",
+        &[(Role::Proxy, Ipv4Addr::new(203, 0, 113, 77))],
+        Some("198.51.100.1"),
+        "en0",
+        "换网",
+        false,
+    );
+    assert!(!out_fail.healthy, "failing repoint_via must stay unhealthy: {out_fail:?}");
+    assert_eq!(out_fail.repaired, 0);
+    assert_eq!(out_fail.failed, 1);
+
+    // 2. Fix::Delete failure increments failed += 1 and keeps healthy=false.
+    let dir2 = tempfile::tempdir().unwrap();
+    let direct2 = DirectRoutes::new(dir2.path().join(LEDGER), "B1".into(), false);
+    direct2.test_attached_networks(vec![(
+        u32::from(Ipv4Addr::new(198, 51, 100, 0)),
+        u32::from(Ipv4Addr::new(198, 51, 100, 255)),
+    )]);
+    direct2.test_commands(
+        Box::new(|_| 1),
+        Output {
+            ok: true,
+            text: "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n192.0.2.53 192.0.2.1 UGHS en0\n".into(),
+        },
+    );
+    let out_del_fail = check_paths(
+        &direct2,
+        dir2.path(),
+        "B1",
+        &[(Role::Dns, Ipv4Addr::new(192, 0, 2, 53))],
+        Some("198.51.100.1"),
+        "en0",
+        "换网",
+        false,
+    );
+    assert!(!out_del_fail.healthy);
+    assert_eq!(out_del_fail.repaired, 0);
+    assert_eq!(out_del_fail.failed, 1);
+}

@@ -258,13 +258,47 @@ pub(crate) fn interface_ipv4_for_router(
     select_ipv4_for_router(&entries, router)
 }
 
-#[cfg(target_os = "macos")]
-fn parse_rt_addrs(rtm_addrs: i32, mut payload: &[u8]) -> (Option<Ipv4Addr>, Option<u8>, Option<String>, Option<Ipv4Addr>) {
+// Darwin PF_ROUTE / NET_RT_DUMP wire constants & header layout (matching
+// <net/route.h> and <sys/socket.h>, verified against libc on macOS in tests).
+pub(crate) const DARWIN_AF_INET: i32 = 2;
+pub(crate) const DARWIN_AF_LINK: i32 = 18;
+pub(crate) const DARWIN_RTAX_MAX: usize = 8;
+pub(crate) const DARWIN_RTA_DST: i32 = 0x1;
+pub(crate) const DARWIN_RTA_NETMASK: i32 = 0x4;
+pub(crate) const DARWIN_RTA_IFP: i32 = 0x10;
+pub(crate) const DARWIN_RTA_IFA: i32 = 0x20;
+pub(crate) const DARWIN_RTM_VERSION: u8 = 5;
+pub(crate) const DARWIN_RTM_GET: u8 = 0x4;
+pub(crate) const DARWIN_RTF_UP: i32 = 0x1;
+pub(crate) const DARWIN_RTF_HOST: i32 = 0x4;
+pub(crate) const DARWIN_RTF_IFSCOPE: i32 = 0x100_0000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct DarwinRtMsghdr {
+    pub(crate) rtm_msglen: u16,
+    pub(crate) rtm_version: u8,
+    pub(crate) rtm_type: u8,
+    pub(crate) rtm_index: u16,
+    pub(crate) _pad: u16,
+    pub(crate) rtm_flags: i32,
+    pub(crate) rtm_addrs: i32,
+    pub(crate) rtm_pid: i32,
+    pub(crate) rtm_seq: i32,
+    pub(crate) rtm_errno: i32,
+    pub(crate) rtm_use: i32,
+    pub(crate) rtm_inits: u32,
+    pub(crate) rtm_rmx: [u32; 14],
+}
+
+pub(crate) const DARWIN_RT_MSGHDR_LEN: usize = std::mem::size_of::<DarwinRtMsghdr>();
+
+pub(crate) fn parse_rt_addrs(rtm_addrs: i32, mut payload: &[u8]) -> (Option<Ipv4Addr>, Option<u8>, Option<String>, Option<Ipv4Addr>) {
     let mut dst = None;
     let mut netmask_bits = None;
     let mut iface = None;
     let mut ifa = None;
-    for bit in 0..libc::RTAX_MAX {
+    for bit in 0..DARWIN_RTAX_MAX {
         let flag = 1 << bit;
         if rtm_addrs & flag == 0 {
             continue;
@@ -274,12 +308,12 @@ fn parse_rt_addrs(rtm_addrs: i32, mut payload: &[u8]) -> (Option<Ipv4Addr>, Opti
         let Some(addr_bytes) = payload.get(..len) else { break };
         let family = addr_bytes.get(1).copied().unwrap_or_default() as i32;
         match flag {
-            libc::RTA_DST if family == libc::AF_INET => {
+            DARWIN_RTA_DST if family == DARWIN_AF_INET => {
                 if let Ok(octets) = <[u8; 4]>::try_from(addr_bytes.get(4..8).unwrap_or_default()) {
                     dst = Some(Ipv4Addr::from(octets));
                 }
             }
-            libc::RTA_NETMASK => {
+            DARWIN_RTA_NETMASK => {
                 // BSD truncated sockaddr_in netmask: bytes 4..len hold high
                 // octets of the mask (len==0 means /0 default).
                 let mut octets = [0u8; 4];
@@ -292,7 +326,7 @@ fn parse_rt_addrs(rtm_addrs: i32, mut payload: &[u8]) -> (Option<Ipv4Addr>, Opti
                     netmask_bits = Some(mask.leading_ones() as u8);
                 }
             }
-            libc::RTA_IFP if family == libc::AF_LINK => {
+            DARWIN_RTA_IFP if family == DARWIN_AF_LINK => {
                 if let Some(&nlen) = addr_bytes.get(5) {
                     if let Some(raw_name) = addr_bytes.get(8..8 + nlen as usize) {
                         if let Ok(text) = std::str::from_utf8(raw_name) {
@@ -303,7 +337,7 @@ fn parse_rt_addrs(rtm_addrs: i32, mut payload: &[u8]) -> (Option<Ipv4Addr>, Opti
                     }
                 }
             }
-            libc::RTA_IFA if family == libc::AF_INET => {
+            DARWIN_RTA_IFA if family == DARWIN_AF_INET => {
                 if let Ok(octets) = <[u8; 4]>::try_from(addr_bytes.get(4..8).unwrap_or_default()) {
                     let ip = Ipv4Addr::from(octets);
                     if !ip.is_unspecified() {
@@ -319,28 +353,32 @@ fn parse_rt_addrs(rtm_addrs: i32, mut payload: &[u8]) -> (Option<Ipv4Addr>, Opti
     (dst, netmask_bits, iface, ifa)
 }
 
-/// Parses a macOS `NET_RT_DUMP` buffer into `(masked_dst, prefix_len) -> (iface, rt_ifa)`.
-/// Uses `if_indextoname` fallback when `RTA_IFP` is absent from a dump entry.
-#[cfg(target_os = "macos")]
-pub(crate) fn parse_rt_dump(buf: &[u8]) -> RouteIfaSnapshot {
-    const HEADER: usize = std::mem::size_of::<libc::rt_msghdr>();
+/// Cross-platform pure parser for a macOS `NET_RT_DUMP` buffer into
+/// `(masked_dst, prefix_len) -> (iface, rt_ifa)`, with an injectable
+/// interface-index resolver for entries lacking `RTA_IFP`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_rt_dump_with(
+    buf: &[u8],
+    mut resolve_if_index: impl FnMut(u16) -> Option<String>,
+) -> RouteIfaSnapshot {
+    const HEADER: usize = DARWIN_RT_MSGHDR_LEN;
     let mut map = HashMap::new();
     let mut if_names: HashMap<u16, String> = HashMap::new();
     let mut offset = 0usize;
     while offset + HEADER <= buf.len() {
-        let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<libc::rt_msghdr>()) };
+        let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<DarwinRtMsghdr>()) };
         let msglen = hdr.rtm_msglen as usize;
         if msglen < HEADER || offset + msglen > buf.len() {
             break;
         }
         let payload = &buf[offset + HEADER..offset + msglen];
         offset += msglen;
-        if hdr.rtm_flags & libc::RTF_UP == 0 || hdr.rtm_flags & libc::RTF_IFSCOPE != 0 {
+        if hdr.rtm_flags & DARWIN_RTF_UP == 0 || hdr.rtm_flags & DARWIN_RTF_IFSCOPE != 0 {
             continue;
         }
         let (dst, mask_bits, mut iface, ifa) = parse_rt_addrs(hdr.rtm_addrs, payload);
         let (Some(dst), Some(ifa)) = (dst, ifa) else { continue };
-        let prefix = if hdr.rtm_flags & libc::RTF_HOST != 0 {
+        let prefix = if hdr.rtm_flags & DARWIN_RTF_HOST != 0 {
             32
         } else {
             mask_bits.unwrap_or(32)
@@ -348,24 +386,36 @@ pub(crate) fn parse_rt_dump(buf: &[u8]) -> RouteIfaSnapshot {
         let mask = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
         let key = (Ipv4Addr::from(u32::from(dst) & mask), prefix);
         if iface.is_none() && hdr.rtm_index != 0 {
-            iface = if_names.entry(hdr.rtm_index).or_insert_with(|| {
-                let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
-                let ptr = unsafe { libc::if_indextoname(hdr.rtm_index as u32, name.as_mut_ptr()) };
-                if ptr.is_null() {
-                    String::new()
-                } else {
-                    unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
-                        .to_string_lossy()
-                        .into_owned()
-                }
-            }).clone().into();
-            if iface.as_deref() == Some("") {
-                iface = None;
+            let resolved = if_names
+                .entry(hdr.rtm_index)
+                .or_insert_with(|| resolve_if_index(hdr.rtm_index).unwrap_or_default())
+                .clone();
+            if !resolved.is_empty() {
+                iface = Some(resolved);
             }
         }
         map.entry(key).or_insert((iface, ifa));
     }
     map
+}
+
+/// Parses a macOS `NET_RT_DUMP` buffer into `(masked_dst, prefix_len) -> (iface, rt_ifa)`.
+/// Uses `if_indextoname` fallback when `RTA_IFP` is absent from a dump entry.
+#[cfg(target_os = "macos")]
+pub(crate) fn parse_rt_dump(buf: &[u8]) -> RouteIfaSnapshot {
+    parse_rt_dump_with(buf, |index| {
+        let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
+        let ptr = unsafe { libc::if_indextoname(index as u32, name.as_mut_ptr()) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(
+                unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        }
+    })
 }
 
 /// Reads the entire IPv4 kernel routing table once via `NET_RT_DUMP` so bulk
@@ -442,37 +492,75 @@ pub(crate) fn check_entry_from_snapshot(
     RouteIfaHealth::Healthy
 }
 
+/// Builds a Darwin `PF_ROUTE` `RTM_GET` request packet for `dst`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn build_rtm_get_request(dst: Ipv4Addr, pid: i32, seq: i32) -> [u8; DARWIN_RT_MSGHDR_LEN + 36] {
+    const HEADER: usize = DARWIN_RT_MSGHDR_LEN;
+    let mut sa = [0u8; 16];
+    sa[0] = 16;
+    sa[1] = DARWIN_AF_INET as u8;
+    sa[4..8].copy_from_slice(&dst.octets());
+
+    let mut msg = [0u8; HEADER + 36];
+    let length = msg.len();
+    let mut header: DarwinRtMsghdr = unsafe { std::mem::zeroed() };
+    header.rtm_msglen = length as u16;
+    header.rtm_version = DARWIN_RTM_VERSION;
+    header.rtm_type = DARWIN_RTM_GET;
+    header.rtm_addrs = DARWIN_RTA_DST | DARWIN_RTA_IFP;
+    header.rtm_pid = pid;
+    header.rtm_seq = seq;
+    unsafe { std::ptr::write_unaligned(msg.as_mut_ptr().cast::<DarwinRtMsghdr>(), header) };
+    let ifp_offset = HEADER + sa.len();
+    msg[HEADER..ifp_offset].copy_from_slice(&sa);
+    msg[ifp_offset] = 20;
+    msg[ifp_offset + 1] = DARWIN_AF_LINK as u8;
+    msg
+}
+
+/// Parses one `PF_ROUTE` `RTM_GET` datagram.
+/// Returns `None` if the message does not match `(expected_pid, expected_seq)`
+/// or `RTM_GET` (caller should keep reading), `Some(None)` if the kernel
+/// reported a non-zero `rtm_errno`, or `Some(Some((iface, ifa)))` on match.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_rtm_get_reply(
+    bytes: &[u8],
+    expected_pid: i32,
+    expected_seq: i32,
+) -> Option<Option<(Option<String>, Option<Ipv4Addr>)>> {
+    const HEADER: usize = DARWIN_RT_MSGHDR_LEN;
+    if bytes.len() < HEADER {
+        return None;
+    }
+    let reply = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<DarwinRtMsghdr>()) };
+    if reply.rtm_seq != expected_seq
+        || reply.rtm_pid != expected_pid
+        || reply.rtm_type != DARWIN_RTM_GET
+    {
+        return None;
+    }
+    if reply.rtm_errno != 0 {
+        return Some(None);
+    }
+    let (_, _, iface, ifa) = parse_rt_addrs(reply.rtm_addrs, bytes.get(HEADER..).unwrap_or_default());
+    Some(Some((iface, ifa)))
+}
+
 /// Queries XNU's routing table via `PF_ROUTE` `RTM_GET` for one critical target
 /// (VPN gateway, local DNS, proxy server).
 #[cfg(target_os = "macos")]
 pub(crate) fn kernel_route_ifa(dst: Ipv4Addr) -> Option<(Option<String>, Option<Ipv4Addr>)> {
-    const HEADER: usize = std::mem::size_of::<libc::rt_msghdr>();
-    let mut sa = [0u8; 16];
-    sa[0] = 16;
-    sa[1] = libc::AF_INET as u8;
-    sa[4..8].copy_from_slice(&dst.octets());
-
     let socket = crate::child_io::raw_socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_INET).ok()?;
     let fd = socket.as_raw_fd();
-    let mut msg = [0u8; 2048];
-    let length = HEADER + sa.len() + 20;
-    let mut header: libc::rt_msghdr = unsafe { std::mem::zeroed() };
-    header.rtm_msglen = length as u16;
-    header.rtm_version = libc::RTM_VERSION as u8;
-    header.rtm_type = libc::RTM_GET as u8;
-    header.rtm_addrs = libc::RTA_DST | libc::RTA_IFP;
-    header.rtm_pid = unsafe { libc::getpid() };
+    let pid = unsafe { libc::getpid() };
     static SEQUENCE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(10_000);
-    header.rtm_seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    unsafe { std::ptr::write_unaligned(msg.as_mut_ptr().cast::<libc::rt_msghdr>(), header) };
-    let ifp_offset = HEADER + sa.len();
-    msg[HEADER..ifp_offset].copy_from_slice(&sa);
-    msg[ifp_offset] = 20;
-    msg[ifp_offset + 1] = libc::AF_LINK as u8;
+    let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let req = build_rtm_get_request(dst, pid, seq);
 
-    if unsafe { libc::send(fd, msg.as_ptr().cast(), length, libc::MSG_DONTWAIT) } != length as isize {
+    if unsafe { libc::send(fd, req.as_ptr().cast(), req.len(), libc::MSG_DONTWAIT) } != req.len() as isize {
         return None;
     }
+    let mut msg = [0u8; 2048];
     let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     let until = Instant::now() + Duration::from_millis(35);
     while Instant::now() < until {
@@ -484,21 +572,9 @@ pub(crate) fn kernel_route_ifa(dst: Ipv4Addr) -> Option<(Option<String>, Option<
         let Some(bytes) = usize::try_from(size).ok().and_then(|n| msg.get(..n)) else {
             return None;
         };
-        if bytes.len() < HEADER {
-            continue;
+        if let Some(matched) = parse_rtm_get_reply(bytes, pid, seq) {
+            return matched;
         }
-        let reply = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<libc::rt_msghdr>()) };
-        if reply.rtm_seq != header.rtm_seq
-            || reply.rtm_pid != header.rtm_pid
-            || reply.rtm_type as i32 != libc::RTM_GET
-        {
-            continue;
-        }
-        if reply.rtm_errno != 0 {
-            return None;
-        }
-        let (_, _, iface, ifa) = parse_rt_addrs(reply.rtm_addrs, bytes.get(HEADER..).unwrap_or_default());
-        return Some((iface, ifa));
     }
     None
 }
@@ -544,6 +620,22 @@ pub(crate) fn udp_connect_health(dst: Ipv4Addr) -> RouteIfaHealth {
     }
 }
 
+/// Pure decision for critical-target `rt_ifa` health given an observed
+/// `(iface, rt_ifa)` pair from `RTM_GET` and the interface's live IPv4s.
+pub(crate) fn evaluate_route_ifa_observation(
+    observed: Option<(Option<String>, Option<Ipv4Addr>)>,
+    interface: &str,
+    live_ips: &[Ipv4Addr],
+) -> Option<RouteIfaHealth> {
+    if let Some((observed_if, Some(observed_ifa))) = observed {
+        let same_card = observed_if.as_deref().is_none_or(|name| name == interface);
+        if same_card && !live_ips.is_empty() && !live_ips.contains(&observed_ifa) {
+            return Some(RouteIfaHealth::StaleIfa { observed: observed_ifa });
+        }
+    }
+    None
+}
+
 /// Critical-target `rt_ifa` check (VPN gateway, local DNS, proxy server).
 /// Any `rt_ifa` currently present on `interface` is considered healthy (even
 /// when the interface holds multiple addresses or aliases).
@@ -553,11 +645,8 @@ pub(crate) fn check_route_ifa(
     interface: &str,
 ) -> RouteIfaHealth {
     let live_ips = interface_ipv4s(interface);
-    if let Some((observed_if, Some(observed_ifa))) = kernel_route_ifa(dst) {
-        let same_card = observed_if.as_deref().is_none_or(|name| name == interface);
-        if same_card && !live_ips.is_empty() && !live_ips.contains(&observed_ifa) {
-            return RouteIfaHealth::StaleIfa { observed: observed_ifa };
-        }
+    if let Some(stale) = evaluate_route_ifa_observation(kernel_route_ifa(dst), interface, &live_ips) {
+        return stale;
     }
     udp_connect_health(dst)
 }
