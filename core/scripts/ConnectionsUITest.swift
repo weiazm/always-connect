@@ -234,8 +234,10 @@ struct ConnectionsUITest {
         checkPanelWords(HelperClient.shared)
         checkPanelLayout()
         NetworkCardTest.run()
+        UpdatePreviewRender.runChecks()
         checkWizard()
         if let output = ProcessInfo.processInfo.environment["AC_EGRESS_RENDER_DIR"] { renderEgress(to: output); NetworkCardTest.render(to: output) }
+        if let output = ProcessInfo.processInfo.environment["AC_UPDATE_RENDER_DIR"] { UpdatePreviewRender.render(to: output) }
         // Use the real settings process' snapshot entry. A late engine state
         // can still say connected while the menu App reports a trust failure.
         let manager = HelperClient.shared

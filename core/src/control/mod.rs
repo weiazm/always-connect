@@ -354,6 +354,58 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
             .unwrap_or("未知版本")
             .into();
     }
+    if action == "app.update.check" {
+        let result = &value["result"];
+        if let Some(message) = result["message"].as_str() {
+            return message.into();
+        }
+        if let Some(version) = result["version"].as_str() {
+            let mut lines = Vec::new();
+            let pre = if result["prerelease"] == true { "（预发布）" } else { "" };
+            lines.push(format!("有新版本 {version}{pre}"));
+            let groups = result["groups"].as_array().map_or(&[][..], Vec::as_slice);
+            if !groups.is_empty() {
+                let version_count = result["version_count"].as_u64().unwrap_or(1);
+                let truncated = result["truncated"] == true;
+                let multi = version_count > 1 || truncated;
+                if multi {
+                    if !truncated {
+                        if let Some(from) = result["from_version"].as_str() {
+                            lines.push(format!("包含 {from}～{version} 共 {version_count} 个版本的改动"));
+                        }
+                    } else {
+                        lines.push("包含多个版本的改动".into());
+                    }
+                }
+                for group in groups {
+                    if multi {
+                        if let Some(gv) = group["version"].as_str() {
+                            lines.push(gv.into());
+                        }
+                    }
+                    let items = group["items"].as_array().map_or(&[][..], Vec::as_slice);
+                    for item in items {
+                        if let Some(text) = item.as_str() {
+                            lines.push(format!("  - {text}"));
+                        }
+                    }
+                    let total = group["total"].as_u64().unwrap_or(items.len() as u64);
+                    if total > items.len() as u64 {
+                        lines.push(format!("  另有 {} 项见发布页", total - items.len() as u64));
+                    }
+                }
+                if truncated {
+                    lines.push("更早的改动见发布页".into());
+                } else {
+                    let older = result["older_versions"].as_u64().unwrap_or(0);
+                    if older > 0 {
+                        lines.push(format!("更早的 {older} 个版本见发布页"));
+                    }
+                }
+            }
+            return lines.join("\n");
+        }
+    }
     if matches!(action, "diag.snapshot" | "diag.incidents" | "logs") {
         let result = &value["result"];
         if let Some(text) = result["text"].as_str() { return text.into(); }
@@ -836,5 +888,64 @@ mod tests {
             false
         )
         .contains("代理「Example Proxy」\tcurl\texample.com (198.19.0.1)\tHTTPS (TCP 443)\t×2\t↓120 ↑40\t(命中代理规则)"));
+    }
+
+    #[test]
+    fn app_update_check_renders_single_multi_and_messages() {
+        assert_eq!(
+            render("app.update.check", &json!({"result": {"message": "已是最新版本"}}), false),
+            "已是最新版本"
+        );
+        let single = render(
+            "app.update.check",
+            &json!({"result": {
+                "version": "0.7.35",
+                "prerelease": false,
+                "version_count": 1,
+                "truncated": false,
+                "groups": [{"version": "0.7.35", "items": ["双网卡更稳", "断开更快"], "total": 6}],
+                "older_versions": 0
+            }}),
+            false,
+        );
+        assert!(single.contains("有新版本 0.7.35"));
+        assert!(single.contains("  - 双网卡更稳"));
+        assert!(single.contains("另有 4 项见发布页"));
+        assert!(!single.contains("包含 "));
+
+        let multi = render(
+            "app.update.check",
+            &json!({"result": {
+                "version": "0.7.38",
+                "prerelease": false,
+                "version_count": 5,
+                "from_version": "0.7.34",
+                "truncated": false,
+                "groups": [
+                    {"version": "0.7.38", "items": ["新特性 A"], "total": 1},
+                    {"version": "0.7.37", "items": ["修复 B"], "total": 1}
+                ],
+                "older_versions": 2
+            }}),
+            false,
+        );
+        assert!(multi.contains("包含 0.7.34～0.7.38 共 5 个版本的改动"));
+        assert!(multi.contains("0.7.38\n  - 新特性 A"));
+        assert!(multi.contains("更早的 2 个版本见发布页"));
+
+        let truncated = render(
+            "app.update.check",
+            &json!({"result": {
+                "version": "0.7.38",
+                "prerelease": false,
+                "version_count": 3,
+                "truncated": true,
+                "groups": [{"version": "0.7.38", "items": ["新特性 A"], "total": 1}],
+                "older_versions": 0
+            }}),
+            false,
+        );
+        assert!(truncated.contains("包含多个版本的改动"));
+        assert!(truncated.contains("更早的改动见发布页"));
     }
 }

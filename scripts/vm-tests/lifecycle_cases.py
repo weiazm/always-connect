@@ -44,7 +44,9 @@ def _launch(guest, output, case_id):
     _require(output.name == case_id, f"Expected the shared output directory for {case_id}")
     output.mkdir(parents=True, exist_ok=True)
     (output / "orchestrated").touch(exist_ok=False)
-    _host().launch_detached(guest, "case", f"{case_id}/result.json", case_id)
+    host = _host()
+    host.launch_detached(guest, "case", f"{case_id}/result.json", case_id,
+                         graphical=case_id in host.GRAPHICAL_UPDATE_CASES)
 
 
 @contextmanager

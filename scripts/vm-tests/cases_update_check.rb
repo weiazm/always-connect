@@ -56,6 +56,14 @@ def case_upd_01(scratch)
     check(check_reply['version'] == VM_APP_RELEASE && skip_reply['version'] == VM_APP_RELEASE &&
           again['message'] == "最新的是 #{VM_APP_RELEASE}，你之前选了跳过它",
           'Check → skip → check did not select and then skip the expected stable release')
+    check(check_reply['url'] == 'https://github.com/example/alwaysconnect/releases' &&
+          check_reply['version_count'] == 2 &&
+          check_reply['from_version'] == '98.0.0' &&
+          check_reply['truncated'] == false &&
+          check_reply['panel_items'] == %w[双网卡切换更稳 更新提示列出主要变化 连接断开更快恢复直连] &&
+          check_reply['panel_more'] == 1 &&
+          check_reply.fetch('groups').map { |g| g['version'] } == [VM_APP_RELEASE, '98.0.0'],
+          "Unexpected release notes summary in app.update.check: #{check_reply}")
     release_check = [['GET', '/releases']]
     after = update_install_state
     check(first_calls == baseline + release_check && skip_calls == first_calls && calls == skip_calls + release_check &&
@@ -63,5 +71,21 @@ def case_upd_01(scratch)
           'Update check/skip contacted an unexpected path, staged an install, or changed the running App')
     { first: check_reply, skip: skip_reply, second: again, requests: calls, installed_version: after[:version],
       same_app_process: true, installer_state_unchanged: true }
+  end
+end
+
+def case_upd_07(scratch)
+  id = 'UPD-07'
+  lifecycle_require_host(id)
+  with_update_feed(scratch) do |feed, _requests|
+    reopen_update_guest('ALWAYSCONNECT_UPDATE_URL' => "#{feed}/releases")
+    check_reply = cli_json('app', 'update', 'check').fetch('result')
+    check(check_reply['version'] == VM_APP_RELEASE &&
+          check_reply['panel_items'] == %w[双网卡切换更稳 更新提示列出主要变化 连接断开更快恢复直连] &&
+          check_reply['panel_more'] == 1,
+          "Guest update check did not return expected highlights: #{check_reply}")
+    ui_flow_stage(id, 'notes_ready', { version: check_reply['version'], panel_items: check_reply['panel_items'] }, 90)
+    { version: check_reply['version'], url: check_reply['url'],
+      panel_items: check_reply['panel_items'], panel_more: check_reply['panel_more'] }
   end
 end

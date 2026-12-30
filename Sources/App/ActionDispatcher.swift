@@ -303,7 +303,25 @@ enum ActionDispatcher {
             updates.check { outcome in
                 notifyPreferencesChanged()
                 switch outcome {
-                case .newer(let update): finish(.success(["version": update.version]))
+                case .newer(let update):
+                    var payload: [String: Any] = [
+                        "version": update.version,
+                        "tag": update.tag,
+                        "url": update.url.absoluteString,
+                        "prerelease": update.prerelease,
+                        "version_count": update.versionCount,
+                        "truncated": update.truncated,
+                        "panel_items": update.panelItems,
+                        "panel_more": update.panelMore,
+                        "groups": update.groups.map { group in
+                            ["version": group.version, "items": group.items, "total": group.total]
+                        },
+                        "older_versions": update.olderVersions,
+                    ]
+                    if let fromVersion = update.fromVersion {
+                        payload["from_version"] = fromVersion
+                    }
+                    finish(.success(payload))
                 case .skipped(let version):
                     finish(.success(["message": "最新的是 \(version)，你之前选了跳过它"]))
                 case .current: finish(.success(["message": "已是最新版本"]))

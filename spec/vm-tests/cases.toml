@@ -5081,15 +5081,38 @@ requires = ["console", "graphical"]
 entry = "ruby:cases_update_check:case_upd_01"
 timeout_sec = 90
 harness = "batch"
-title = "检查更新与跳过"
+title = "检查更新、跨版本改动清单与跳过"
 actions = ["app.update.check", "app.update.skip"]
 steps = [
   "app update check；app update skip；再 app update check"
 ]
 expect = [
-  "第一次给出最新正式版；跳过后再查显示已跳过；不下载、不安装"
+  "第一次给出最新正式版及跨版本改动清单（含发布列表页地址、版本数与预发布去重）；跳过后再查显示已跳过；不下载、不安装"
 ]
-refs = ["DESIGN §三十三"]
+refs = ["DESIGN §三十三", "DESIGN §一百四十二"]
+
+[[case]]
+id = "UPD-07"
+feature = "app-update"
+type = "functional"
+priority = "P1"
+method = "vm"
+group = "update-geo"
+isolation = "relaunch"
+cuts_network = false
+requires = ["console", "graphical"]
+entry = "py:ui_flow_cases:case_upd_07"
+timeout_sec = 150
+harness = "batch"
+title = "面板更新提示显示跨版本改动清单"
+actions = ["app.update.check"]
+steps = [
+  "指向带「### 主要变化」跨版本发布列表的本地夹具启动签名 App，执行 app update check 后打开菜单栏面板并截屏 OCR"
+]
+expect = [
+  "面板显示「有新版本 99.0.0」、版本范围「98.0.0～99.0.0 共 2 个版本的改动」、前 3 条主要变化标题与「另有 1 项」，且不显示已对应正式版的预发布重复项"
+]
+refs = ["DESIGN §一百四十二"]
 
 [[case]]
 id = "UPD-02"

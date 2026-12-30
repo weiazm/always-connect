@@ -104,9 +104,12 @@ struct GeneralPage: View {
 /// App (DESIGN.md §34; files in Resources, opened in the default viewer),
 /// and the clean uninstall (§31).
 struct AboutSection: View {
+    var previewCurrentVersion: String? = nil
+    var previewUpdate: UpdateChecker.Available? = nil
+
     var body: some View {
         Section {
-            UpdateRows()
+            UpdateRows(previewCurrentVersion: previewCurrentVersion, previewUpdate: previewUpdate)
             LabeledContent {
                 HStack(spacing: 8) {
                     Button("使用须知") { open("RESPONSIBLE-USE", "md") }
