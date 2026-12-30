@@ -105,55 +105,82 @@ fn wait_for(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
     true
 }
 
-fn fake_pfctl_script(log_path: &Path, rules_path: &Path) -> String {
-    format!(
-        "#!/bin/sh\n\
-         echo \"$*\" >> '{}'\n\
-         case \"$*\" in\n\
-           -E) echo 'Token : 1001' >&2 ;;\n\
-           '-s info') echo 'Status: Enabled' ;;\n\
-           '-s rules') echo 'anchor \"com.apple/300.AlwaysConnect\" all' ;;\n\
-           '-s Interfaces -v') echo 'en0' ;;\n\
-           '-a com.apple -s Anchors') echo '  com.apple/300.AlwaysConnect' ;;\n\
-           *'-s rules') cat '{}' 2>/dev/null || true ;;\n\
-           *'-F rules') : > '{}' ;;\n\
-           *'-f -') cat > '{r}.tmp.$$' && mv -f '{r}.tmp.$$' '{r}' ;;\n\
-         esac\n",
-        log_path.display(),
-        rules_path.display(),
-        rules_path.display(),
-        r = rules_path.display(),
-    )
+fn shared_script_template(name: &str, body: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!("ac-state-matrix-tpl-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&base);
+    let path = base.join(name);
+    if !path.exists() {
+        let tmp = base.join(format!(".{name}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, body).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Atomic rename: once published, the inode is never opened writable again,
+        // eliminating Linux ETXTBSY under concurrent cargo test threads.
+        let _ = std::fs::rename(&tmp, &path);
+        let _ = std::fs::remove_file(&tmp);
+    }
+    path
 }
 
-fn script_for_state(state: EngineState, spawn_log: &Path, signal_log: &Path) -> String {
-    let spawn = spawn_log.display();
-    let sig = signal_log.display();
+fn install_exec_from_template(name: &str, body: &str, dest: &Path) {
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
+    let tpl = {
+        let _g = INIT_LOCK.lock().unwrap();
+        shared_script_template(name, body)
+    };
+    if std::fs::hard_link(&tpl, dest).is_err() {
+        std::fs::copy(&tpl, dest).unwrap();
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn fake_pfctl_template_body() -> &'static str {
+    "#!/bin/sh\n\
+     D=$(dirname \"$0\")\n\
+     echo \"$*\" >> \"$D/pfctl.log\"\n\
+     case \"$*\" in\n\
+       -E) echo 'Token : 1001' >&2 ;;\n\
+       '-s info') echo 'Status: Enabled' ;;\n\
+       '-s rules') echo 'anchor \"com.apple/300.AlwaysConnect\" all' ;;\n\
+       '-s Interfaces -v') echo 'en0' ;;\n\
+       '-a com.apple -s Anchors') echo '  com.apple/300.AlwaysConnect' ;;\n\
+       *'-s rules') cat \"$D/current.rules\" 2>/dev/null || true ;;\n\
+       *'-F rules') : > \"$D/current.rules\" ;;\n\
+       *'-f -') cat > \"$D/current.rules.tmp.$$\" && mv -f \"$D/current.rules.tmp.$$\" \"$D/current.rules\" ;;\n\
+     esac\n"
+}
+
+fn script_template_for_state(state: EngineState) -> (&'static str, &'static str) {
     match state {
-        EngineState::LoggingIn => format!(
+        EngineState::LoggingIn => (
+            "oc-logging-in.sh",
             "#!/bin/sh\n\
-             echo spawn >> '{spawn}'\n\
+             D=$(dirname \"$0\")\n\
+             echo spawn >> \"$D/spawns.log\"\n\
              read -r _ || true\n\
-             trap 'echo TERM >> \"{sig}\"; exit 143' TERM\n\
-             trap 'echo HUP >> \"{sig}\"; exit 129' HUP\n\
+             trap 'echo TERM >> \"$D/signals.log\"; exit 143' TERM\n\
+             trap 'echo HUP >> \"$D/signals.log\"; exit 129' HUP\n\
              echo 'POST https://vpn.example/'\n\
-             while :; do sleep 0.05; done\n"
+             while :; do sleep 0.05; done\n",
         ),
-        EngineState::AwaitingPhone => format!(
+        EngineState::AwaitingPhone => (
+            "oc-awaiting-phone.sh",
             "#!/bin/sh\n\
-             echo spawn >> '{spawn}'\n\
+             D=$(dirname \"$0\")\n\
+             echo spawn >> \"$D/spawns.log\"\n\
              read -r pw || true\n\
-             trap 'echo TERM >> \"{sig}\"; exit 143' TERM\n\
-             trap 'echo HUP >> \"{sig}\"; exit 129' HUP\n\
+             trap 'echo TERM >> \"$D/signals.log\"; exit 143' TERM\n\
+             trap 'echo HUP >> \"$D/signals.log\"; exit 129' HUP\n\
              printf '> <config-auth client=\"vpn\" type=\"auth-reply\"><auth><username>staff</username><password>%s</password></auth></config-auth>\\n' \"$pw\"\n\
-             while :; do sleep 0.05; done\n"
+             while :; do sleep 0.05; done\n",
         ),
-        EngineState::AwaitingCode => format!(
+        EngineState::AwaitingCode => (
+            "oc-awaiting-code.sh",
             "#!/bin/sh\n\
-             echo spawn >> '{spawn}'\n\
+             D=$(dirname \"$0\")\n\
+             echo spawn >> \"$D/spawns.log\"\n\
              read -r pw || true\n\
-             trap 'echo TERM >> \"{sig}\"; exit 143' TERM\n\
-             trap 'echo HUP >> \"{sig}\"; exit 129' HUP\n\
+             trap 'echo TERM >> \"$D/signals.log\"; exit 143' TERM\n\
+             trap 'echo HUP >> \"$D/signals.log\"; exit 129' HUP\n\
              printf '> <config-auth client=\"vpn\" type=\"auth-reply\"><auth><username>staff</username><password>%s</password></auth></config-auth>\\n' \"$pw\"\n\
              printf 'Got HTTP response: HTTP/1.1 200 OK\\n'\n\
              printf '< <config-auth client=\"vpn\" type=\"auth-request\" aggregate-auth-version=\"2\"><auth id=\"challenge\"><message>Enter 6-digit code</message><form><input type=\"password\" name=\"answer\" label=\"Response:\"></input></form></auth></config-auth>\\n'\n\
@@ -171,34 +198,40 @@ fn script_for_state(state: EngineState, spawn_log: &Path, signal_log: &Path) -> 
                  exit 1\n\
                fi\n\
              fi\n\
-             exit 1\n"
+             exit 1\n",
         ),
-        EngineState::Connected => format!(
+        EngineState::Connected => (
+            "oc-connected.sh",
             "#!/bin/sh\n\
-             echo spawn >> '{spawn}'\n\
+             D=$(dirname \"$0\")\n\
+             echo spawn >> \"$D/spawns.log\"\n\
              read -r _ || true\n\
-             trap 'echo TERM >> \"{sig}\"; exit 143' TERM\n\
-             trap 'echo HUP >> \"{sig}\"; exit 129' HUP\n\
+             trap 'echo TERM >> \"$D/signals.log\"; exit 143' TERM\n\
+             trap 'echo HUP >> \"$D/signals.log\"; exit 129' HUP\n\
              echo 'Cookie: webvpn=livecookie; webvpncontext=ok'\n\
              echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'\n\
-             while :; do sleep 0.05; done\n"
+             while :; do sleep 0.05; done\n",
         ),
-        EngineState::PausedNoNetwork => format!(
+        EngineState::PausedNoNetwork => (
+            "oc-paused.sh",
             "#!/bin/sh\n\
-             echo spawn >> '{spawn}'\n\
+             D=$(dirname \"$0\")\n\
+             echo spawn >> \"$D/spawns.log\"\n\
              read -r _ || true\n\
-             trap 'echo TERM >> \"{sig}\"; exit 143' TERM\n\
-             trap 'echo HUP >> \"{sig}\"; exit 129' HUP\n\
+             trap 'echo TERM >> \"$D/signals.log\"; exit 143' TERM\n\
+             trap 'echo HUP >> \"$D/signals.log\"; exit 129' HUP\n\
              echo 'POST https://vpn.example/'\n\
-             while :; do sleep 0.05; done\n"
+             while :; do sleep 0.05; done\n",
         ),
-        EngineState::ReconnectingHeld => format!(
+        EngineState::ReconnectingHeld => (
+            "oc-reconnecting.sh",
             "#!/bin/sh\n\
-             echo spawn >> '{spawn}'\n\
-             count=$(wc -l < '{spawn}' | tr -d ' ')\n\
+             D=$(dirname \"$0\")\n\
+             echo spawn >> \"$D/spawns.log\"\n\
+             count=$(wc -l < \"$D/spawns.log\" | tr -d ' ')\n\
              read -r _ || true\n\
-             trap 'echo TERM >> \"{sig}\"; exit 143' TERM\n\
-             trap 'echo HUP >> \"{sig}\"; exit 129' HUP\n\
+             trap 'echo TERM >> \"$D/signals.log\"; exit 143' TERM\n\
+             trap 'echo HUP >> \"$D/signals.log\"; exit 129' HUP\n\
              if [ \"$count\" = \"1\" ]; then\n\
                echo 'Cookie: webvpn=dropcookie; webvpncontext=ok'\n\
                echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'\n\
@@ -207,26 +240,30 @@ fn script_for_state(state: EngineState, spawn_log: &Path, signal_log: &Path) -> 
                exit 1\n\
              fi\n\
              echo 'POST https://vpn.example/'\n\
-             while :; do sleep 0.05; done\n"
+             while :; do sleep 0.05; done\n",
         ),
-        EngineState::StoppedRejected => format!(
+        EngineState::StoppedRejected => (
+            "oc-rejected.sh",
             "#!/bin/sh\n\
-             echo spawn >> '{spawn}'\n\
+             D=$(dirname \"$0\")\n\
+             echo spawn >> \"$D/spawns.log\"\n\
              read -r pw || true\n\
              printf '> <config-auth client=\"vpn\" type=\"auth-reply\"><auth><username>staff</username><password>%s</password></auth></config-auth>\\n' \"$pw\"\n\
              printf 'Got HTTP response: HTTP/1.1 200 OK\\n'\n\
              printf 'Login failed.\\n' >&2\n\
-             exit 1\n"
+             exit 1\n",
         ),
-        EngineState::StoppedKicked => format!(
+        EngineState::StoppedKicked => (
+            "oc-kicked.sh",
             "#!/bin/sh\n\
-             echo spawn >> '{spawn}'\n\
+             D=$(dirname \"$0\")\n\
+             echo spawn >> \"$D/spawns.log\"\n\
              read -r _ || true\n\
              echo 'Cookie: webvpn=kickcookie; webvpncontext=ok'\n\
              echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'\n\
              echo 'Server terminated connection (session expired)'\n\
              echo 'AC_HOOK disconnect-held'\n\
-             exit 1\n"
+             exit 1\n",
         ),
     }
 }
@@ -242,15 +279,13 @@ impl MatrixHarness {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let pf_log = dir.join("pfctl.log");
-        let pf_rules = dir.join("current.rules");
         let spawn_log = dir.join("spawns.log");
         let signal_log = dir.join("signals.log");
         let pfctl = dir.join("pfctl");
-        std::fs::write(&pfctl, fake_pfctl_script(&pf_log, &pf_rules)).unwrap();
-        std::fs::set_permissions(&pfctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        install_exec_from_template("fake-pfctl.sh", fake_pfctl_template_body(), &pfctl);
         let cli = dir.join("openconnect");
-        std::fs::write(&cli, script_for_state(state, &spawn_log, &signal_log)).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (tpl_name, tpl_body) = script_template_for_state(state);
+        install_exec_from_template(tpl_name, tpl_body, &cli);
 
         let guard = Arc::new(Guard::new(network_guard::Settings {
             support_dir: dir.clone(),
@@ -314,10 +349,9 @@ impl MatrixHarness {
                 login_port: Some(443),
                 ..Inputs::default()
             };
-            assert!(
-                guard.install_login(&engine.holder(), &base).is_ok(),
-                "{state:?}: pre-login guard must install"
-            );
+            if let Err(err) = guard.install_login(&engine.holder(), &base) {
+                panic!("{state:?}: pre-login guard must install: {err}");
+            }
         }
 
         engine.start();
