@@ -24,3 +24,15 @@ swiftc -target "$(uname -m)-apple-macos15.0" -parse-as-library -module-name Disp
     -o "$WORK/DisplayConsistencyHarness" > "$WORK/swift.log" 2>&1 || { cat "$WORK/swift.log"; exit 1; }
 ALWAYSCONNECT_GEODATA="$ROOT/core/scripts/fixtures/geodata" ALWAYSCONNECT_GEO_DIR="$WORK/geo" \
     "$WORK/DisplayConsistencyHarness" "$@"
+
+# Verify AlwaysConnectApp subscribes to $pfConfirmed so menu bar icon/tooltip
+# updates immediately when PF confirmation state flips (review-a #5).
+python3 - "$ROOT" <<'PY'
+from pathlib import Path
+import sys
+app = (Path(sys.argv[1]) / "Sources/App/AlwaysConnectApp.swift").read_text()
+assert "HelperClient.shared.$pfConfirmed" in app, (
+    "AlwaysConnectApp must subscribe to HelperClient.shared.$pfConfirmed to refresh menu bar icon/tooltip"
+)
+print("PASS AlwaysConnectApp subscribes to $pfConfirmed")
+PY
