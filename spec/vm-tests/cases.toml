@@ -8535,10 +8535,10 @@ group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:scripts/timing-stress-test.sh --mode rust --runs 10"
+entry = "mock:scripts/timing-stress-test.sh"
 timeout_sec = 300
 title = "并发与时序关键用例连跑 10 轮及 ThreadSanitizer 线程检查"
-run = ["scripts/timing-stress-test.sh --mode rust --runs 10", "scripts/tsan-swift-test.sh"]
+run = ["scripts/timing-stress-test.sh", "scripts/tsan-swift-test.sh"]
 expect = [
   "Rust 与 Swift 中段装载/交接竞态用例在 CI 连续运行 10 轮零失败（不重试放行）",
   "Swift SessionHarness 与 Rust 核心在 ThreadSanitizer 下经质量审计 workflow 核对无数据竞争",
