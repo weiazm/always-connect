@@ -50,7 +50,7 @@ class EnvTimeSoakHarnessTest(unittest.TestCase):
         proc = subprocess.run(["/usr/bin/ruby", "-c"], input=protection_cases._OBSERVER,
                               text=True, capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("ENV-0[1-8]", protection_cases._OBSERVER)
+        self.assertIn("ENV-(?:0[1-8]|10)", protection_cases._OBSERVER)
         self.assertIn("TIME-0[1-4]", protection_cases._OBSERVER)
         self.assertIn("SOAK-0[12]", protection_cases._OBSERVER)
         self.assertIn("overlap-sample", protection_cases._OBSERVER)
