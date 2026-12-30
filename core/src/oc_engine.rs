@@ -121,6 +121,9 @@ pub struct Config {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) test_retry_after_cap: Option<f64>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_backoff_cap: Option<f64>,
     /// TestSeam's stand-in openconnect, when test_active.
     pub test_openconnect: Option<String>,
     pub boot_session: String,

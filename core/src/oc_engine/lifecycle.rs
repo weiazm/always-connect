@@ -1233,12 +1233,21 @@ impl Shared {
         if c.in_drop_episode && !c.config.drop_protection {
             self.give_back_local_network(c);
         }
+        let combine = |delay: Duration| -> f64 {
+            #[allow(unused_mut)]
+            let mut base = delay.as_secs_f64();
+            #[cfg(test)]
+            if let Some(cap) = c.config.test_backoff_cap {
+                base = base.min(cap);
+            }
+            override_delay.map_or(base, |d| base.max(d))
+        };
         if let DriverAction::Reauthenticate { delay } = c.driver.on_auth_outcome(AuthOutcome::Transient) {
             self.report(c, detail);
-            self.respawn_after(c, override_delay.unwrap_or_else(|| delay.as_secs_f64()));
+            self.respawn_after(c, combine(delay));
         } else if let DriverAction::Reauthenticate { delay } = c.driver.on_drop(false) {
             self.report(c, detail);
-            self.respawn_after(c, override_delay.unwrap_or_else(|| delay.as_secs_f64()));
+            self.respawn_after(c, combine(delay));
         } else {
             self.finish_terminal(c, Terminal::AttemptsExhausted, detail);
         }

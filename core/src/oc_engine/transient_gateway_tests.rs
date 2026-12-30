@@ -339,6 +339,7 @@ exit 1
     let h = ProbeHarness::new("503-cap-count", script, |c| {
         c.test_transient_max_attempts = Some(5);
         c.test_retry_after_cap = Some(0.05);
+        c.test_backoff_cap = Some(0.05);
     });
     h.seed_session("SESSION1");
     h.arm_login_hold();
@@ -413,6 +414,7 @@ exit 1
         c.test_transient_max_attempts = Some(100);
         c.test_transient_window = Some(Duration::from_millis(120));
         c.test_retry_after_cap = Some(0.08);
+        c.test_backoff_cap = Some(0.05);
     });
     h.seed_session("SESSION1");
     h.engine.start();
@@ -573,6 +575,7 @@ while :; do sleep 0.05; done
         c.approval_quiet_secs = 0.04;
         c.test_transient_max_attempts = Some(5);
         c.test_retry_after_cap = Some(0.05);
+        c.test_backoff_cap = Some(0.05);
     });
     h.seed_session("SESSION1");
     h.arm_login_hold();
@@ -650,6 +653,7 @@ exit 1
     let h = ProbeHarness::new("503-login-endpoint", script, |c| {
         c.test_transient_max_attempts = Some(5);
         c.test_retry_after_cap = Some(0.05);
+        c.test_backoff_cap = Some(0.05);
     });
     h.seed_session("SESSION1");
     h.arm_login_hold();
@@ -711,6 +715,7 @@ exit 1
         c.test_transient_max_attempts = Some(3);
         c.test_transient_password_cooldown = Some(Duration::from_millis(180));
         c.test_retry_after_cap = Some(0.05);
+        c.test_backoff_cap = Some(0.05);
     });
     ha.seed_session("SESSION1");
     ha.arm_login_hold();
@@ -769,6 +774,7 @@ exit 1
         c.test_transient_max_attempts = Some(3);
         c.test_transient_password_cooldown = Some(Duration::from_millis(50));
         c.test_retry_after_cap = Some(0.05);
+        c.test_backoff_cap = Some(0.05);
     });
     hb.seed_session("SESSION1");
     hb.arm_login_hold();
