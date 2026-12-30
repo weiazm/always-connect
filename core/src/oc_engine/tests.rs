@@ -1339,3 +1339,119 @@ fn abandoned_engine_late_manual_stop_does_not_clobber_new_route_ledger() {
     drop(engine);
     std::fs::remove_dir_all(support).unwrap();
 }
+
+#[test]
+fn normal_disconnect_restores_routes_even_when_guard_holds_earlier_prelogin_record() {
+    // Review2-a #1: when cold-login preparation (or restart adoption) holds an
+    // earlier own:<gen> record (e.g. own:1) and the newly created engine holds
+    // own:2, a normal disconnect BEFORE the engine overwrites guard.record must
+    // NOT misclassify own:1 as a "newer owner" and skip route/ledger cleanup.
+    let support = std::env::temp_dir().join(format!(
+        "ac-prelogin-normal-stop-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&support);
+    std::fs::create_dir_all(&support).unwrap();
+    let pfctl = support.join("pfctl");
+    std::fs::write(
+        &pfctl,
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+           -E) echo 'Token : 1001' >&2 ;;\n\
+           '-s info') echo 'Status: Enabled' ;;\n\
+           '-s rules') echo 'anchor \"com.apple/300.AlwaysConnect\" all' ;;\n\
+           '-s Interfaces -v') echo 'en0' ;;\n\
+           '-a com.apple -s Anchors') echo '  com.apple/300.AlwaysConnect' ;;\n\
+           *'-s rules') echo 'block drop out quick all' ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&pfctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let guard = Arc::new(network_guard::Guard::new(network_guard::Settings {
+        support_dir: support.clone(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(pfctl.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+
+    // 1. Pre-login preparation installs login PF under earlier holder own:1.
+    let pre_holder = guard.new_own_holder();
+    let login_inputs = network_guard::Inputs {
+        physical_if: "en0".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        login_port: Some(443),
+        ..network_guard::Inputs::default()
+    };
+    guard.install_login(&pre_holder, &login_inputs).unwrap();
+
+    // 2. Engine created with newer holder own:2; normal disconnect lands before
+    //    engine overwrites guard.record.
+    let mut cfg = Config::default();
+    cfg.support_dir = support.to_string_lossy().into_owned();
+    cfg.boot_session = "B1".into();
+    cfg.no_routes = false;
+    cfg.test_active = false;
+    let engine = Engine::new(
+        cfg,
+        Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+        Arc::clone(&guard),
+    );
+    assert!(
+        !guard.has_other_active_owner_locked(&engine.shared.holder),
+        "earlier pre-login holder ({pre_holder}) must NOT look like a newer owner to {}",
+        engine.shared.holder
+    );
+    let ledger = support.join(crate::route_owner::LEDGER);
+    let ledger_body = "boot B1\ntunnel {\"tunnel\":null,\"physical\":null,\"gateway\":null,\"gateway_owners\":[],\"dns_tunnels\":[]}\n";
+    std::fs::write(&ledger, ledger_body).unwrap();
+    let manual_flag = support.join("manual-disconnect");
+    std::fs::write(&manual_flag, "1").unwrap();
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        engine.shared.finish_manual_stop(&mut c);
+    }
+    assert!(
+        !ledger.exists(),
+        "normal disconnect with earlier pre-login record must restore/remove route-ledger"
+    );
+    assert!(
+        !manual_flag.exists(),
+        "normal disconnect with earlier pre-login record must remove manual-disconnect flag"
+    );
+
+    // 3. Conversely, once a strictly newer owner (own:3) takes over, a late
+    //    finish_manual_stop from own:2 MUST still be blocked.
+    let newer_holder = guard.new_own_holder();
+    guard.install_login(&newer_holder, &login_inputs).unwrap();
+    assert!(
+        guard.has_other_active_owner_locked(&engine.shared.holder),
+        "strictly newer holder ({newer_holder}) must block late cleanup from {}",
+        engine.shared.holder
+    );
+    std::fs::write(&ledger, ledger_body).unwrap();
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        engine.shared.finish_manual_stop(&mut c);
+    }
+    assert!(
+        ledger.exists(),
+        "late finish_manual_stop after strictly newer owner took over must not touch route-ledger"
+    );
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&support);
+}

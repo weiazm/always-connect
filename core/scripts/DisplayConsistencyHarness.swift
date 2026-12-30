@@ -124,6 +124,16 @@ struct DisplayConsistencyHarness {
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
                 expectedConnectButton: false, expectPanelRed: true, expectPanelGreen: false
             ),
+            // 1d. Disconnected with unconfirmed local-network recovery (review2-a #5):
+            //     PF may already be released while route-ledger/DNS restore was not confirmed.
+            RowSpec(
+                id: "01d-disconnected-recovery-unconfirmed",
+                snapshot: ["state": 0, "detail": "本地网络恢复未确认，可点「恢复网络」", "helperAvailable": true, "networkHeld": false],
+                expectedBadge: .alert, expectedCLIState: "disconnected", expectedPauseReason: nil,
+                expectedWaiting: nil, expectedHolding: false, expectedPFConfirmed: true, expectedProxyRunning: false,
+                expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "red",
+                expectedConnectButton: true, expectPanelRed: true, expectPanelGreen: false
+            ),
             // 2. Login preparing (preparingEngine=true while state==0)
             RowSpec(
                 id: "02-login-preparing",
@@ -396,6 +406,11 @@ struct DisplayConsistencyHarness {
                       "[\(row.id)] INVARIANT: unconfirmed PF panel headline says 正在确认断线保护 (got \(header.look.headline))")
                 check(look.line.contains("正在确认断线保护") && !look.line.contains("网络仍处暂停") && !look.line.contains("网络已拦截"),
                       "[\(row.id)] INVARIANT: unconfirmed PF settings line says 正在确认断线保护 (got \(look.line))")
+            }
+            if row.id == "01d-disconnected-recovery-unconfirmed" {
+                let cliLastError = cli["last_error"] as? String ?? ""
+                check(cliLastError.contains("本地网络恢复未确认"),
+                      "[\(row.id)] INVARIANT: CLI last_error surfaces unconfirmed recovery (got \(cliLastError))")
             }
         }
 
