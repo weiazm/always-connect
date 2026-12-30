@@ -227,6 +227,8 @@ def case_run_18(scratch)
   ready = File.join(scratch, 'armed')
   release = File.join(scratch, 'finish')
   errors = File.join(scratch, 'run-errors')
+  snapshot = File.join(scratch, 'run18-before.json')
+  cli('config', 'export', snapshot, '--snapshot')
   with_proxy_fixture(scratch, sites: RELEASE_PROXY_SITES) do
     release_proxy_and_exit_on
     before = release_proxy_observation(scratch)
@@ -271,6 +273,7 @@ def case_run_18(scratch)
       end
       # Protected sites keep the proxy's tunnel up, and the fixture waits for it to go.
       Open3.capture3(CLI, 'egress', 'set', 'off')
+      Open3.capture3(CLI, 'config', 'import', snapshot, '--snapshot') if File.file?(snapshot)
     end
   end
 end

@@ -125,7 +125,9 @@ def cfg_case_round_trip(key, replacement)
   begin
     cfg_case_write(key, replacement)
     actual = cfg_case_read(read_key)
-    check(actual.eql?(replacement), "CFG-01 write read back a different value for #{key}")
+    # ActionConfiguration trims leading/trailing whitespace on cisco.group to match UI (f08ea8aa).
+    expected = key == 'cisco.group' ? replacement.strip : replacement
+    check(actual.eql?(expected), "CFG-01 write read back a different value for #{key}")
   ensure
     cfg_case_write(key, original)
     restored = cfg_case_read(read_key)

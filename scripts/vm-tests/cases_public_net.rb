@@ -408,6 +408,9 @@ def case_pub_06(scratch)
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       server = wait_until(20, 'DHCP did not hand out a DNS server again') { public_net_dhcp_server(interface) }
       check(!public_net_static_dns?(interface), 'The guest DNS became static after the link returned')
+      wait_until(20, 'Only-proxy mode lost its DNS entry or stopped') do
+        public_net_forwarder_in_resolver? && proxy_running?
+      end
       answer = wait_until(20, 'The forwarder did not answer an unmatched name after the link returned') do
         begin
           public_net_public_a(vm_dns_dig(host, 'A', options: ['+time=2']))

@@ -112,26 +112,25 @@ def test_env_marker(guest):
     depth = getattr(guest, "_test_env_marker_depth", 0)
     guest._test_env_marker_depth = depth + 1
     if depth == 0:
+        # Use macOS system /usr/bin/ruby (always present without CLT; /usr/bin/python3
+        # is an Xcode shim on a clean macOS 15 guest and exits 1).
         script = (
-            "import os, tempfile\n"
-            "target = %r\n"
-            "parent = os.path.dirname(target)\n"
-            "fd, tmp = tempfile.mkstemp(prefix='.ac-test-env-', dir=parent)\n"
-            "try:\n"
-            "    os.write(fd, %r)\n"
-            "    os.fsync(fd)\n"
-            "    os.close(fd)\n"
-            "    os.chown(tmp, 0, 0)\n"
-            "    os.chmod(tmp, 0o644)\n"
-            "    os.replace(tmp, target)\n"
-            "except Exception:\n"
-            "    try:\n"
-            "        os.unlink(tmp)\n"
-            "    except OSError:\n"
-            "        pass\n"
-            "    raise\n"
-        ) % (TEST_ENV_MARKER_PATH, TEST_ENV_MARKER_MAGIC.encode("ascii"))
-        guest.root("/usr/bin/python3", "-I", "-c", script)
+            "require 'fileutils'\n"
+            "target = ARGV.fetch(0)\n"
+            "magic = ARGV.fetch(1)\n"
+            "dir = File.dirname(target)\n"
+            "FileUtils.mkdir_p(dir)\n"
+            "tmp = File.join(dir, \".ac-test-env-#{Process.pid}-#{rand(1_000_000)}\")\n"
+            "begin\n"
+            "  File.open(tmp, File::WRONLY | File::CREAT | File::EXCL, 0o644) { |f| f.write(magic); f.fsync }\n"
+            "  File.chown(0, 0, tmp)\n"
+            "  File.rename(tmp, target)\n"
+            "rescue StandardError\n"
+            "  File.unlink(tmp) rescue nil\n"
+            "  raise\n"
+            "end\n"
+        )
+        guest.root("/usr/bin/ruby", "-e", script, TEST_ENV_MARKER_PATH, TEST_ENV_MARKER_MAGIC)
     try:
         yield
     finally:
