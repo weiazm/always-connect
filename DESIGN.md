@@ -8358,8 +8358,8 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **修复契约**：
   - 正常状态面板保持原有紧凑高度（`502 pt`，底部不预留空白）。
   - 在 `PanelHostingView` 通过单个 AppKit `NSTrackingArea`（无计时器，绑定底部 `56 pt` 工具栏区域并在 `mouseEntered`/`mouseExited` 校验 `trackingArea === toolbarTracking`）配合 `PanelController.place` / `nextFrame`：鼠标位于底部工具栏上时，忽略增量 `setFrame` 并记 `deferredResize`，多出的网络卡、更新提示或报错内容留在上方 `ScrollView` 内，底部工具栏纵坐标位移为 `0.0 pt`；鼠标移出底部工具栏（含 `updateTrackingAreas()` 重算时 `pointerInToolbar` 从 `true` 变为 `false` 且不会触发 `mouseExited` 的情形）后立即按最新 `fittingSize` 调整窗口高度。
-  - 「退出」确认行与「恢复网络」确认行一致，放在底部分隔线上方、滚动区下方；鼠标停在工具栏上点击「退出」或「恢复网络」时，滚动区让出高度、工具栏纵坐标不变、确认文字与两个按钮完整可见且确认按钮绝不落到鼠标底下。
-- **验证级别**：Swift 离屏 `NSHostingView` 回归测试（`core/scripts/ConnectionsUITest.swift` / `scripts/connections-ui-test.sh`），覆盖正常态 `502 pt` 基线、鼠标在工具栏上时网络卡最长建议加提示 / 更新提示 / 报错三种变高场景（按钮纵坐标 0 pt 偏移且溢出留在滚动区）、鼠标停在工具栏上点击「退出」与「恢复网络」（工具栏纵坐标不变、确认文字与双按钮完整可见、鼠标位置下无确认按钮）、`updateTrackingAreas()` 从 `true -> false` 无 `mouseExited` 触发推迟高度恢复，及移出后恢复自然高度；并离屏输出 `normal.png`、`longest-notice.png`、`hovered-locked.png`、`quit-confirm.png` 供目检；待集成后经虚拟机 `UI-07`（先悬停按钮再读位置点击，无重试）复验。
+  - 「退出」与「恢复网络」确认行放在底部分隔线上方、滚动区下方；「断开」与「出口保护切换/暂停需重连」确认行保留在开关下方原位置（断开仍保留 `scrollTo`）。上述全部五处内联二步确认行显示期间，无论鼠标是否仍在底部工具栏，面板窗口高度均保持锁定（同步通知 `PanelController.confirmationActive`，确认行出现与消失时工具栏纵坐标均不变；期间网络卡、更新提示或报错变高仅留在滚动区，确认按钮与工具栏位移均为 `0.0 pt`），避免 `OWN-TUN-31` 中鼠标离开工具栏上移去点确认按钮瞬间解锁把确认按钮顶走；确认行收起且鼠标不在底部工具栏后再恢复自适应高度。
+- **验证级别**：Swift 离屏 `NSHostingView` 回归测试（`core/scripts/ConnectionsUITest.swift` / `scripts/connections-ui-test.sh`），覆盖正常态 `502 pt` 基线、鼠标在工具栏上时网络卡最长建议加提示 / 更新提示 / 报错三种变高场景（按钮纵坐标 0 pt 偏移且溢出留在滚动区）、全部四类确认行（底部「恢复网络」「退出」与开关下方「断开」「出口保护」）出现与消失工具栏不动且显示期间无视鼠标位置在下方网络卡/更新提示/报错变高时确认按钮与工具栏坐标不变、收起后恢复自适应高度、`updateTrackingAreas()` 从 `true -> false` 无 `mouseExited` 触发推迟高度恢复；去掉确认行锁定修复前稳定失败；离屏输出 `disconnect-confirm.png` 供目检；待集成后经虚拟机 `UI-07` 与 `OWN-TUN-31` 复验。
 
 ## 一百五十三、第二轮交叉审查修复：恢复网络启停、退出收尾与多版本救急（2026-12-30）
 

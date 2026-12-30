@@ -20,6 +20,8 @@ struct PanelView: View {
     var onOpenSettings: (String?) -> Void = { SettingsWindow.shared.show(tab: $0) }
     /// Close the panel (a link opened in the browser).
     var onClose: () -> Void = {}
+    /// Reports whether any inline two-step confirmation row is visible (§152.3).
+    var onConfirmationChange: (Bool) -> Void = { _ in }
     /// Sample data only (the README picture): nothing of this Mac is read,
     /// no network, keychain or connection state.
     var preview: PanelPreview?
@@ -115,8 +117,12 @@ struct PanelView: View {
                 speed.showPreview(preview.speed)
                 if let sample = preview.quality { quality.showPreview(sample) }
                 preview.onActions?(["恢复网络": tapReset, "退出": tapQuit,
+                                    "断开": { beginConfirm { showConfirmDisconnect = true } },
+                                    "出口确认": { beginConfirm { egressStopConfirmation = 1 } },
                                     "取消退出": { showConfirmQuit = false },
-                                    "取消恢复": { showConfirmReset = false }])
+                                    "取消恢复": { showConfirmReset = false },
+                                    "取消断开": { showConfirmDisconnect = false },
+                                    "取消出口": { egressStopConfirmation = nil; egressSwitch = nil }])
                 return
             }
             settings = ProfileStore.loadAppSettings()
@@ -152,6 +158,8 @@ struct PanelView: View {
         .onReceive(activityTimer) { _ in manager.expireGatewayPreparation() }
         .onReceive(healthTimer) { _ in if preview == nil { checkHealth() } }
         .onChange(of: manager.showsConnected) { quality.reset(); checkHealth() }
+        .onChange(of: preview?.quality?.headline) { if let sample = preview?.quality { quality.showPreview(sample) } }
+        .onChange(of: hasActiveConfirmation) { _, active in onConfirmationChange(active) }
         .onDisappear { speed.stop() }
     }
 
@@ -200,14 +208,17 @@ struct PanelView: View {
                     Text("断开后网络恢复直连")
                         .font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
+                        .background(track("disconnect.text"))
                     Spacer()
                     Button("确认断开") {
                         showConfirmDisconnect = false
                         onStop()
                     }
+                    .background(track("disconnect.确认断开"))
                     Button("取消") {
                         showConfirmDisconnect = false
                     }
+                    .background(track("disconnect.取消"))
                 }
                 .id(Self.disconnectQuestion)
             }
@@ -402,9 +413,14 @@ struct PanelView: View {
         return "正在直连：" + activity.entries.joined(separator: "、")
     }
 
-    private func tapReset() { showConfirmReset = true }
+    private var hasActiveConfirmation: Bool {
+        showConfirmDisconnect || showConfirmReset || showConfirmQuit
+            || egressSwitch != nil || egressStopConfirmation != nil
+    }
+    private func beginConfirm(_ show: () -> Void) { onConfirmationChange(true); show() }
+    private func tapReset() { beginConfirm { showConfirmReset = true } }
     private func tapQuit() {
-        if manager.switchIsOn { showConfirmQuit = true } else { ActionDispatcher.ui("app.quit") }
+        if manager.switchIsOn { beginConfirm { showConfirmQuit = true } } else { ActionDispatcher.ui("app.quit") }
     }
 
     @ViewBuilder private func track(_ id: String) -> some View {
@@ -657,7 +673,7 @@ struct PanelView: View {
                 } else if manager.networkHeld || manager.state == .reconnecting || manager.gatewayTrustFailed {
                     onStop()  // never trapped: no confirm (§24.6)
                 } else {
-                    showConfirmDisconnect = true
+                    beginConfirm { showConfirmDisconnect = true }
                 }
             }), width: 42, height: 25)
             .accessibilityLabel("Cisco")
@@ -814,7 +830,7 @@ struct PanelView: View {
             return
         }
         if change.needsReconnect(connected: manager.showsConnected) {
-            egressSwitch = (change, on)
+            beginConfirm { egressSwitch = (change, on) }
         } else {
             applyEgressSwitch(on: on, expected: change.before)
         }
@@ -873,10 +889,13 @@ struct PanelView: View {
         if let id = egressStopConfirmation {
             VStack(alignment: .leading, spacing: 6) {
                 Text(EgressRuleChange.reconnectCaption).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    .background(track("egressStop.text"))
                 HStack {
                     Spacer()
                     Button("取消") { egressStopConfirmation = nil }
+                        .background(track("egressStop.取消"))
                     Button("关闭并重连") { egressStopConfirmation = nil; disableEgressGroup(id) }
+                        .background(track("egressStop.关闭并重连"))
                 }
             }
         }
@@ -898,7 +917,7 @@ struct PanelView: View {
     private func askToDisableEgressGroup(_ id: UInt32) {
         let config = ProfileStore.loadAppSettings().egressProtection ?? EgressProtection()
         let change = EgressRuleChange(config: config) { $0.disableGroup(id) }
-        if change.needsReconnect(connected: manager.showsConnected) { egressStopConfirmation = id }
+        if change.needsReconnect(connected: manager.showsConnected) { beginConfirm { egressStopConfirmation = id } }
         else { disableEgressGroup(id) }
     }
 
@@ -944,7 +963,7 @@ struct PanelView: View {
             || (manager.state == .disconnected && manager.loginProtectionNotice == ProtectedLoginNotice.previousSessionDidNotStop) {
             // Recovery after disconnect was not confirmed (or previous stop timed out):
             // keep a prominent red escape hatch matching the "可点「恢复网络」" notice.
-            Button { showConfirmReset = true } label: {
+            Button { beginConfirm { showConfirmReset = true } } label: {
                 Text("恢复网络").frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
@@ -981,7 +1000,7 @@ struct PanelView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
         } else {
-            Button { showConfirmDisconnect = true } label: {
+            Button { beginConfirm { showConfirmDisconnect = true } } label: {
                 Text(manager.showsConnected ? "断开 Cisco" : "取消连接").frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
@@ -997,291 +1016,6 @@ struct PanelView: View {
             formatter.dateFormat = "MM-dd HH:mm"
         }
         return formatter.string(from: date)
-    }
-}
-
-/// The menu-bar panel's window (DESIGN.md §32.16): a borderless panel
-/// with the popover material under the icon, not an NSPopover. Measured
-/// with the same SwiftUI content: an NSPopover costs ~130 MB of graphics
-/// memory for as long as it shows (animated or not), this ~7 MB.
-final class MenuPanel: NSPanel {
-    init() {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 340, height: 200),
-                   styleMask: [.borderless], backing: .buffered, defer: true)
-        isFloatingPanel = true
-        level = .statusBar
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
-        backgroundColor = .clear
-        isOpaque = false
-        hasShadow = true
-        isReleasedWhenClosed = false
-        hidesOnDeactivate = false
-        animationBehavior = .utilityWindow
-    }
-
-    // Key, so native controls draw active (an inactive window draws them
-    // grey, which read as "off", §21.14).
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-
-    override func cancelOperation(_ sender: Any?) { close() }
-}
-
-/// Tells the panel when its SwiftUI content wants another size (a
-/// confirm row appeared), so the window follows with its top fixed.
-/// Also tracks when the pointer rests over the bottom toolbar band so
-/// async card/banner/error growth does not move the buttons under the cursor
-/// (DESIGN §152.3; zero timers).
-final class PanelHostingView<Content: View>: NSHostingView<Content> {
-    var onResize: (() -> Void)?
-    var onToolbarHoverExit: (() -> Void)?
-    /// Test seam: overrides `window.mouseLocationOutsideOfEventStream` when set.
-    var mouseLocationOverride: (() -> NSPoint?)?
-    private var pending = false
-    private var toolbarTracking: NSTrackingArea?
-    private(set) var pointerInToolbar = false
-
-    override func invalidateIntrinsicContentSize() {
-        super.invalidateIntrinsicContentSize()
-        guard !pending else { return }
-        pending = true
-        DispatchQueue.main.async { [weak self] in
-            self?.pending = false
-            self?.onResize?()
-        }
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        updateTrackingAreas()
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        let wasInside = pointerInToolbar
-        if let toolbarTracking { removeTrackingArea(toolbarTracking) }
-        toolbarTracking = nil
-        guard bounds.width > 0, bounds.height > 0 else {
-            pointerInToolbar = false
-            if wasInside { onToolbarHoverExit?() }
-            return
-        }
-        let rect = PanelController.toolbarTrackingRect(in: bounds, isFlipped: isFlipped)
-        let windowPoint = mouseLocationOverride?() ?? window?.mouseLocationOutsideOfEventStream
-        let inside = windowPoint.map { rect.contains(convert($0, from: nil)) } ?? false
-        pointerInToolbar = inside
-        var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways]
-        if inside { options.insert(.assumeInside) }
-        let area = NSTrackingArea(rect: rect, options: options, owner: self, userInfo: nil)
-        addTrackingArea(area)
-        toolbarTracking = area
-        if wasInside && !inside {
-            onToolbarHoverExit?()
-        }
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        super.mouseEntered(with: event)
-        guard event.trackingArea === toolbarTracking else { return }
-        pointerInToolbar = true
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        super.mouseExited(with: event)
-        guard event.trackingArea === toolbarTracking else { return }
-        pointerInToolbar = false
-        onToolbarHoverExit?()
-    }
-}
-
-final class PanelController: NSObject, NSWindowDelegate {
-    /// Height from the bottom edge of the panel covering the toolbar buttons
-    /// and bottom padding (16 pt padding + ~28 pt button row + 12 pt spacing).
-    static let toolbarBandHeight: CGFloat = 56
-
-    private var panel: MenuPanel?
-    private weak var anchor: NSStatusBarButton?
-    private var outsideClicks: Any?
-    private var placed = false
-    private var deferredResize = false
-    /// When a click elsewhere last closed the panel. A click on the icon counts
-    /// as elsewhere and closes it first; the icon's own action follows within
-    /// a moment and opened it again (§132).
-    private var clickedAwayAt = -TimeInterval.infinity
-    private let manager: HelperClient
-
-    init(manager: HelperClient) {
-        self.manager = manager
-    }
-
-    var isShown: Bool { panel?.isVisible ?? false }
-
-    func toggle(relativeTo button: NSStatusBarButton) {
-        if isShown {
-            panel?.close()
-            return
-        }
-        let clickedAway = ProcessInfo.processInfo.systemUptime - clickedAwayAt
-        clickedAwayAt = -.infinity
-        if clickedAway < 0.3 { return }
-        ApprovalPrompt.shared.panelOpened()
-        // Fresh profile on every open: Settings may have changed it
-        // since launch, and the panel must not show stale values.
-        // Re-attach too: re-registers for pushes after a Helper
-        // restart and corrects availability.
-        manager.refreshStatus()
-        UpdateChecker.shared.checkOnPanelOpen()
-        GeoUpdater.shared.checkIfDue()
-        let view = PanelView(
-            manager: manager,
-            profile: ProfileStore.loadProfile(),
-            onStart: { [weak self] in self?.startTapped() },
-            onStop: { ActionDispatcher.ui("disconnect") },
-            onOpenSettings: { [weak self] tab in
-                self?.panel?.close()
-                SettingsWindow.shared.show(tab: tab)
-            },
-            onClose: { [weak self] in self?.panel?.close() }
-        )
-        let panel = MenuPanel()
-        let effect = NSVisualEffectView()
-        effect.material = .popover
-        effect.state = .active
-        effect.blendingMode = .behindWindow
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 12
-        effect.layer?.masksToBounds = true
-        let host = PanelHostingView(rootView: view)
-        host.sizingOptions = .intrinsicContentSize
-        host.onResize = { [weak self, weak host] in
-            guard let self, let host, let panel = self.panel else { return }
-            let hovering = host.pointerInToolbar || Self.toolbarFrame(in: panel.frame).contains(NSEvent.mouseLocation)
-            self.place(panel, size: host.fittingSize, pointerOverToolbar: hovering)
-        }
-        host.onToolbarHoverExit = { [weak self, weak host] in
-            guard let self, let host, let panel = self.panel, self.deferredResize else { return }
-            self.deferredResize = false
-            self.place(panel, size: host.fittingSize, pointerOverToolbar: false)
-        }
-        // A window kept inside the screen wins over the content's height.
-        host.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(100), for: .vertical)
-        host.translatesAutoresizingMaskIntoConstraints = false
-        effect.addSubview(host)
-        NSLayoutConstraint.activate([
-            host.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-            host.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-            host.topAnchor.constraint(equalTo: effect.topAnchor),
-            host.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
-        ])
-        panel.contentView = effect
-        panel.delegate = self
-        self.panel = panel
-        anchor = button
-        placed = false
-        deferredResize = false
-        effect.layoutSubtreeIfNeeded()
-        place(panel, size: host.fittingSize, pointerOverToolbar: false)
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
-        // A click anywhere else closes it, as a popover's would.
-        outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.closeForClickElsewhere()
-        }
-    }
-
-    private func closeForClickElsewhere() {
-        guard isShown else { return }
-        clickedAwayAt = ProcessInfo.processInfo.systemUptime
-        panel?.close()
-    }
-
-    private func place(_ panel: NSPanel, size: NSSize, pointerOverToolbar: Bool? = nil) {
-        guard let button = anchor, let window = button.window else { return }
-        let icon = window.convertToScreen(button.convert(button.bounds, to: nil))
-        let bounds = (window.screen ?? NSScreen.main)?.visibleFrame ?? icon
-        let hovering = placed && (pointerOverToolbar ?? Self.toolbarFrame(in: panel.frame).contains(NSEvent.mouseLocation))
-        if hovering {
-            deferredResize = true
-            return
-        }
-        deferredResize = false
-        let next = Self.nextFrame(size: size, current: panel.frame, placed: placed,
-                                  under: icon, in: bounds, pointerOverToolbar: false)
-        placed = true
-        if let next { panel.setFrame(next, display: true) }
-    }
-
-    /// Screen-space rectangle of the bottom toolbar band (bottom-left origin).
-    static func toolbarFrame(in panelFrame: NSRect) -> NSRect {
-        NSRect(x: panelFrame.minX,
-               y: panelFrame.minY,
-               width: panelFrame.width,
-               height: min(toolbarBandHeight, panelFrame.height))
-    }
-
-    /// View-space rectangle of the bottom toolbar band for `NSTrackingArea`.
-    static func toolbarTrackingRect(in bounds: NSRect, isFlipped: Bool) -> NSRect {
-        let band = min(toolbarBandHeight, bounds.height)
-        return isFlipped
-            ? NSRect(x: 0, y: bounds.height - band, width: bounds.width, height: band)
-            : NSRect(x: 0, y: 0, width: bounds.width, height: band)
-    }
-
-    /// Computes the next window frame, or nil when unchanged or deferred while
-    /// the pointer rests on the bottom toolbar (§152.3).
-    static func nextFrame(size: NSSize, current: NSRect, placed: Bool,
-                          under icon: NSRect, in bounds: NSRect,
-                          pointerOverToolbar: Bool) -> NSRect? {
-        if placed && pointerOverToolbar { return nil }
-        let frame = Self.frame(size: size, under: icon, in: bounds)
-        guard abs(frame.minX - current.minX) > 0.5 || abs(frame.minY - current.minY) > 0.5
-                || abs(frame.width - current.width) > 0.5 || abs(frame.height - current.height) > 0.5 else {
-            return nil
-        }
-        return frame
-    }
-
-    /// Under the menu-bar icon, top edge fixed (the panel grows and shrinks
-    /// downwards as rows appear) and never past the screen: what does not fit
-    /// scrolls inside.
-    static func frame(size: NSSize, under icon: NSRect, in bounds: NSRect) -> NSRect {
-        let x = min(max(icon.midX - size.width / 2, bounds.minX + 6), bounds.maxX - size.width - 6)
-        let top = min(icon.minY - 4, bounds.maxY)
-        let height = min(size.height, top - bounds.minY - 6)
-        return NSRect(x: x.rounded(), y: (top - height).rounded(), width: size.width, height: height)
-    }
-
-    func windowDidResignKey(_ notification: Notification) {
-        // A menu or sheet of the panel itself takes key briefly; anything
-        // else (another app, the desktop) closes it.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let panel = self.panel, panel.isVisible, !panel.isKeyWindow else { return }
-            if NSApp.keyWindow == nil || NSApp.keyWindow?.parent === panel { return }
-            self.closeForClickElsewhere()
-        }
-    }
-
-    /// Closed = gone (DESIGN.md §32.1): its SwiftUI tree, timers and
-    /// polls go with it; the next open builds a fresh one.
-    func windowWillClose(_ notification: Notification) {
-        guard let closing = notification.object as? MenuPanel, closing === panel else { return }
-        if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
-        outsideClicks = nil
-        placed = false
-        deferredResize = false
-        closing.delegate = nil
-        DispatchQueue.main.async { [weak self] in
-            closing.contentView = nil
-            if self?.panel === closing { self?.panel = nil }
-            ApprovalPrompt.shared.panelClosed()
-            MemoryRelief.soon()  // what the panel used goes back (§45.5)
-        }
-    }
-
-    private func startTapped() {
-        // Credentials come from the Keychain; without them the panel
-        // switch is disabled, so this guard is a second line only.
-        ActionDispatcher.ui("connect")
     }
 }
 

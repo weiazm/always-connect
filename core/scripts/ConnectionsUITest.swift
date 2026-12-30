@@ -863,7 +863,19 @@ struct ConnectionsUITest {
                   "reset confirmation buttons must not appear under pointer (\(resetPointerPanel))")
 
             // Review point (2): updateTrackingAreas() flips pointerInToolbar true -> false
-            // without mouseExited; must still fire onToolbarHoverExit and flush deferred resize.
+            // without mouseExited; must still fire onToolbarHoverExit and flush deferred resize
+            // once no confirmation row is active.
+            guard let cancelReset = actions["取消恢复"],
+                  let tapDisconnect = actions["断开"],
+                  let cancelDisconnect = actions["取消断开"],
+                  let tapEgressConfirm = actions["出口确认"],
+                  let cancelEgressConfirm = actions["取消出口"] else {
+                fail("live panel did not publish confirmation actions (keys=\(Array(actions.keys)))")
+            }
+            cancelReset()
+            client.applyRemoteSnapshot(#"{"state":4,"lastError":"网关连接失败，请检查网络或重新连接"}"#)
+            settleLive()
+            deferred = true
             currentMouseWindow = NSPoint(x: 170, y: normalFrame.height - 80)
             liveHost.updateTrackingAreas()
             check(!liveHost.pointerInToolbar && hoverExitCount == 1,
@@ -871,10 +883,185 @@ struct ConnectionsUITest {
             guard let flushed = deferredResizedFrame else {
                 fail("deferred resize did not run when updateTrackingAreas transitioned true->false")
             }
-            check(flushed.height > normalFrame.height + 20,
-                  "flushed deferred resize should expand panel for confirmation row (normal=\(normalFrame.height) flushed=\(flushed.height))")
+            check(flushed.height > normalFrame.height + 15,
+                  "flushed deferred resize should expand panel for error notice (normal=\(normalFrame.height) flushed=\(flushed.height))")
+            client.applyRemoteSnapshot(#"{"state":4}"#)
             liveHost.updateTrackingAreas()
             check(hoverExitCount == 1, "subsequent updateTrackingAreas while outside must not re-fire exit")
+
+            // OWN-TUN-31 regression (§152.3): while ANY inline confirmation row
+            // (reset / quit / disconnect / egress) is visible, panel height stays
+            // locked regardless of pointer position (e.g. moving off the bottom
+            // toolbar toward the confirm button). Async growth (longest network
+            // card, update banner, error text) must not shift the confirm button
+            // or the toolbar; dismissing the confirmation restores adaptive height.
+            var confirmActive = false
+            var confirmEvents: [Bool] = []
+            func makeConfirmView(quality: NetVerdict?, update: UpdateChecker.Available? = nil) -> AnyView {
+                let preview = PanelPreview(
+                    speed: baseTotals, quality: quality, update: update,
+                    onLayout: { id, rect in rects[id] = rect },
+                    onActions: { actions = $0 })
+                return AnyView(PanelView(
+                    manager: client, profile: Profile(), onStart: {}, onStop: {},
+                    onConfirmationChange: { active in
+                        confirmActive = active
+                        confirmEvents.append(active)
+                    },
+                    preview: preview)
+                    .background(Color(nsColor: .windowBackgroundColor)))
+            }
+            let confirmHost = PanelHostingView(rootView: makeConfirmView(quality: okVerdict))
+            confirmHost.sizingOptions = .intrinsicContentSize
+            confirmHost.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(100), for: .vertical)
+            confirmHost.translatesAutoresizingMaskIntoConstraints = false
+            let confirmContainer = NSView(frame: NSRect(origin: .zero, size: normalFrame.size))
+            confirmContainer.addSubview(confirmHost)
+            NSLayoutConstraint.activate([
+                confirmHost.leadingAnchor.constraint(equalTo: confirmContainer.leadingAnchor),
+                confirmHost.trailingAnchor.constraint(equalTo: confirmContainer.trailingAnchor),
+                confirmHost.topAnchor.constraint(equalTo: confirmContainer.topAnchor),
+                confirmHost.bottomAnchor.constraint(equalTo: confirmContainer.bottomAnchor),
+            ])
+            let confirmWin = NSWindow(contentRect: normalFrame, styleMask: [.borderless], backing: .buffered, defer: false)
+            confirmWin.isReleasedWhenClosed = false
+            confirmWin.appearance = NSAppearance(named: .aqua)
+            confirmWin.contentView = confirmContainer
+            defer { confirmWin.close() }
+            func settleConfirm() {
+                confirmContainer.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+                confirmContainer.layoutSubtreeIfNeeded()
+            }
+            settleConfirm()
+            let confirmBaseFrame = PanelController.frame(size: confirmHost.fittingSize, under: icon, in: screen)
+            let confirmPanelBounds = CGRect(origin: .zero, size: confirmBaseFrame.size)
+
+            let confirmCases: [(String, String, String, String)] = [
+                ("恢复网络", "取消恢复", "reset.恢复网络", "reset"),
+                ("退出", "取消退出", "quit.断开并退出", "quit"),
+                ("断开", "取消断开", "disconnect.确认断开", "disconnect"),
+                ("出口确认", "取消出口", "egressStop.关闭并重连", "egress"),
+            ]
+            for (openKey, closeKey, confirmBtnKey, label) in confirmCases {
+                client.applyRemoteSnapshot(#"{"state":4}"#)
+                confirmHost.rootView = makeConfirmView(quality: okVerdict)
+                confirmWin.setFrame(confirmBaseFrame, display: false)
+                settleConfirm()
+                guard let baseToolbar = rects["toolbar"],
+                      let openAction = actions[openKey],
+                      let closeAction = actions[closeKey] else {
+                    fail("\(label): missing baseline toolbar or actions")
+                }
+
+                // Pointer is outside bottom toolbar (e.g. moving toward the confirm button).
+                confirmActive = false
+                confirmEvents.removeAll()
+                openAction()
+                // Synchronously locks before the async onResize tick so the toolbar
+                // never jumps when the confirmation row appears.
+                check(confirmActive, "\(label): opening confirmation must lock panel height immediately")
+                settleConfirm()
+                check(PanelController.nextFrame(size: confirmHost.fittingSize, current: confirmWin.frame, placed: true,
+                                                under: icon, in: screen, pointerOverToolbar: false,
+                                                confirmationActive: confirmActive) == nil,
+                      "\(label): panel height must stay locked on appear even when pointer is off toolbar")
+                guard let toolbarOnOpen = rects["toolbar"],
+                      let confirmBtnOnOpen = rects[confirmBtnKey] else {
+                    fail("\(label): missing toolbar or \(confirmBtnKey) rect on open")
+                }
+                check(abs(toolbarOnOpen.minY - baseToolbar.minY) <= 0.5,
+                      "\(label): toolbar Y shifted when confirmation appeared (before=\(baseToolbar.minY) after=\(toolbarOnOpen.minY))")
+                check(confirmPanelBounds.insetBy(dx: -1, dy: -1).contains(confirmBtnOnOpen),
+                      "\(label): confirm button must be fully visible inside locked panel (\(confirmBtnOnOpen))")
+                if label == "disconnect", let outDir = ProcessInfo.processInfo.environment["AC_UI07_RENDER_DIR"], !outDir.isEmpty {
+                    try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+                    confirmContainer.displayIfNeeded()
+                    if let rep = confirmContainer.bitmapImageRepForCachingDisplay(in: confirmContainer.bounds) {
+                        confirmContainer.cacheDisplay(in: confirmContainer.bounds, to: rep)
+                        if let png = rep.representation(using: .png, properties: [:]) {
+                            try? png.write(to: URL(fileURLWithPath: outDir).appendingPathComponent("disconnect-confirm.png"))
+                        }
+                    }
+                }
+
+                // Trigger all three async growth sources while confirmation is visible and
+                // pointer is NOT on the toolbar.
+                let growthSteps: [(String, () -> Void)] = [
+                    ("longest network card", {
+                        client.applyRemoteSnapshot(#"{"state":4}"#)
+                        confirmHost.rootView = makeConfirmView(quality: longestVerdict)
+                    }),
+                    ("update banner", {
+                        client.applyRemoteSnapshot(#"{"state":4}"#)
+                        confirmHost.rootView = makeConfirmView(quality: okVerdict, update: sampleUpdate)
+                    }),
+                    ("error notice", {
+                        client.applyRemoteSnapshot(#"{"state":4,"lastError":"网关连接失败，请检查网络或重新连接"}"#)
+                        confirmHost.rootView = makeConfirmView(quality: okVerdict)
+                    }),
+                ]
+                for (stepName, mutate) in growthSteps {
+                    mutate()
+                    settleConfirm()
+                    check(confirmActive, "\(label)/\(stepName): confirmation lock must remain active")
+                    let lockedFrame = PanelController.nextFrame(
+                        size: confirmHost.fittingSize, current: confirmWin.frame, placed: true,
+                        under: icon, in: screen, pointerOverToolbar: false,
+                        confirmationActive: confirmActive)
+                    check(lockedFrame == nil,
+                          "\(label)/\(stepName): panel resized while confirmation was visible with pointer off toolbar (next=\(String(describing: lockedFrame)))")
+                    guard let btnNow = rects[confirmBtnKey], let barNow = rects["toolbar"] else {
+                        fail("\(label)/\(stepName): missing button or toolbar rect")
+                    }
+                    check(abs(btnNow.minY - confirmBtnOnOpen.minY) <= 0.5 && abs(btnNow.minX - confirmBtnOnOpen.minX) <= 0.5,
+                          "\(label)/\(stepName): confirm button moved (before=\(confirmBtnOnOpen) after=\(btnNow))")
+                    check(abs(barNow.minY - baseToolbar.minY) <= 0.5,
+                          "\(label)/\(stepName): toolbar moved (before=\(baseToolbar.minY) after=\(barNow.minY))")
+                }
+
+                // Dismiss confirmation while longest network card is active: lock releases
+                // and panel restores adaptive height when pointer is off toolbar (or stays
+                // locked while pointer is still on toolbar).
+                client.applyRemoteSnapshot(#"{"state":4}"#)
+                confirmHost.rootView = makeConfirmView(quality: longestVerdict)
+                settleConfirm()
+                closeAction()
+                settleConfirm()
+                check(!confirmActive, "\(label): dismissing confirmation must release confirmation lock")
+                check(PanelController.nextFrame(size: confirmHost.fittingSize, current: confirmWin.frame, placed: true,
+                                                under: icon, in: screen, pointerOverToolbar: true,
+                                                confirmationActive: confirmActive) == nil,
+                      "\(label): panel stays locked after dismiss if pointer is still over toolbar")
+                guard let restoredFrame = PanelController.nextFrame(
+                    size: confirmHost.fittingSize, current: confirmWin.frame, placed: true,
+                    under: icon, in: screen, pointerOverToolbar: false,
+                    confirmationActive: confirmActive) else {
+                    fail("\(label): panel did not restore adaptive height after confirmation dismissed")
+                }
+                check(restoredFrame.height > confirmBaseFrame.height + 20 && abs(restoredFrame.maxY - confirmBaseFrame.maxY) <= 0.5,
+                      "\(label): restored height did not expand for longest card (normal=\(confirmBaseFrame.height) restored=\(restoredFrame.height))")
+
+                // Dismiss confirmation with unchanged normal content: toolbar stays put across open & close.
+                confirmHost.rootView = makeConfirmView(quality: okVerdict)
+                confirmWin.setFrame(confirmBaseFrame, display: false)
+                settleConfirm()
+                openAction()
+                settleConfirm()
+                closeAction()
+                settleConfirm()
+                let afterCloseNext = PanelController.nextFrame(
+                    size: confirmHost.fittingSize, current: confirmWin.frame, placed: true,
+                    under: icon, in: screen, pointerOverToolbar: false,
+                    confirmationActive: confirmActive)
+                check(afterCloseNext == nil,
+                      "\(label): open+close with unchanged content must not resize panel (fitting=\(confirmHost.fittingSize) current=\(confirmWin.frame) next=\(String(describing: afterCloseNext)))")
+                if let barAfterClose = rects["toolbar"] {
+                    check(abs(barAfterClose.minY - baseToolbar.minY) <= 0.5,
+                          "\(label): toolbar shifted after confirmation closed (before=\(baseToolbar.minY) after=\(barAfterClose.minY))")
+                }
+            }
+            _ = (tapDisconnect, cancelDisconnect, tapEgressConfirm, cancelEgressConfirm)
         }
 
         if let outDir = ProcessInfo.processInfo.environment["AC_UI07_RENDER_DIR"], !outDir.isEmpty {
