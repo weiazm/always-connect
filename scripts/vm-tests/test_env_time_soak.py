@@ -226,6 +226,8 @@ def own_tun_connected(_dir, connects: 1); $connected_count = connects; 'utun4'; 
 def own_tun_events(dir, name)
   if name == 'tunnel-dropped' && File.file?(File.join(dir, 'drop-tunnel'))
     [{{ 'event' => name }}]
+  elsif name == 'approval-pending' && File.file?(File.join(dir, 'hold-approval'))
+    [{{ 'event' => name }}]
   elsif name == 'session-timeout' && File.file?(File.join(dir, 'session-timeout'))
     $login_count += 1
     $connected_count += 1
@@ -258,7 +260,7 @@ def connected_timed_capture(*args, limit:)
     {{ ok: true, exit: 0, seconds: 0.02, out: JSON.generate(cli_json('status')) }}
   end
 end
-def connected_case(_scratch, id, before_connect: nil)
+def connected_case(_scratch, id, before_connect: nil, during_login: nil)
   raise 'ENV-04 must enter connected_case before second-interface fault' if id == 'ENV-04' && $active_faults.include?('second-interface')
   dir = File.join({tmp!r}, 'cstp-' + id)
   FileUtils.mkdir_p(dir)
@@ -269,6 +271,8 @@ def connected_case(_scratch, id, before_connect: nil)
   opts = {{ 'client_cert_expires_epoch' => (Time.now.to_f - 1.0) }}
   session = SessionStub.new(id: id, directory: dir, options: opts, address: '203.0.113.1')
   before_connect&.call(session)
+  $events << 'approval-pending' if File.exist?(File.join(dir, 'hold-approval'))
+  during_login&.call(session)
   res = yield(session)
   raise "connected_case block for #{{id}} must return Hash, got #{{res.class}}" unless res.is_a?(Hash)
   res
@@ -327,7 +331,7 @@ end
 File.write(File.join(lifecycle_case_dir('SOAK-01'), 'soak-config.json'), JSON.generate(cycles: 4))
 File.write(File.join(lifecycle_case_dir('SOAK-02'), 'soak-config.json'), JSON.generate(cycles: 4))
 
-cases = %w[ENV-01 ENV-02 ENV-03 ENV-04 ENV-05 ENV-06 ENV-07 ENV-08 TIME-01 TIME-02 TIME-03 TIME-04 SOAK-01 SOAK-02]
+cases = %w[ENV-01 ENV-02 ENV-03 ENV-04 ENV-05 ENV-06 ENV-07 ENV-08 ENV-10 TIME-01 TIME-02 TIME-03 TIME-04 SOAK-01 SOAK-02]
 results = {{}}
 cases.each do |cid|
   $current_case = cid
@@ -352,7 +356,7 @@ puts JSON.generate(results)
             proc = subprocess.run(["/usr/bin/ruby", "-e", harness], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
             out = json.loads(proc.stdout)
-            self.assertEqual(len(out), 14)
+            self.assertEqual(len(out), 15)
             for cid, info in out.items():
                 self.assertTrue(info["proxy_clean"], f"{cid} left proxy on")
 

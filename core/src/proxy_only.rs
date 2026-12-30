@@ -148,6 +148,8 @@ pub struct Network {
     pub dns: Vec<String>,
     /// The interface currently carrying the Mac's default IPv4 route.
     pub default_interface: Option<String>,
+    /// Current local IPv4 assigned to `interface` (§149: same-network DHCP IP change).
+    pub local_ip: Option<String>,
 }
 
 fn upstreams(interface: Option<&str>, dns: Vec<String>) -> Upstreams {
@@ -251,6 +253,7 @@ pub struct ProxyOnly {
     egress_cfg: Option<EgressConfig>,
     egress_probe: Option<ProbeHook>,
     egress: Option<Arc<Controller>>,
+    addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget,
     view: StatusView,
 }
 
@@ -316,6 +319,7 @@ impl ProxyOnly {
             allow_loopback_upstream,
             error: None,
             egress_cfg, egress_probe, egress: None,
+            addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget::default(),
             view,
         };
         match takeover {
@@ -499,6 +503,9 @@ impl ProxyOnly {
         if let Some(ctl) = &self.egress {
             ctl.invalidate();
         }
+        if let (Some(iface), Some(gw)) = (self.network.interface.as_deref(), self.network.gateway.as_deref()) {
+            let _ = self.routes.repoint_via(gw, Some(iface));
+        }
         if let Some(s) = &self.session {
             crate::split_proxy::managed::shared().network_changed();
             if self.network.interface.is_none() { crate::split_proxy::managed::shared().physical_network_lost(&s.routing); }
@@ -509,9 +516,20 @@ impl ProxyOnly {
         if run_self_probe && !self.no_routes { self.forwarder.verify_system_routing(); }
     }
 
-    /// The Mac moved to another network or its DNS servers changed.
+    /// The Mac moved to another network, changed local IPv4, or its DNS servers changed.
     pub fn update_network(&mut self, network: Network) {
         if network == self.network { return; }
+        let only_local_ip_changed = network.interface == self.network.interface
+            && network.gateway == self.network.gateway
+            && network.dns == self.network.dns
+            && network.default_interface == self.network.default_interface
+            && self.network.local_ip.is_some()
+            && network.local_ip.is_some()
+            && network.local_ip != self.network.local_ip;
+        if only_local_ip_changed && !self.addr_refresh_budget.try_acquire(std::time::Instant::now()) {
+            network_guard::log("proxy only: address-change refresh throttled");
+            return;
+        }
         self.network = network;
         #[cfg(test)]
         let allow_loopback = self.allow_loopback_upstream;
@@ -815,7 +833,7 @@ mod tests {
         let lo = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
         let mut session = ProxyOnly::start_inner(
             lines,
-            Network { interface: Some(lo.into()), gateway: None, dns: vec![format!("127.0.0.1:{upstream_port}")], default_interface: None },
+            Network { interface: Some(lo.into()), gateway: None, dns: vec![format!("127.0.0.1:{upstream_port}")], default_interface: None, local_ip: None },
             &dir, "B1".into(), listen, true, None, None, Box::new(|_| true), true,
         ).expect("started");
         let proxied = ask(listen, "www.proxied.example").expect("answered");
@@ -842,6 +860,7 @@ mod tests {
             gateway: iface.map(|_| "192.0.2.1".into()),
             dns: dns.iter().map(|s| (*s).into()).collect(),
             default_interface: def.map(Into::into),
+            local_ip: None,
         };
         assert_eq!(check_dns_takeover(&net(Some("en0"), &[], Some("en0"))), Err(TakeoverIssue::NoIpv4Dns));
         assert_eq!(check_dns_takeover(&net(Some("en0"), &["2001:db8::53"], Some("en0"))), Err(TakeoverIssue::NoIpv4Dns));
@@ -903,6 +922,7 @@ mod tests {
             gateway: iface.map(|_| "192.0.2.1".into()),
             dns: dns.iter().map(|s| (*s).into()).collect(),
             default_interface: def.map(Into::into),
+            local_ip: None,
         };
         let active_egress = EgressConfig {
             enabled: true,
@@ -1065,6 +1085,7 @@ mod tests {
             gateway: Some("192.0.2.1".into()),
             dns: dns.iter().map(|s| (*s).into()).collect(),
             default_interface: Some("en0".into()),
+            local_ip: None,
         };
         let session = ProxyOnly::start_inner(
             vec!["proxy:0 socks5 192.0.2.5 1080".into(), "via:0:proxied.example".into()],

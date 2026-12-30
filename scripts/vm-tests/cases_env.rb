@@ -181,6 +181,7 @@ rescue StandardError => error
 end
 
 # ENV-03 (C-08, vm): Same network, new local IPv4 (DHCP lease IP change on same router).
+# Exercises 3 consecutive same-network IP changes (.2 -> .10 -> .2 -> .11) with drop protection ON.
 def case_env_03(scratch)
   id = 'ENV-03'
   observed = {}
@@ -197,27 +198,44 @@ def case_env_03(scratch)
         observed[:baseline_proxy_ip] = baseline_proxy_ip.to_s
 
         observed[:ip_change_leak_check] = connected_without_leaks(session) do
-          VMFaults.with_fault('dhcp-renew-ip', seconds: 85) do |lease|
-            observed[:dhcp_change] = lease.applied
+          changes = []
+          # Change 1: .2 -> .10
+          VMFaults.with_fault('dhcp-renew-ip', seconds: 85, parameters: ['10']) do |lease|
             settled_s = connected_settled(session, seconds: 45)
-            observed[:settled_after_ip_change_s] = settled_s
             own_tun_dns(session.directory, session.options)
-            check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after same-network IP change')
-            after_ip = wait_until(15, 'Proxy DNS failed after same-network IP change') do
+            check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after 1st same-network IP change')
+            after_ip = wait_until(15, 'Proxy DNS failed after 1st same-network IP change') do
               system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
             end
             check(vm_proxy_https(scratch, PROXY_HOST, after_ip.to_s).zero?,
-                  'Proxied HTTPS failed after same-network IP change')
-            observed[:proxy_after_ip_change] = after_ip.to_s
+                  'Proxied HTTPS failed after 1st same-network IP change')
             st = cli_json('status')
             check(st.dig('connection', 'state') == 'connected' && st['last_error'].nil?,
-                  "Unexpected status after IP change: #{st.slice('connection', 'last_error').inspect}")
-            {
-              dhcp_change: lease.applied,
-              settled_after_ip_change_s: settled_s,
-              proxy_after_ip_change: after_ip.to_s
-            }
+                  "Unexpected status after 1st IP change: #{st.slice('connection', 'last_error').inspect}")
+            changes << { step: 1, dhcp_change: lease.applied, settled_s: settled_s, proxy_ip: after_ip.to_s }
           end
+          # Change 2: .10 -> .2 (DHCP restore)
+          settled_restore_s = connected_settled(session, seconds: 45)
+          own_tun_dns(session.directory, session.options)
+          check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after 2nd IP change (DHCP restore)')
+          changes << { step: 2, action: 'dhcp-restore', settled_s: settled_restore_s }
+
+          # Change 3: .2 -> .11
+          VMFaults.with_fault('dhcp-renew-ip', seconds: 85, parameters: ['11']) do |lease|
+            settled_s = connected_settled(session, seconds: 45)
+            own_tun_dns(session.directory, session.options)
+            check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after 3rd same-network IP change')
+            after_ip = wait_until(15, 'Proxy DNS failed after 3rd same-network IP change') do
+              system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+            end
+            check(vm_proxy_https(scratch, PROXY_HOST, after_ip.to_s).zero?,
+                  'Proxied HTTPS failed after 3rd same-network IP change')
+            st = cli_json('status')
+            check(st.dig('connection', 'state') == 'connected' && st['last_error'].nil?,
+                  "Unexpected status after 3rd IP change: #{st.slice('connection', 'last_error').inspect}")
+            changes << { step: 3, dhcp_change: lease.applied, settled_s: settled_s, proxy_ip: after_ip.to_s }
+          end
+          { changes: changes }
         end
       ensure
         vm_proxy_off rescue nil
@@ -512,5 +530,110 @@ rescue StandardError => error
   raise foresight_wrap_failure(observed, error, attach_evidence: true)
 end
 
+# ENV-10 (DESIGN §149, regression, vm): Same-network IPv4 change matrix across
+# proxy-only, connected with drop-protection OFF, reconnecting, awaiting approval,
+# and offline 25s -> return with new IP.
+def case_env_10(scratch)
+  id = 'ENV-10'
+  observed = {}
+  sample_counter = 0
+  seq = -> { sample_counter += 1 }
+  with_proxy_fixture(scratch) do
+    # 1. Proxy-only mode (disconnected): same-network IP change keeps proxy DNS + HTTPS working.
+    vm_proxy_on
+    begin
+      baseline_ip = wait_until(10, 'Proxy-only did not answer before IP change') do
+        system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+      end
+      check(vm_proxy_https(scratch, PROXY_HOST, baseline_ip.to_s).zero?, 'Proxy-only baseline HTTPS failed')
+      VMFaults.with_fault('dhcp-renew-ip', seconds: 60, parameters: ['13']) do |lease|
+        after_ip = wait_until(15, 'Proxy-only DNS failed after same-network IP change') do
+          system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
+        end
+        check(vm_proxy_https(scratch, PROXY_HOST, after_ip.to_s).zero?,
+              'Proxy-only HTTPS failed after same-network IP change')
+        observed[:proxy_only] = { dhcp_change: lease.applied, proxy_ip: after_ip.to_s }
+      end
+    ensure
+      vm_proxy_off rescue nil
+    end
+
+    # 2. Awaiting phone approval / login-prep: hold approval, change IP, then release approval.
+    before_connect = ->(session) { FileUtils.touch(File.join(session.directory, 'hold-approval')) }
+    during_login = lambda do |session|
+      wait_until(30, 'Gateway did not enter approval-pending before IP change') do
+        own_tun_events(session.directory, 'approval-pending').any?
+      end
+      VMFaults.with_fault('dhcp-renew-ip', seconds: 70, parameters: ['14']) do |lease|
+        FileUtils.rm_f(File.join(session.directory, 'hold-approval'))
+        cli('wait', '--until', 'connected', '--timeout', '35')
+        observed[:awaiting_approval] = { dhcp_change: lease.applied }
+      end
+    end
+    connected_case(scratch, id, before_connect: before_connect, during_login: during_login) do |session|
+      begin
+        settled_s = connected_settled(session, seconds: 45)
+        own_tun_dns(session.directory, session.options)
+        check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after approval-time IP change')
+        observed[:awaiting_approval] = (observed[:awaiting_approval] || {}).merge(settled_s: settled_s)
+
+        # 3. Connected with drop-protection OFF: same-network IP change recovers without engaging PF hold.
+        cli('drop-protection', 'off')
+        VMFaults.with_fault('dhcp-renew-ip', seconds: 70, parameters: ['15']) do |lease|
+          settled_s = connected_settled(session, seconds: 45)
+          own_tun_dns(session.directory, session.options)
+          check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed with drop-protection OFF after IP change')
+          st = cli_json('status')
+          check(st.dig('drop_protection', 'holding') == false,
+                "Drop-protection OFF unexpectedly engaged holding: #{st['drop_protection'].inspect}")
+          observed[:drop_protection_off] = { dhcp_change: lease.applied, settled_s: settled_s }
+        end
+        cli('drop-protection', 'on')
+        connected_settled(session, seconds: 45)
+
+        # 4. Reconnecting state: drop tunnel -> change IP while retrying -> release drop -> zero-leak reconnect.
+        before = connected_counts(session.directory)
+        observed[:reconnecting] = connected_without_leaks(session) do
+          FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
+          wait_until(12, 'Gateway did not drop tunnel for reconnecting IP change') do
+            own_tun_events(session.directory, 'tunnel-dropped').any?
+          end
+          connected_wait_for_hold
+          VMFaults.with_fault('dhcp-renew-ip', seconds: 75, parameters: ['16']) do |lease|
+            FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
+            reconnected_s = connected_again(session, before)
+            own_tun_dns(session.directory, session.options)
+            check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after reconnecting IP change')
+            { dhcp_change: lease.applied, reconnected_s: reconnected_s }
+          end
+        end
+        connected_settled(session, seconds: 45)
+
+        # 5. Offline ~22s then return with new IP on same router: zero-leak & automatic recovery.
+        observed[:offline_then_new_ip] = connected_without_leaks(session) do
+          VMFaults.with_fault('no-address', seconds: 45) do
+            sleep(22)
+          end
+          VMFaults.with_fault('dhcp-renew-ip', seconds: 75, parameters: ['17']) do |lease|
+            settled_s = connected_settled(session, seconds: 45)
+            own_tun_dns(session.directory, session.options)
+            check(chaos_tunnel_web_ok?(session), 'Tunnel web check failed after offline return with new IP')
+            { dhcp_change: lease.applied, settled_s: settled_s }
+          end
+        end
+
+        observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
+        observed
+      ensure
+        FileUtils.rm_f(File.join(session.directory, 'hold-approval')) rescue nil
+        FileUtils.rm_f(File.join(session.directory, 'drop-tunnel')) rescue nil
+        cli('drop-protection', 'on') rescue nil
+      end
+    end
+  end
+rescue StandardError => error
+  raise foresight_wrap_failure(observed, error, attach_evidence: true)
+end
+
 public :case_env_01, :case_env_02, :case_env_03, :case_env_04,
-       :case_env_05, :case_env_06, :case_env_07, :case_env_08
+       :case_env_05, :case_env_06, :case_env_07, :case_env_08, :case_env_10

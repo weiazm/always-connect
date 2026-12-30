@@ -461,7 +461,7 @@ GUARDED_FIXTURE_CASES = %w[
   OWN-02 OWN-TUN-01 OWN-TUN-02 OWN-TUN-03 OWN-TUN-04 OWN-TUN-05 OWN-TUN-06 OWN-TUN-07 OWN-TUN-08
   OWN-TUN-09 OWN-TUN-10 OWN-TUN-11 OWN-TUN-12 OWN-TUN-13 OWN-TUN-14 OWN-TUN-15 OWN-TUN-16 OWN-TUN-17 OWN-TUN-19 OWN-TUN-20 OWN-TUN-21
   OWN-TUN-22 OWN-TUN-23 OWN-TUN-24 OWN-TUN-25 OWN-TUN-26 OWN-TUN-27 OWN-TUN-28 OWN-TUN-29 OWN-TUN-30 CHAOS-01 SEC-06
-  ENV-02 ENV-03 ENV-04 ENV-06 ENV-07 ENV-08 TIME-01 TIME-02 TIME-03 TIME-04 SOAK-01 SOAK-02
+  ENV-02 ENV-03 ENV-04 ENV-06 ENV-07 ENV-08 ENV-10 TIME-01 TIME-02 TIME-03 TIME-04 SOAK-01 SOAK-02
   PUB-01 PUB-02 PUB-03 PUB-04 PUB-05 PUB-06 PUB-07 PUB-08
   UI-02 UI-03 UI-04 UI-05 UI-07 NQ-03
 ].freeze
@@ -489,6 +489,7 @@ def run_registered_case(output, id, system_dns_dir = nil, batch: false)
                         when 'SOAK-02' then '3550'
                         when 'SOAK-01' then '560'
                         when 'CHAOS-01' then '470'
+                        when 'ENV-10' then '480'
                         else '360'
                         end
           begin

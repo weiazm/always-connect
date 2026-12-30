@@ -450,13 +450,15 @@ impl Shared {
     /// The route the kernel would really use for each critical destination,
     /// whoever wrote it (§81): one table read, repairs, one log line. `sweep`
     /// also repairs dead routes no critical destination uses.
-    pub(super) fn check_paths(&self, c: &mut Core, reason: &str, sweep: bool) {
-        if !self.routes.kernel_live() || (reason != "断开" && self.is_stopping(c)) { return; }
+    pub(super) fn check_paths(&self, c: &mut Core, reason: &str, sweep: bool) -> crate::route_owner::PathCheckOutcome {
+        if !self.routes.kernel_live() || (reason != "断开" && self.is_stopping(c)) {
+            return crate::route_owner::PathCheckOutcome { healthy: true, repaired: 0, failed: 0 };
+        }
         c.last_path_check = Some(Instant::now());
         crate::route_owner::check_paths(
             &self.routes, &c.support(), &c.config.boot_session, &c.critical_paths(),
             c.physical_gateway.as_deref(), &c.config.physical_if, reason, sweep,
-        );
+        )
     }
 
     /// After attempts that never reached the connect hook: does the gateway
@@ -1137,16 +1139,26 @@ impl Shared {
     /// Configd can change DNS without a routing event or a different router.
     /// All watchers feed this one reducer path. It reads the facts; only news,
     /// a repair whose turn has come or the minute's route audit goes further.
+    pub(super) fn physical_local_ip(&self, interface: &str) -> Option<std::net::Ipv4Addr> {
+        #[cfg(test)]
+        if let Some(hook) = self.local_ip_hook.lock().unwrap().clone() {
+            return hook(interface);
+        }
+        crate::route_owner::local_addr::interface_ipv4(interface)
+    }
+
     pub(super) fn refresh_network(&self, c: &mut Core) {
         if self.is_stopping(c) { return; }
         let path = (self.hooks.physical_network)(&c.network_wish());
+        let local_ip = path.as_ref().and_then(|(_, interface)| self.physical_local_ip(interface));
         let dns = path.as_ref().filter(|_| c.manages_split_dns()).map(|(_, interface)| (self.hooks.local_dns)(interface)).unwrap_or_default();
         let tunnel_present = c.tunnel_lease.as_ref().is_some_and(|lease| interface_index(&lease.name) == Some(lease.index));
-        let facts = NetworkFacts { path: path.clone(), dns: dns.clone(), tunnel_present };
+        let facts = NetworkFacts { path: path.clone(), local_ip, dns: dns.clone(), tunnel_present };
         let followed = match &path {
             Some((gateway, interface)) => c.physical_gateway.as_ref() == Some(gateway) && c.config.physical_if == *interface
+                && c.physical_local_ip == local_ip
                 && (!c.manages_split_dns() || c.local_dns == dns),
-            None => c.physical_gateway.is_none() && c.tunnel_if.is_none() && c.local_dns.is_empty(),
+            None => c.physical_gateway.is_none() && c.physical_local_ip.is_none() && c.tunnel_if.is_none() && c.local_dns.is_empty(),
         };
         if c.network_facts.as_ref() != Some(&facts) || !followed {
             c.network_facts = Some(facts);
@@ -1170,9 +1182,10 @@ impl Shared {
             if c.network_routes_error.is_some() || c.routes_need_repoint { self.route_networks_direct(c); }
         }
         let Some((gateway, interface)) = path else {
-            if c.physical_gateway.is_some() || c.tunnel_if.is_some() || !c.local_dns.is_empty() {
+            if c.physical_gateway.is_some() || c.physical_local_ip.is_some() || c.tunnel_if.is_some() || !c.local_dns.is_empty() {
                 c.proxy_routes_ready = false;
                 c.physical_gateway = None;
+                c.physical_local_ip = None;
                 if let Some(proxy) = &c.proxy {
                     proxy.reset_dead_upstreams();
                     crate::split_proxy::managed::shared().physical_network_lost(&proxy.routing);
@@ -1188,11 +1201,30 @@ impl Shared {
             }
             return;
         };
-        if c.physical_gateway.as_ref() != Some(&gateway) || c.config.physical_if != interface {
+        let path_changed = c.physical_gateway.as_ref() != Some(&gateway) || c.config.physical_if != interface;
+        let same_net_ip_changed = !path_changed && c.physical_local_ip.is_some() && local_ip.is_some() && c.physical_local_ip != local_ip;
+        if path_changed || same_net_ip_changed {
+            if same_net_ip_changed {
+                let now = Instant::now();
+                if !c.addr_refresh_budget.try_acquire(now) {
+                    let wait = c.addr_refresh_budget.cooldown(now).unwrap_or(Duration::from_secs(5)).max(Duration::from_secs(1));
+                    network_guard::log(&format!("[route] address-change refresh throttled on {interface}, cooldown {:.0}s", wait.as_secs_f64()));
+                    // Leave `physical_local_ip` at the prior value and mark
+                    // `routes_need_repoint` so the existing repair backoff retries
+                    // once the flapping settles without spawning extra timers.
+                    c.need_repoint();
+                    return;
+                }
+            }
+            c.physical_local_ip = local_ip;
             self.follow_network(c, &gateway, &interface, true);
             if let Some(proxy) = &c.proxy { proxy.reset_dead_upstreams(); }
             c.request_reroute(crate::reroute::NETWORK);
             return;
+        }
+        if c.physical_local_ip != local_ip {
+            c.physical_local_ip = local_ip;
+            if local_ip.is_some() { c.need_repoint(); }
         }
         let reconfirmed = self.reconfirm_tunnel(c);
         self.audit_direct_routes(c, &gateway, &interface);
@@ -1266,8 +1298,13 @@ impl Shared {
             self.load_pf(c, Some(tun), gws, allow);
         }
         if self.is_stopping(c) { return; }
-        self.check_paths(c, "换网", false);
+        let check = self.check_paths(c, "换网", false);
         if self.is_stopping(c) { return; }
+        if !check.healthy {
+            c.need_repoint();
+            self.report(c, "网络已更新，路由仍在重建；断线保护保持");
+            return;
+        }
         self.report(c, if c.tunnel_if.is_some() { "网络已更新，继续使用当前 VPN" } else { "网络已更新，等待确认 VPN 接口；断线保护保持" });
     }
 }

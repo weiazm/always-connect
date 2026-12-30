@@ -1663,7 +1663,9 @@ module VMFaults
       orig_dns = configured_resolver_values(service, 'dnsservers')
       effective_dns = orig_dns.empty? ? [@gateway] : orig_dns
       subnet = guest_subnet
-      new_ip = IPAddr.new(subnet.to_range.first.to_i + 10, Socket::AF_INET).to_s
+      offset = (@parameters.first || '10').to_i
+      verify(offset.between?(3, 200), "dhcp-renew-ip offset out of range: #{@parameters.first.inspect}")
+      new_ip = IPAddr.new(subnet.to_range.first.to_i + offset, Socket::AF_INET).to_s
       verify(subnet.include?(IPAddr.new(new_ip)) && ![@address, @gateway].include?(new_ip),
              'Cannot pick an alternate IPv4 in the guest subnet')
       mask_hex = read(IFCONFIG, @interface)[/\binet #{Regexp.escape(@address)} netmask (0x[0-9a-f]+)\b/i, 1]

@@ -1,0 +1,376 @@
+use super::*;
+use crate::direct_routes::DirectRoutes;
+use crate::network_check::Output;
+use crate::proxy_only::{Network as ProxyNetwork, ProxyOnly};
+use crate::route_health::{self, Fix, Role};
+use crate::route_owner::{Identity, Kernel, Physical, RouteOwner, Session, Tunnel, LEDGER};
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const ROUTER: &str = "192.168.127.1";
+const GW_IP: &str = "192.168.127.254";
+const IP_A: Ipv4Addr = Ipv4Addr::new(192, 168, 127, 2);
+const IP_B: Ipv4Addr = Ipv4Addr::new(192, 168, 127, 10);
+const IP_C: Ipv4Addr = Ipv4Addr::new(192, 168, 127, 11);
+
+fn sample_table(entries: &[(&str, &str, &str, &str)]) -> String {
+    let mut text = String::from("Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\n");
+    for (dst, gw, flags, netif) in entries {
+        text.push_str(&format!("{dst:<18} {gw:<18} {flags:<19} {netif}\n"));
+    }
+    text
+}
+
+struct MockKernel {
+    local: Mutex<Option<Ipv4Addr>>,
+    /// Simulated kernel `rt_ifa` per destination IPv4.
+    ifa: Mutex<HashMap<Ipv4Addr, Ipv4Addr>>,
+    /// Whether `route change ... -ifa <ip>` updates `rt_ifa` in place.
+    in_place_refreshes_ifa: bool,
+    commands: Mutex<Vec<Vec<String>>>,
+}
+
+impl MockKernel {
+    fn new(initial_local: Ipv4Addr, in_place_refreshes_ifa: bool) -> Self {
+        let mut ifa = HashMap::new();
+        ifa.insert(GW_IP.parse().unwrap(), initial_local);
+        Self {
+            local: Mutex::new(Some(initial_local)),
+            ifa: Mutex::new(ifa),
+            in_place_refreshes_ifa,
+            commands: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_local(&self, ip: Ipv4Addr) {
+        *self.local.lock().unwrap() = Some(ip);
+    }
+
+    fn recorded(&self) -> Vec<Vec<String>> {
+        self.commands.lock().unwrap().clone()
+    }
+}
+
+impl Kernel for MockKernel {
+    fn table(&self) -> Option<String> {
+        let present = self.ifa.lock().unwrap().contains_key(&GW_IP.parse().unwrap());
+        let mut rows = vec![
+            ("default", "198.18.200.2", "UGScg", "utun4"),
+            ("default", ROUTER, "UGScIg", "en0"),
+        ];
+        if present {
+            rows.push((GW_IP, ROUTER, "UGHS", "en0"));
+        }
+        Some(sample_table(&rows))
+    }
+
+    fn interface_exists(&self, interface: &str) -> bool {
+        matches!(interface, "en0" | "utun4")
+    }
+
+    fn identities(&self, _tunnel: &Tunnel) -> Identity {
+        Identity::Matches
+    }
+
+    fn physical(&self, _table: &crate::direct_routes::table::Table<'_>, _preferred: Option<&Physical>) -> Option<Physical> {
+        Some(Physical::parse("en0", ROUTER)?.with_local(*self.local.lock().unwrap()))
+    }
+
+    fn route(&self, args: &[&str]) -> bool {
+        self.commands
+            .lock()
+            .unwrap()
+            .push(args.iter().map(|s| (*s).to_owned()).collect());
+        let cur = *self.local.lock().unwrap();
+        let gw: Ipv4Addr = GW_IP.parse().unwrap();
+        match args {
+            ["-n", "delete", "-host", dst] if *dst == GW_IP => {
+                self.ifa.lock().unwrap().remove(&gw);
+                true
+            }
+            ["-n", "add", "-host", dst, _, ..] if *dst == GW_IP => {
+                if let Some(ip) = cur {
+                    self.ifa.lock().unwrap().insert(gw, ip);
+                }
+                true
+            }
+            ["-n", "change", "-host", dst, _, ..] if *dst == GW_IP => {
+                if self.in_place_refreshes_ifa {
+                    if let Some(ip) = cur {
+                        self.ifa.lock().unwrap().insert(gw, ip);
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn remove_dns(&self, _tunnel: &str) -> bool {
+        true
+    }
+
+    fn local_ipv4(&self, _interface: &str) -> Option<Ipv4Addr> {
+        *self.local.lock().unwrap()
+    }
+
+    fn route_ifa_health(
+        &self,
+        dst: Ipv4Addr,
+        expected_local: Option<Ipv4Addr>,
+        _interface: &str,
+    ) -> RouteIfaHealth {
+        let Some(&bound) = self.ifa.lock().unwrap().get(&dst) else {
+            return RouteIfaHealth::AddrNotAvailable;
+        };
+        let live = *self.local.lock().unwrap();
+        if live.is_some_and(|ip| ip != bound) || expected_local.is_some_and(|ip| ip != bound) {
+            RouteIfaHealth::AddrNotAvailable
+        } else {
+            RouteIfaHealth::Healthy
+        }
+    }
+}
+
+#[test]
+fn gateway_refresh_prefers_in_place_and_falls_back_to_delete_add_when_kernel_keeps_stale_ifa() {
+    // Case A: kernel honors `route change -ifa <new_ip>` in place -> NO delete!
+    let dir_a = tempfile::tempdir().unwrap();
+    let kernel_a = MockKernel::new(IP_A, true);
+    let owner_a = RouteOwner { dir: dir_a.path(), boot: "B1", kernel: &kernel_a };
+    let path_a = Physical::parse("en0", ROUTER).unwrap().with_local(Some(IP_A));
+    let mut session_a = Session::new(
+        Tunnel { name: "utun4".into(), index: 11, address: Ipv4Addr::new(198, 18, 200, 2) },
+        path_a.clone(),
+        GW_IP.parse().unwrap(),
+        vec![path_a],
+    );
+    owner_a.save(Some(&session_a)).unwrap();
+
+    kernel_a.set_local(IP_B);
+    let path_b = Physical::parse("en0", ROUTER).unwrap().with_local(Some(IP_B));
+    owner_a.pin_gateway(&mut session_a, &path_b).unwrap();
+    let cmds_a = kernel_a.recorded();
+    assert_eq!(cmds_a.len(), 1, "in-place refresh should not delete: {cmds_a:?}");
+    assert_eq!(cmds_a[0], vec!["-n", "change", "-host", GW_IP, ROUTER, "-ifa", &IP_B.to_string()]);
+    assert_eq!(session_a.physical.as_ref().and_then(|p| p.local), Some(IP_B));
+
+    // Case B: kernel ignores `change -ifa` and retains stale `rt_ifa` -> falls back to delete + add!
+    let dir_b = tempfile::tempdir().unwrap();
+    let kernel_b = MockKernel::new(IP_A, false);
+    let owner_b = RouteOwner { dir: dir_b.path(), boot: "B1", kernel: &kernel_b };
+    let path_a2 = Physical::parse("en0", ROUTER).unwrap().with_local(Some(IP_A));
+    let mut session_b = Session::new(
+        Tunnel { name: "utun4".into(), index: 11, address: Ipv4Addr::new(198, 18, 200, 2) },
+        path_a2.clone(),
+        GW_IP.parse().unwrap(),
+        vec![path_a2],
+    );
+    owner_b.save(Some(&session_b)).unwrap();
+
+    kernel_b.set_local(IP_B);
+    owner_b.pin_gateway(&mut session_b, &path_b).unwrap();
+    let cmds_b = kernel_b.recorded();
+    assert_eq!(cmds_b.len(), 3, "fallback must try change then delete+add: {cmds_b:?}");
+    assert_eq!(cmds_b[0][1], "change");
+    assert_eq!(cmds_b[1], vec!["-n", "delete", "-host", GW_IP]);
+    assert_eq!(cmds_b[2], vec!["-n", "add", "-host", GW_IP, ROUTER, "-ifa", &IP_B.to_string()]);
+}
+
+#[test]
+fn legacy_ledger_without_local_ip_reconciles_once_without_error_and_kernel_stale_triggers_even_same_ip() {
+    let dir = tempfile::tempdir().unwrap();
+    // Write a pre-§149 legacy route-ledger without `local` field.
+    let legacy = format!(
+        "boot B1\ntunnel {{\"tunnel\":{{\"name\":\"utun4\",\"index\":11,\"address\":\"198.18.200.2\"}},\"physical\":{{\"interface\":\"en0\",\"router\":\"{ROUTER}\"}},\"gateway\":\"{GW_IP}\",\"gateway_owners\":[{{\"interface\":\"en0\",\"router\":\"{ROUTER}\"}}],\"dns_tunnels\":[\"utun4\"]}}\n"
+    );
+    std::fs::write(dir.path().join(LEDGER), legacy).unwrap();
+
+    let kernel = MockKernel::new(IP_A, true);
+    let owner = RouteOwner { dir: dir.path(), boot: "B1", kernel: &kernel };
+    let mut session = owner.saved().unwrap().expect("legacy ledger parses without error");
+    assert_eq!(session.physical.as_ref().and_then(|p| p.local), None);
+
+    let path_a = Physical::parse("en0", ROUTER).unwrap().with_local(Some(IP_A));
+    owner.pin_gateway(&mut session, &path_a).unwrap();
+    assert_eq!(kernel.recorded().len(), 1, "legacy ledger without local must reconcile once");
+    assert_eq!(session.physical.as_ref().and_then(|p| p.local), Some(IP_A));
+
+    // Second call with matching identity and healthy kernel is a no-op.
+    owner.pin_gateway(&mut session, &path_a).unwrap();
+    assert_eq!(kernel.recorded().len(), 1, "healthy matching identity must not rewrite");
+
+    // Same local IP in ledger, but kernel rt_ifa went stale (simulated via old bound IP):
+    // must still detect from kernel truth and refresh!
+    kernel.ifa.lock().unwrap().insert(GW_IP.parse().unwrap(), IP_C);
+    owner.pin_gateway(&mut session, &path_a).unwrap();
+    assert_eq!(kernel.recorded().len(), 2, "kernel-detected stale rt_ifa must refresh even if ledger IP matches");
+}
+
+#[test]
+fn direct_routes_rebuild_split_proxy_dns_and_legacy_entries_on_same_network_ip_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("direct-routes");
+    let routes = DirectRoutes::new(journal.clone(), "B1".into(), false);
+    let cur_local = Arc::new(Mutex::new(IP_A));
+    let bound_ifa = Arc::new(Mutex::new(HashMap::<Ipv4Addr, Ipv4Addr>::new()));
+    let cmds = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+
+    let entries = vec![
+        "203.0.113.10".to_string(),     // split direct host
+        "198.51.100.0/24".to_string(),  // direct network
+        "203.0.113.20".to_string(),     // proxy server host
+        "192.0.2.53".to_string(),       // local DNS host
+    ];
+
+    let cur_l = Arc::clone(&cur_local);
+    routes.test_local_ip_hook(Box::new(move |_| Some(*cur_l.lock().unwrap())));
+    let b_h = Arc::clone(&bound_ifa);
+    let l_h = Arc::clone(&cur_local);
+    routes.test_ifa_health_hook(Box::new(move |ip, expected, _| {
+        let live = *l_h.lock().unwrap();
+        match b_h.lock().unwrap().get(&ip).copied() {
+            Some(bound) if bound == live && expected.is_none_or(|e| e == bound) => RouteIfaHealth::Healthy,
+            _ => RouteIfaHealth::AddrNotAvailable,
+        }
+    }));
+
+    let cmds_w = Arc::clone(&cmds);
+    let b_w = Arc::clone(&bound_ifa);
+    let l_w = Arc::clone(&cur_local);
+    let run = Box::new(move |args: &[&str]| -> i32 {
+        cmds_w.lock().unwrap().push(args.iter().map(|s| (*s).to_owned()).collect());
+        let live = *l_w.lock().unwrap();
+        // Simulate XNU where `change` does NOT update rt_ifa, forcing delete+add fallback.
+        if let ["-n", "add", _, dst, ..] = args {
+            if let Some(ip) = probe_target_ip(dst) {
+                b_w.lock().unwrap().insert(ip, live);
+            }
+        } else if let ["-n", "delete", _, dst] = args {
+            if let Some(ip) = probe_target_ip(dst) {
+                b_w.lock().unwrap().remove(&ip);
+            }
+        }
+        0
+    });
+    let entries_t = entries.clone();
+    let b_t = Arc::clone(&bound_ifa);
+    let read = Box::new(move || -> Output {
+        let map = b_t.lock().unwrap();
+        let mut rows: Vec<(String, String, String, String)> = vec![
+            ("default".into(), ROUTER.into(), "UGScIg".into(), "en0".into()),
+        ];
+        for e in &entries_t {
+            if probe_target_ip(e).is_some_and(|ip| map.contains_key(&ip)) {
+                let flags = if e.contains('/') { "UGSc" } else { "UGHS" };
+                rows.push((e.clone(), ROUTER.into(), flags.into(), "en0".into()));
+            }
+        }
+        let borrowed: Vec<_> = rows.iter().map(|(a, b, c, d)| (a.as_str(), b.as_str(), c.as_str(), d.as_str())).collect();
+        Output { ok: true, text: sample_table(&borrowed) }
+    });
+    routes.test_route_table(run, read);
+    routes.test_attached_networks(vec![(u32::from(Ipv4Addr::new(192, 168, 127, 0)), u32::from(Ipv4Addr::new(192, 168, 127, 255)))]);
+
+    assert!(routes.add_via(&entries, ROUTER, Some("en0")));
+    assert!(routes.drift(ROUTER, "en0").unwrap().is_empty(), "all 4 routes healthy at IP_A");
+
+    // Same network DHCP IP change: IP_A -> IP_B.
+    *cur_local.lock().unwrap() = IP_B;
+    let stale = routes.drift(ROUTER, "en0").unwrap();
+    assert_eq!(stale.len(), 4, "all 4 routes (split/net/proxy/dns) must be flagged stale: {stale:?}");
+    assert!(routes.repoint_via(ROUTER, Some("en0")));
+    assert!(routes.drift(ROUTER, "en0").unwrap().is_empty(), "all 4 routes healthy at IP_B after fallback delete+add");
+    for e in &entries {
+        let ip = probe_target_ip(e).unwrap();
+        assert_eq!(bound_ifa.lock().unwrap().get(&ip), Some(&IP_B));
+    }
+
+    // Legacy 2-column row format still parses without error.
+    assert_eq!(DirectRoutes::row("203.0.113.10 192.168.127.1"), Some(("active", "203.0.113.10", "192.168.127.1")));
+    assert_eq!(DirectRoutes::row("203.0.113.10 192.168.127.1 en0 192.168.127.10"), Some(("active", "203.0.113.10", "192.168.127.1")));
+}
+
+#[test]
+fn path_check_reports_stale_source_instead_of_false_ok_on_eaddrnotavail() {
+    let table_text = sample_table(&[
+        ("default", "198.18.200.2", "UGScg", "utun4"),
+        ("default", ROUTER, "UGScIg", "en0"),
+        (GW_IP, ROUTER, "UGHS", "en0"),
+        ("192.0.2.53", ROUTER, "UGHS", "en0"),
+    ]);
+    let table = crate::direct_routes::table::Table::parse(&table_text).unwrap();
+    let attached = vec![(u32::from(Ipv4Addr::new(192, 168, 127, 0)), u32::from(Ipv4Addr::new(192, 168, 127, 255)))];
+    let gw: Ipv4Addr = GW_IP.parse().unwrap();
+    let dns: Ipv4Addr = "192.0.2.53".parse().unwrap();
+    let check = route_health::plan_with_health(
+        &table,
+        &[(Role::Gateway, gw), (Role::Dns, dns)],
+        &attached,
+        Some(ROUTER),
+        &|p| p == "192.0.2.53",
+        false,
+        &|ip| ip == gw || ip == dns,
+    );
+    assert!(check.has_unhealthy_critical);
+    assert!(check.summary.contains("VPN 网关 0 通、1 条源地址失效"), "got: {}", check.summary);
+    assert!(check.summary.contains("本地 DNS 0 通、1 条源地址失效"), "got: {}", check.summary);
+    assert!(check.fixes.contains(&Fix::Refresh { prefix: GW_IP.into(), router: ROUTER.into() }));
+    assert!(check.fixes.contains(&Fix::Ours("192.0.2.53".into())));
+}
+
+#[test]
+fn refresh_budget_allows_triple_ip_change_and_throttles_sustained_flapping() {
+    let mut budget = RouteRefreshBudget::new(4, Duration::from_secs(60));
+    let t0 = Instant::now();
+    // Consecutive triple IP change (plus 1 margin) all pass immediately.
+    for i in 0..4 {
+        assert!(budget.try_acquire(t0 + Duration::from_secs(i)), "change {i} allowed");
+    }
+    // Rapid flapping beyond limit is throttled.
+    for i in 4..10 {
+        assert!(!budget.try_acquire(t0 + Duration::from_secs(i)), "flap {i} throttled");
+    }
+    assert_eq!(budget.throttled_count(), 6);
+    assert!(budget.cooldown(t0 + Duration::from_secs(10)).is_some());
+    // After window slides past, budget opens again.
+    assert!(budget.try_acquire(t0 + Duration::from_secs(61)));
+}
+
+#[test]
+fn proxy_only_same_network_ip_change_refreshes_and_throttles_flapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = |ip: &str| ProxyNetwork {
+        interface: Some("en0".into()),
+        gateway: Some(ROUTER.into()),
+        dns: vec!["192.0.2.53".into()],
+        default_interface: Some("en0".into()),
+        local_ip: Some(ip.into()),
+    };
+    let mut session = ProxyOnly::start(
+        vec!["proxy:0 socks5 203.0.113.20 1080".into(), "via:0:proxied.example".into()],
+        net("192.168.127.2"),
+        dir.path(),
+        "B1".into(),
+        0,
+        true,
+    )
+    .expect("starts proxy-only");
+
+    // 3 consecutive same-network IP changes all accepted and update network state.
+    for ip in ["192.168.127.10", "192.168.127.11", "192.168.127.12"] {
+        session.update_network(net(ip));
+        let st: serde_json::Value = serde_json::from_str(&session.status_json()).unwrap();
+        assert_eq!(st["proxyOnly"], true);
+    }
+    // 4th succeeds; 5th+ within 60s are throttled without crashing or tearing down proxy-only.
+    session.update_network(net("192.168.127.13"));
+    for i in 14..20 {
+        session.update_network(net(&format!("192.168.127.{i}")));
+    }
+    let st: serde_json::Value = serde_json::from_str(&session.status_json()).unwrap();
+    assert_eq!(st["proxyOnly"], true);
+    session.stop();
+}

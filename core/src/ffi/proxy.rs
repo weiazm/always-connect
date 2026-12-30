@@ -154,14 +154,22 @@ fn proxy_network(json: Option<String>) -> crate::proxy_only::Network {
         gateway: Option<String>,
         dns: Vec<String>,
         default_interface: Option<String>,
+        local_ip: Option<String>,
     }
     let wire: Wire = json.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
     let default_interface = wire.default_interface.or_else(crate::connections::default_route_interface);
+    let local_ip = wire.local_ip.or_else(|| {
+        wire.interface
+            .as_deref()
+            .and_then(crate::route_owner::local_addr::interface_ipv4)
+            .map(|ip| ip.to_string())
+    });
     crate::proxy_only::Network {
         interface: wire.interface,
         gateway: wire.gateway,
         dns: wire.dns,
         default_interface,
+        local_ip,
     }
 }
 

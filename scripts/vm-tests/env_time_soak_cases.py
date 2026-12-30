@@ -91,6 +91,10 @@ def case_env_08(guest, output):
     return _run_env_or_time(guest, output, "ENV-08", timeout=280)
 
 
+def case_env_10(guest, output):
+    return _run_env_or_time(guest, output, "ENV-10", cuts_network=True, timeout=450)
+
+
 def case_time_01(guest, output):
     return _run_env_or_time(guest, output, "TIME-01", timeout=280)
 

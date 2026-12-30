@@ -534,6 +534,7 @@ fn sanitized_summary_counts_routes_and_pending_cleanup_without_addresses() {
         physical: Some(Physical {
             interface: "en0".into(),
             router: "192.0.2.1".parse().unwrap(),
+            local: None,
         }),
         gateway: Some("203.0.113.5".parse().unwrap()),
         gateway_owners: vec![],
@@ -594,6 +595,7 @@ fn configured_router_outside_a_slash32_subnet_is_accepted_while_table_and_ledger
         Some(Physical {
             interface: "en0".into(),
             router: "192.0.2.1".parse().unwrap(),
+            local: None,
         }),
         "configd-supplied router must not be rejected for being outside a /32 card subnet"
     );
@@ -602,6 +604,7 @@ fn configured_router_outside_a_slash32_subnet_is_accepted_while_table_and_ledger
     let preferred = Physical {
         interface: "en0".into(),
         router: "192.0.2.1".parse().unwrap(),
+        local: None,
     };
     let inferred = choose_physical(&table, Some(&preferred), &attached, vec![], |services, _| {
         (!services.is_empty()).then_some(0)

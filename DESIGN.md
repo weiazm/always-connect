@@ -8014,3 +8014,33 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 - 离线单元测试与整环模拟（已在本机通过）：`scripts/vm-tests/test_chaos_drill.py`（17 项，含重叠规划与 PF 空窗断言）、`scripts/vm-tests/test_env_time_soak.py`（5 项，含 35 秒短有效期证书真实签发与 V8 7 项阈值告警）、`scripts/vm-tests/test_faults_used.py`、`scripts/mock-cstp-gateway-test.py`（14 项，含 `mtu-cap` 与 `session-timeout`）、`scripts/neighbors-test.sh`（11 项，含 PAC 活/死/远端分类）、Rust `env_soak_tests`（`ENV-09` 含 `NetworkGuard` 拦网与解封闭环、`TIME-05` 10 轮暗唤醒闸门与出口保护闭环、`SOAK-03` 300 轮 FD 零泄漏）与 `network_fallback`（墙钟回拨与 10 轮暗唤醒）、`scripts/test-cases-check.py`、`scripts/feature-coverage-check-test.sh`、`scripts/arch-guard-check.py`。
 - 签名来宾实测（`ENV-01`–`ENV-08`、`TIME-01`–`TIME-04`、`SOAK-01`、`CHAOS-01 --chaos-overlap`）：待 0.7.36 虚拟机批次空闲后执行并回写结果。
+
+## 一百四十九、同网络更换本机 IPv4 导致静态路由源地址失效（rt_ifa 老化）与全链路重建
+
+### 149.1 现象与根因（来宾实测复现）
+
+- 在一次性 macOS 来宾实跑 `ENV-03`（同一物理口 `en0`、同一路由器 `192.168.127.1`，仅通过 DHCP 续租将本机 IPv4 从 `192.168.127.2` 换为 `192.168.127.10`）时，连续 2 次均复现严重故障：
+  1. 静态路由（VPN 网关主机路由、分流直连、代理服务器、本机 DNS 主机路由）在 macOS XNU 内核里缓存了创建时的源接口地址 `rt_ifa = 192.168.127.2`；地址变更后，该静态路由表项的出口网关和网卡名仍未变，但经它发包会立刻被内核拒绝并返回 `POSIXErrorCode 49 (EADDRNOTAVAIL: Can't assign requested address)`。
+  2. 旧版路由台账 `Physical { interface, router }` 与 `DirectRoutes` 行只记录 `(网关, 网卡)`，未包含本机 IPv4；`route_owner::pin_gateway` 判定 `Change::Retain` 直接跳过，`DirectRoutes::drift` 也未发现失效；`oc_engine` 与 `proxy_only` 仅对比 `(gateway, interface)` 未触发重建。
+  3. 旧版 `path check`（`route_health::plan`）只看 `netstat -rn` 路由表里有路由即报「VPN 网关 1 通」，紧接着日志误报「网络已更新，继续使用当前 VPN」，而后台证书转接每 5 秒撞一次 `EADDRNOTAVAIL` 陷入无限重连死循环。
+
+### 149.2 修复设计（全部常驻逻辑在 Rust `core/` 内完成，不改 Swift 常驻逻辑与 FFI 签名）
+
+1. **路由身份纳入本机 IPv4 与旧台账兼容（`core/src/route_owner.rs`、`core/src/direct_routes.rs`）**：
+   - `route_owner::Physical` 新增 `#[serde(default)] pub local: Option<Ipv4Addr>`，以 `(interface, router, local)` 作为路由身份；`DirectRoutes` 台账扩展为 `dst gateway interface local_ip`（向后兼容旧 2 列行，读到缺 `local_ip` 的旧台账按「需要核对」处理，不报错、重建一次后写回新格式）。
+   - `route add` / `route change` 显式附带 `-ifa <local_ip>`，本机 IP 变化时连同 VPN 网关、分流直连、代理服务器、本机 DNS 主机路由及只开代理模式（`proxy_only::Network.local_ip` 在 Rust `ffi/proxy.rs` 侧自动读取）全套重建。
+2. **以内核实时状态为准的 `rt_ifa` 健康检查与 `path check` 修正（`core/src/route_owner/local_addr.rs`、`core/src/route_health.rs`）**：
+   - 通过 `PF_ROUTE` `RTM_GET` 读取内核路由缓存的 `RTA_IFA` 并结合零发包 UDP `connect(2)`（同步捕获 `EADDRNOTAVAIL`）探测真实源地址健康度；即使台账里 IP 未变、内核该条路由 `rt_ifa` 已老化也能识别并触发 `Fix::Refresh` 重建。
+   - `route_health::plan_with_health` 在关键路径（网关/本地 DNS/代理服务器）源地址失效时不再报「通」，改报「`N` 条源地址失效」并置 `has_unhealthy_critical = true`；`follow_network` 据此保留 `routes_need_repoint = true` 并报告「路由仍在重建；断线保护保持」，绝不误报「继续使用当前 VPN」。
+3. **优先原地替换与删加间隙流量边界**：
+   - `pin_gateway`（`Change::Refresh`）与 `DirectRoutes::repoint_entries` 优先执行原地替换 `route -n change ... -ifa <new_ip>`，改完立刻复查内核 `rt_ifa`；仅当内核仍保留旧 `rt_ifa` 时才回落 `delete + add -ifa <new_ip>`。
+   - **间隙流量边界**：断线保护开着时，PF 防火墙锚点全程保持激活不动，删加间隙的毫秒级窗口内任何未授权公网流量仍被 PF 阻断、零泄漏；断线保护关着时，静态主机路由被删到重加的毫秒级窗口内该目标按当前默认路由（VPN 隧道或物理默认路由）转发，不额外开启 PF 拦网，重加完成后立刻恢复经物理网卡直连。
+4. **防抖上限（`RouteRefreshBudget`）**：
+   - 在 `oc_engine` 与 `proxy_only` 两侧为同网地址变化设置滑动窗口上限（默认 60 秒最多 4 次即时重建，足以覆盖连续 3 次正常换 IP；超出后进入冷却、仅保留待修标记由既有退避重试，避免地址反复抖动引发路由改写风暴）。
+5. **已建立连接立即重连**：
+   - 同网换 IP 触发 `follow_network` / `apply_active_network_update` 后，同步重置代理死上游并通过 `reroute::request(crate::reroute::NETWORK)` 刷新系统 DNS 缓存并重置走错线路的已有连接。
+
+### 149.3 验证级别
+
+- **Rust 离线单元测试与整环模拟（已通过）**：`route_owner::local_addr::tests`（原地替换优先 + 内核顽固旧 `rt_ifa` 回落 `delete+add`、旧台账兼容与内核老化主动核验、`DirectRoutes` 分流/网段/代理/DNS 全套重建、`route_health` `EADDRNOTAVAIL` 报失效、`RouteRefreshBudget` 连续 3 次放行与抖动限流、`ProxyOnly` 同网换 IP 与限流）、`oc_engine::local_ip_tests`（登录准备、等待手机确认、已连接断线保护开/关、掉线重连中、断网返回带新 IP、连续 3 次换 IP + 抖动限流）。
+- **签名来宾实测（`ENV-03` 连续 3 次换 IP、`ENV-10` 全状态矩阵，及 `v0.7.33` 对照跑 `ENV-03`）**：构建新包后在一次性来宾实跑并回写结果。

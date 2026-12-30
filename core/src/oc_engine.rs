@@ -619,7 +619,12 @@ struct DirectRetry { until:Instant, delay:Duration }
 /// changes come back as events, and answering those with another try is how
 /// a route that would not settle was written four times a second (§134.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct NetworkFacts { path: Option<(String, String)>, dns: Vec<String>, tunnel_present: bool }
+struct NetworkFacts {
+    path: Option<(String, String)>,
+    local_ip: Option<std::net::Ipv4Addr>,
+    dns: Vec<String>,
+    tunnel_present: bool,
+}
 
 /// The one place that says when unfinished work is tried again.
 #[derive(Default)]
@@ -748,6 +753,8 @@ struct Core {
     /// Proxied sites (§69) while the split runs with proxy rules.
     proxy: Option<crate::split_proxy::RedirectSession>,
     physical_gateway: Option<String>,
+    physical_local_ip: Option<std::net::Ipv4Addr>,
+    addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget,
     local_dns: Vec<String>,
     routed_networks: HashSet<String>,
     network_routes_error: Option<String>,
@@ -842,6 +849,8 @@ pub struct Shared {
     clock: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
     #[cfg(test)]
     awake_clock: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
+    #[cfg(test)]
+    local_ip_hook: Mutex<Option<Arc<dyn Fn(&str) -> Option<std::net::Ipv4Addr> + Send + Sync>>>,
 }
 
 pub struct Engine {
@@ -924,6 +933,8 @@ impl Engine {
                 reroute: None,
                 proxy: None,
                 physical_gateway: None,
+                physical_local_ip: None,
+                addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget::default(),
                 local_dns: Vec::new(),
                 routed_networks: HashSet::new(),
                 network_routes_error: None,
@@ -990,6 +1001,8 @@ impl Engine {
             clock: Mutex::new(None),
             #[cfg(test)]
             awake_clock: Mutex::new(None),
+            #[cfg(test)]
+            local_ip_hook: Mutex::new(None),
         });
         let s = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -1194,3 +1207,5 @@ mod recovery_tests;
 mod storm_tests;
 #[cfg(test)]
 mod egress_tests;
+#[cfg(test)]
+mod local_ip_tests;

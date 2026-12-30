@@ -111,7 +111,7 @@ mod macos {
             .filter(|ip| ip.parse::<Ipv4Addr>().is_ok_and(|v| !v.is_loopback())).take(1).collect();
         if dns.is_empty() { return Err("no DNS server on the runner".into()); }
         println!("network: {interface}, DNS {dns:?}");
-        Ok(Network { interface: Some(interface), gateway: None, dns, default_interface: None })
+        Ok(Network { interface: Some(interface), gateway: None, dns, default_interface: None, local_ip: None })
     }
 
     pub fn run() -> Result<(), String> {
