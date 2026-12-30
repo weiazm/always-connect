@@ -8,7 +8,7 @@ import Foundation
 enum NetworkReset {
     enum Outcome {
         case restored(String)
-        case failed(String)
+        case failed(String, executed: Bool = true)
         case cancelled
     }
 
@@ -20,7 +20,8 @@ enum NetworkReset {
                 if code == -128 {
                     completion(.cancelled)
                 } else {
-                    completion(.failed(lastLine(result.errorMessage ?? "") ?? "恢复没有完成"))
+                    let executed = result.errorMessage != PrivilegedBundle.unsignedMessage
+                    completion(.failed(lastLine(result.errorMessage ?? "") ?? "恢复没有完成", executed: executed))
                 }
             } else {
                 completion(.restored(lastLine(result.output) ?? "网络已恢复"))

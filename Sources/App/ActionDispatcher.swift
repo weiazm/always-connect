@@ -236,18 +236,25 @@ enum ActionDispatcher {
             guard !client.resettingNetwork else { finish(.failure("busy", "正在恢复网络。")); return }
             Observability.record(.restoreStarted, source == .cli ? .cli : .panel)
             client.prepareForNetworkReset()
-            notifyPreferencesChanged()
             let cleanupOnly = args["cleanup_only"] as? Bool == true
             NetworkReset.run(cleanupOnly: cleanupOnly) { outcome in
-                client.networkResetFinished()
                 switch outcome {
                 case .restored(let text):
+                    client.networkResetFinished()
+                    notifyPreferencesChanged()
                     if !cleanupOnly { Observability.record(.restoreComplete, source == .cli ? .cli : .panel) }
                     finish(.success(["message": text]))
-                case .failed(let text):
+                case .failed(let text, let executed):
+                    if executed {
+                        client.networkResetFinished()
+                        notifyPreferencesChanged()
+                    } else {
+                        client.networkResetCancelled()
+                    }
                     Observability.record(.restoreFailed, source == .cli ? .cli : .panel)
                     finish(.failure("failed", source == .ui ? "没有完全恢复：\(text)" : "网络没有完全恢复。"))
                 case .cancelled:
+                    client.networkResetCancelled()
                     Observability.record(.restoreCancelled, source == .cli ? .cli : .panel)
                     finish(.failure("needs_human", "需要在系统对话框输入电脑密码。"))
                 }

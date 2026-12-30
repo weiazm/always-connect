@@ -8349,3 +8349,12 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 残留进程提示：后台服务始终无法结束导致暂未重新登记时，`# 6 verify` 在普通恢复、清理检查和网页仍打不开三种回执中均明确提示下一步「请重启电脑，重启后后台服务会恢复正常（本程序开机时不会封网）」。
   - 面板与防重连：`HelperClient.resettingNetwork` 改为 `@Published`（同步进设置进程快照）；恢复期间 `PanelView` 在 `!manager.helperAvailable` 分支优先显示「正在恢复网络…」，不闪出「后台服务未运行：断线时无法封网 · 安装后台服务」，`HelperClient` 跳过 `refreshStatus()` 与 `probeHelperUnavailable`，且 `helperTransportLost` 传入 `resetting: resettingNetwork` 由 Rust 状态机（`core/src/on_demand/runtime.rs`）抑制 `recover_service`，不会自动重连 VPN。
 - **验证级别**：脚本级（`scripts/reset-network-test.sh` 的 `from-app-race-harness.sh`、`interrupt-harness.sh` 与 `# 6 verify` 断言覆盖 4 种竞争、bootout 期间与之后 TERM/HUP/INT/异常退出中断兜底及残留进程重启提示；`scripts/helper-installer-test.sh` 覆盖面板状态与防自动重连接线；去掉修复前均确认失败）。已登记虚拟机回归用例 `OWN-TUN-31`（连模拟网关开断线保护 → 面板点「恢复网络」→ 核对不闪「安装后台服务」/不误报失败/不自动重连 → 再连成功），待虚拟机排队实跑。
+
+### 153.2 恢复网络延迟写盘与收尾状态补齐（R2-12C）
+- **现象与原因**：`ActionDispatcher` `"recover"` 原在弹管理员密码框之前就调用 `prepareForNetworkReset()` 写盘设置 `proxiesPaused = true`、`egressProtection.enabled = false` 并断开活跃连接；用户点取消密码框后，磁盘上的代理与出口保护仍保持关闭，没有恢复。同时 `networkResetFinished()` 未清 `helperUnresponsive` / `awaitingRestartRecovery`，`forcedRestoreDone()` 未调用 `pushDirectDomains()` / `refreshHeld()`。
+- **做法**：
+  - `prepareForNetworkReset()` 仅置 `resettingNetwork = true` 并暂停 `onDemandDisconnect`，不写盘、不停代理、不断开当前会话；`ActionDispatcher` 在 `NetworkReset.run` 返回之前不广播 `notifyPreferencesChanged()`。
+  - 用户取消密码框（或未签名构建未实际执行恢复脚本）时调用 `networkResetCancelled()`，仅清除 `resettingNetwork` 并恢复 `onDemandDisconnect`，磁盘设置与当前连接原样保留。
+  - 密码通过、脚本实际执行完毕（`.restored` 或已执行的 `.failed`）后，由 `networkResetFinished()` 写盘暂停代理与出口保护、清理本地中转与会话/恢复状态（含 `helperUnresponsive`、`awaitingRestartRecovery`、`proxyOnlyRunning`），并触发 `notifyPreferencesChanged()`、`refreshStatus()`、`refreshHeld()`、`pushDirectDomains()`。
+  - `forcedRestoreDone()` 补齐 `refreshHeld()` 与 `pushDirectDomains()`，确保强恢复重登记后台服务后规则同步到位。
+- **验证级别**：生产 Swift 代码接线单测（`core/scripts/on-demand-wiring.py` / `scripts/on-demand-test.sh` 与 `scripts/helper-installer-test.sh`，去掉修复前确认失败）。

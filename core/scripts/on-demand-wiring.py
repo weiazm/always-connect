@@ -33,6 +33,7 @@ methods = [
     'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'private func scheduleProtectedLoginRetry(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
     'func forcedRestoreAbandoned()', 'func forcedRestoreDone()', 'func disconnectByUser()',
+    'func prepareForNetworkReset()', 'func networkResetCancelled()', 'func networkResetFinished()',
     'var mayPrepareLoginGateway:', 'func resetGatewayPreparation(', 'func expireGatewayPreparation()',
     'func prepareGatewayForConnection(', 'private func prepareDirectLogin(',
     'func prepareGatewayWhileDirect(', 'func isGatewayPreparationCurrent(', 'func prepareUncachedGateway(',
@@ -96,13 +97,28 @@ final class Queue {
 struct AppRole { static let isSettings = false }
 enum RelayLog { static var lines: [String] = []; static func write(_ line: String) { lines.append(line) } }
 final class SettingsLink { static let shared = SettingsLink(); func send(_ action: String) {} }
-struct Settings { var onDemandEnabled: Bool?; var onDemandRules: [OnDemandRule]?; var isDropProtectionOn = true; var clientCertificate: String? }
+struct Settings {
+    struct Egress { var enabled = false }
+    var onDemandEnabled: Bool?
+    var onDemandRules: [OnDemandRule]?
+    var isDropProtectionOn = true
+    var clientCertificate: String?
+    var activeProxyRoutes: [String] = []
+    var proxiesPaused = false
+    var egressProtection: Egress?
+}
 struct Profile { var server = "vpn-a.example"; var group = "" }
 enum ProfileStore {
     static var settings = Settings(onDemandEnabled: true, onDemandRules: [])
     static var profile = Profile()
+    static var saveCount = 0
+    static var lastUpdatingEgress = false
     static func loadAppSettings() -> Settings { settings }
-    static func saveAppSettings(_ value: Settings) { settings = value }
+    static func saveAppSettings(_ value: Settings, updatingEgress: Bool = false) {
+        settings = value
+        saveCount += 1
+        lastUpdatingEgress = updatingEgress
+    }
     static func loadProfile() -> Profile { profile }
     static func loadUsername() -> String? { "fixture-user" }
 }
@@ -360,9 +376,14 @@ final class Client {
         proxy.code = 1
         return true
     }
+    var proxyOnlyRunning = false
+    var proxyOnlyError: String?
+    var directDomainPushes = 0
     func showGatewayRejection() { gatewayTrustFailed = true }
     func syncProxyOnly() {}
-    func pushDirectDomains() {}
+    func stopProxyOnly() {}
+    func pushDirectDomains() { directDomainPushes += 1 }
+    func scheduleDeferredHelperUpdateCheck() {}
     var startedServer: String?
     var startedPeers: [String]?
     func continueStoredConnection(_ profile: Profile, username: String, server: String, addresses: [String]?, session: UInt64) -> Bool {
@@ -1053,6 +1074,58 @@ final class ViewLifecycle {
             check(!holdClient.networkHeld,
                   "refreshHeld clears networkHeld while \(activeState) once helper releases PF")
         }
+
+        // R2-12C (§153.2): prepareForNetworkReset must NOT persist paused proxies
+        // or disabled egress before the admin password dialog succeeds; only
+        // networkResetFinished writes them and clears helperUnresponsive /
+        // awaitingRestartRecovery; forcedRestoreDone also pushes direct domains.
+        let savedBeforeReset = ProfileStore.settings
+        let resetClient = Client()
+        ProfileStore.settings = Settings(
+            onDemandEnabled: true, onDemandRules: [], isDropProtectionOn: true,
+            activeProxyRoutes: ["proxy-1"], proxiesPaused: false,
+            egressProtection: .init(enabled: true))
+        ProfileStore.saveCount = 0
+        ProfileStore.lastUpdatingEgress = false
+        resetClient.state = .connected
+        resetClient.proxy.code = 4
+        resetClient.helperUnresponsive = true
+        resetClient.awaitingRestartRecovery = true
+        resetClient.proxyOnlyRunning = true
+        resetClient.prepareForNetworkReset()
+        check(resetClient.resettingNetwork, "prepareForNetworkReset marks resettingNetwork")
+        check(ProfileStore.saveCount == 0 && !ProfileStore.settings.proxiesPaused
+              && ProfileStore.settings.egressProtection?.enabled == true,
+              "prepareForNetworkReset must not write paused proxies or disabled egress before admin password")
+        check(resetClient.proxy.calls.filter({ $0 == "disconnect" }).isEmpty,
+              "prepareForNetworkReset must not tear down the active session before admin password")
+        resetClient.networkResetCancelled()
+        check(!resetClient.resettingNetwork && ProfileStore.saveCount == 0
+              && !ProfileStore.settings.proxiesPaused
+              && ProfileStore.settings.egressProtection?.enabled == true,
+              "networkResetCancelled restores resettingNetwork without touching settings or active session")
+        resetClient.prepareForNetworkReset()
+        resetClient.networkResetFinished()
+        check(!resetClient.resettingNetwork && !resetClient.helperUnresponsive
+              && !resetClient.awaitingRestartRecovery && !resetClient.proxyOnlyRunning,
+              "networkResetFinished clears resettingNetwork, helperUnresponsive, awaitingRestartRecovery and proxyOnlyRunning")
+        check(ProfileStore.saveCount == 1 && ProfileStore.lastUpdatingEgress
+              && ProfileStore.settings.proxiesPaused
+              && ProfileStore.settings.egressProtection?.enabled == false,
+              "networkResetFinished persists paused proxies and disabled egress once reset actually ran")
+        check(resetClient.directDomainPushes == 1,
+              "networkResetFinished pushes direct domains to reloaded service")
+
+        let forcedClient = Client()
+        forcedClient.helperUnresponsive = true
+        forcedClient.awaitingRestartRecovery = true
+        forcedClient.resettingNetwork = true
+        forcedClient.forcedRestoreDone()
+        check(!forcedClient.helperUnresponsive && !forcedClient.awaitingRestartRecovery && !forcedClient.resettingNetwork,
+              "forcedRestoreDone clears recovery flags")
+        check(forcedClient.directDomainPushes == 1,
+              "forcedRestoreDone pushes direct domains to reloaded service")
+        ProfileStore.settings = savedBeforeReset
         print("\(count) production I/O wiring assertions passed")
     }
 }

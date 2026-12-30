@@ -48,6 +48,16 @@ runtime_rs = (Path(sys.argv[1]) / "core/src/on_demand/runtime.rs").read_text()
 tl_block = runtime_rs.split('"transport_lost" => {', 1)[1].split('"suspend" => {', 1)[0]
 assert '!event["resetting"].as_bool().unwrap_or(false)' in tl_block
 
+# R2-12C (§153.2): ActionDispatcher "recover" must not notify preferences changed
+# before the admin password dialog succeeds, and must call networkResetCancelled()
+# on cancel without persisting disabled proxies/egress.
+dispatcher = (app / "ActionDispatcher.swift").read_text()
+recover_case = dispatcher.split('case "recover":', 1)[1].split('case "recover.force"', 1)[0]
+before_run = recover_case.split("NetworkReset.run(", 1)[0]
+assert "notifyPreferencesChanged()" not in before_run, "must not broadcast preferences changed before admin password"
+assert "client.networkResetCancelled()" in recover_case
+assert "client.networkResetFinished()" in recover_case
+
 # F-31: shutdown/logout AppleEvent reason and CLI quit never block on modal recovery dialog.
 assert "QuitRecovery.isSystemLogoutOrShutdown()" in entry
 assert "QuitRecovery.consumeNonInteractiveQuit()" in entry
