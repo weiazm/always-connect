@@ -34,7 +34,7 @@ install-policy dns-forwarder dns-picker credential-input helper-update-race rust
 # the dumped vpnc-script, ports 4463/4464 (relay), and the harnesses that
 # measure waits (process sweep, session, approval wait).
 SERIAL="gateway drop-episode internal-reconnect pf pfctl-parse vpnc-script vpnc-route-plan process-sweep
-session state-matrix upgrade-compat helper-uid relay approval-wait control proxy-engine"
+session state-matrix upgrade-compat helper-uid relay approval-wait ocserv-parity gateway-profiles control proxy-engine"
 
 check_proxy-engine() {
   PROXY_ENGINE_RUN_TESTS=1 "$REPO/scripts/proxy-engine-interop-test.sh" > "$WORK/ac-proxy-engine.log" 2>&1 \
@@ -206,6 +206,8 @@ check_relay() {
 grep -q "^SKIP" "$WORK/ac-relay.log" && echo "  (relay skipped: $(grep ^SKIP "$WORK/ac-relay.log"))" || true
 }
 check_approval-wait() { "$REPO/scripts/approval-wait-test.sh" "$HELPER" > "$WORK/ac-approval-wait.log" 2>&1 && pass approval-wait || { fail approval-wait; grep -E "^FAIL|SKIP|^(STATE|TERMINAL)" "$WORK/ac-approval-wait.log"; }; }
+check_ocserv-parity() { python3 -I "$REPO/scripts/ocserv-parity-test.py" --mode mock-only > "$WORK/ac-ocserv-parity.log" 2>&1 && pass ocserv-parity || { fail ocserv-parity; tail -40 "$WORK/ac-ocserv-parity.log" || true; }; }
+check_gateway-profiles() { "$REPO/scripts/gateway-profiles-test.sh" "$HELPER" > "$WORK/ac-gateway-profiles.log" 2>&1 && pass gateway-profiles || { fail gateway-profiles; grep -E "^FAIL|SKIP|^(STATE|TERMINAL)" "$WORK/ac-gateway-profiles.log"; }; }
 # 4g third-party notices (DESIGN.md §三十四): Rust list matches Cargo.lock,
 # and the built App carries the notices, licence texts and source list.
 check_rust-notices() { "$REPO/scripts/make-rust-notices.sh" --check > "$WORK/ac-notices.log" 2>&1 && pass rust-notices || { fail rust-notices; cat "$WORK/ac-notices.log"; }; }
