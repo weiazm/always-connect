@@ -454,7 +454,8 @@ fn script_tun_reconnect_settles_stability_refreshes_connected_time_and_reroutes(
     let c_read = Arc::clone(&clock);
     engine.set_test_clock(Arc::new(move || c_read.load(Ordering::SeqCst)));
 
-    let lo_index = interface_index("lo0").expect("lo0 must exist");
+    let lo_name = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
+    let lo_index = interface_index(lo_name).expect("loopback must exist");
     {
         let mut c = engine.shared.core.lock().unwrap();
         c.config.drop_protection = false;
@@ -463,9 +464,9 @@ fn script_tun_reconnect_settles_stability_refreshes_connected_time_and_reroutes(
         c.hook_fired = true;
         c.script_tun = true;
         c.child = Some(Child { pid: 12345, generation: 1, alive: Arc::new(AtomicBool::new(true)) });
-        c.tunnel_if = Some("lo0".into());
-        c.tunnel_lease = Some(TunnelLease { name: "lo0".into(), index: lo_index, generation: 1, confirmed_at: Instant::now() });
-        c.last_pf = Some(("lo0".into(), vec!["198.51.100.1".into()]));
+        c.tunnel_if = Some(lo_name.into());
+        c.tunnel_lease = Some(TunnelLease { name: lo_name.into(), index: lo_index, generation: 1, confirmed_at: Instant::now() });
+        c.last_pf = Some((lo_name.into(), vec!["198.51.100.1".into()]));
         c.tunnel_connected_at_ms = Some(1_000_000);
         c.consecutive_server_disconnects = 2;
         c.driver.start();
@@ -496,7 +497,7 @@ fn script_tun_reconnect_settles_stability_refreshes_connected_time_and_reroutes(
         c.silent_since = Some(Instant::now());
         c.reroute_log.lock().unwrap().clear();
         engine.shared.finish_script_tun_reconnect(&mut c);
-        assert_eq!(c.tunnel_if.as_deref(), Some("lo0"));
+        assert_eq!(c.tunnel_if.as_deref(), Some(lo_name));
         assert_eq!(c.tunnel_connected_at_ms, Some(1_100_000),
             "finish_script_tun_reconnect must refresh tunnel_connected_at_ms to the reconnect timestamp");
         assert!(!c.server_disconnected && c.server_disconnect_reason.is_none(),
