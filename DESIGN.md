@@ -8578,3 +8578,27 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - Swift/Rust 生产接线测试（`scripts/on-demand-test.sh`，158 条断言）：覆盖服务重启 `.reconnecting` 瞬态无网后零路径通知自动续连、XPC 在途已恢复的武装后复查、退避后零通知续连、无断线保护重启/开机零通知续连（去掉修复必失败）。
   - Rust 核心单测（`oc_engine::recovery_tests::offline_pause_*` 与 `manual_stop_cancels_offline_recheck_cleanly`，4/4 通过）：覆盖无 `Event::Availability` 靠 `OfflineRecheck` 恢复、武装前已恢复即时复查、`Event::Woke`/`NetworkChanged` 即时恢复、手动停止彻底清理定时（去掉修复 3/3 必失败）。
   - 签名来宾实测：在修复版构建包上使用同一种子 `CHAOS-01 seed=20261230` 连续实跑 5 次验收。
+
+## 一百五十九、切入或收紧断线保护时同步清理既有 PF 状态表（ENV-06，2026-12-31）
+
+### 159.1 起因与分析
+- 签名来宾 `ENV-06`（系统启用 PAC 自动代理、隧道建立后开断线保护、随后断线重连期间在 `en0` 抓包）抓到 2 个禁止出网的 IPv4 TCP 443 包（`https_tcp=2`、`https_ipv4_syn=0`、`https_ipv4_payload=0`、`https_ipv4_rst=1`），同期并发 `curl` 探针 `https_ipv4_syn=0`。
+- 规则与日志逐项核验结论：
+  1. **排除规则加载空档**：`ENV-06` 抓包窗口（`17:15:49.33Z–17:16:04.06Z`）内无任何 `flush` 或 `kind=connected` 加载；三条日志摘要（`197ce111c801`、`d2b10b2ac43e`、`59e9fb6610e7`）按 SHA-256 与 `core/src/pf.rs` 输出逐字节匹配，均以 `block drop out quick all` 结尾且全部 `pass` 规则带 `no state`（`/sbin/pfctl -n -v -o none -f -` 复核）；`held-0.reply` 确认 86 条展开规则与 3 条 `block` 规则；`<ac_direct>` 为空；`pfctl -a … -o none -f -` 经内核 `DIOCXCOMMIT` 原子切换；`verify_rule_chain` 已确认前置链无 `pass … quick`。
+  2. **排除 `reroute` 自发收尾包**：`ENV-06` 所有 `reroute:` 日志均为 `cut=0 failed=0`，且 `reroute::sys::cut` 绑定 `lo0` 向本机注入伪造 `remote -> local` RST，不会从 `en0` 发包。
+  3. **代码确认的真实产品缺口（`v0.7.33` 同在）**：`pf_verify::clear_states` / `flush_states` 此前只在登录前核验（`verify_login_locked`）与登录期放行网段收缩（`login_networks_changed`）时调用；经 `Guard::apply()` 在已连接状态下打开断线保护（`ENV-06` 的 `17:15:44Z`，以及用户在连上后才开开关）、从放行切入拦截、`audit_pf()` 恢复被外部 `pfctl -d` 停掉的 PF、或运行期收缩 `allow_networks` / 关停 `<ac_direct>` 时**从未清理既有 PF 状态表**。在 `ENV-06` 里，`17:15:49.33Z` 开始抓包时 `clear_states` 尚未运行，直到 `attempt-reconnect`（`17:15:49.xZ`）才首次执行。
+  4. **数据外泄风险**：在 XNU `pf_test(PF_OUT)` 中，状态表匹配（`pf_test_state_tcp`）先于过滤规则（`pf_test_rule`）求值。只要物理网卡或浮动表（`ALL`）里存在既有状态，不仅零负载 FIN/RST，**存活连接的正常用户数据也会直接命中状态表 `PF_PASS` 绕过 `block drop out quick all`**；反之若无匹配状态，XNU 的 `block drop out quick all` 会把出向 FIN/RST 一并丢弃。因此绝不能放宽抓包用例的零泄漏判定。
+
+### 159.2 做法
+- `core/src/pf_verify/states.rs` 新增 `BlockingPolicy::for_tunnel(physical_interface, verified_gateways, lan_networks, direct_ips)`：保留 `lo0`、`utun*`、已核验网关（不限端口）、物理口允许的局域网/直连网段与当前有效的 `<ac_direct>` 地址，拒绝端口 53 与其余公网物理口状态；浮动/转换/有歧义表仍按 §94.2 回退整表 `flush_states`。
+- `core/src/network_guard/state_cleanup.rs` 与 `core/src/network_guard.rs`：
+  - `Guard::apply` 在首次进入已确认的阻塞态（`!was_blocking`）或收紧允许名单/网关/关停 `<ac_direct>` 时调用 `clear_blocking_states_locked`，稳态重复加载不扫描状态表（零常驻开销）。
+  - `Guard::audit_pf` 恢复阻塞锚点、`Guard::update_held_allow_networks` 收缩阻塞态网段、`Guard::take_over_for_own` 接管/收紧阻塞态、`Guard::set_direct_blocked(true)` 关停 `<ac_direct>` 时同步执行 `clear_blocking_states_locked`；无法全部确认清净时保留拦截规则并沿用 `OLD_STATE_NOTICE`。
+
+### 159.3 验证级别
+- Rust 单元测试（先证修复前失败、再证修复后通过）：
+  - `pf_verify::tests::tunnel_blocking_policy_preserves_tunnels_gateway_lan_direct_and_kills_public_and_dns`
+  - `network_guard::tests::apply_entering_blocking_clears_preexisting_physical_states_and_keeps_allowed_ones`
+  - `network_guard::tests::audit_pf_restoring_blocking_anchor_clears_floating_states_via_fallback`
+- 静态门禁（`arch-guard-check.py`、`ffi-abi-check.py`、`feature-coverage-check-test.sh`）与 Rust 单元测试通过；虚拟机 `ENV-06` 复跑待集成后执行。
+- 注：本次未在 `ENV-06` 既有产物中看到当时来宾的 `pfctl -vv -s states` 快照与两包原始头部（临时抓包文件已按脱敏约定销毁），因此尚无法事后确认 macOS 27.3.1 来宾里最初是哪条系统锚点建立了该状态；若复跑仍出现非零禁止包，需在测试观察器中补充无地址/无载荷的 `pfctl -s states` 接口计数与 TCP 标志统计进一步取证。

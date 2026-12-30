@@ -21,8 +21,10 @@ pub enum StateError {
 pub struct BlockingPolicy {
     physical: String,
     gateways: BTreeSet<IpAddr>,
-    carrier_port: u16,
+    carrier_port: Option<u16>,
     lan: Vec<Network>,
+    direct_ips: BTreeSet<IpAddr>,
+    allow_tunnels: bool,
 }
 
 impl BlockingPolicy {
@@ -50,17 +52,63 @@ impl BlockingPolicy {
                 .map(|value| value.parse())
                 .collect::<Result<_, _>>()
                 .map_err(|_| StateError::InvalidPolicy)?,
-            carrier_port,
+            carrier_port: Some(carrier_port),
             lan: lan_networks
                 .iter()
                 .map(|value| Network::parse(value))
                 .collect::<Option<_>>()
                 .ok_or(StateError::InvalidPolicy)?,
+            direct_ips: BTreeSet::new(),
+            allow_tunnels: false,
+        })
+    }
+
+    /// Blocking policy for a connected/tunnel blocking ruleset (`kind=block`):
+    /// preserves `lo0`, `utun*`, allowed gateways (any port), allowed LAN/direct
+    /// networks on physical cards, and currently active `<ac_direct>` IPs,
+    /// while killing all other physical-interface states so pre-existing PF
+    /// states cannot bypass `block drop out quick all`.
+    pub fn for_tunnel(
+        physical_interface: &str,
+        verified_gateways: &[String],
+        lan_networks: &[String],
+        direct_ips: &[String],
+    ) -> Result<Self, StateError> {
+        let invalid_interface = physical_interface.is_empty()
+            || physical_interface.len() >= 16
+            || !valid_name(physical_interface)
+            || physical_interface == "all"
+            || local_interface(physical_interface);
+        if invalid_interface {
+            return Err(StateError::InvalidPolicy);
+        }
+        Ok(Self {
+            physical: physical_interface.to_owned(),
+            gateways: verified_gateways
+                .iter()
+                .map(|value| value.parse())
+                .collect::<Result<_, _>>()
+                .map_err(|_| StateError::InvalidPolicy)?,
+            carrier_port: None,
+            lan: lan_networks
+                .iter()
+                .map(|value| Network::parse(value))
+                .collect::<Option<_>>()
+                .ok_or(StateError::InvalidPolicy)?,
+            direct_ips: direct_ips
+                .iter()
+                .map(|value| value.parse())
+                .collect::<Result<_, _>>()
+                .map_err(|_| StateError::InvalidPolicy)?,
+            allow_tunnels: true,
         })
     }
 
     fn preserves(&self, state: &State<'_>) -> Result<bool, StateError> {
         if state.interface == "lo0" {
+            return Ok(true);
+        }
+        if self.allow_tunnels && is_utun(state.interface) {
             return Ok(true);
         }
         if state.interface == "all" {
@@ -73,14 +121,25 @@ impl BlockingPolicy {
         if state.translated {
             return Err(StateError::TranslatedState);
         }
-        // A second card in use (§135.1): the rules let the gateway through on
-        // any card, the local networks only on their own.
-        Ok(if other_card { self.is_carrier(state) } else { self.allows(state) })
+        // In login mode, a second card only carries the gateway (§135.1).
+        // In tunnel blocking mode, `pf::generate_with_proxy` allows gateways,
+        // LAN networks, and `<ac_direct>` without an interface constraint.
+        Ok(if other_card && !self.allow_tunnels {
+            self.is_carrier(state)
+        } else {
+            self.allows(state)
+        })
     }
 
     fn is_carrier(&self, state: &State<'_>) -> bool {
-        state.protocol == Protocol::Tcp && state.remote.port == Some(self.carrier_port)
-            && self.gateways.contains(&state.remote.ip)
+        match self.carrier_port {
+            Some(port) => {
+                state.protocol == Protocol::Tcp
+                    && state.remote.port == Some(port)
+                    && self.gateways.contains(&state.remote.ip)
+            }
+            None => self.gateways.contains(&state.remote.ip),
+        }
     }
 
     fn allows(&self, state: &State<'_>) -> bool {
@@ -90,6 +149,9 @@ impl BlockingPolicy {
             return false;
         }
         if self.is_carrier(state) {
+            return true;
+        }
+        if self.direct_ips.contains(&ip) {
             return true;
         }
         if self.lan.iter().any(|network| network.contains(ip)) {
@@ -143,11 +205,13 @@ impl Network {
     }
 }
 
+fn is_utun(name: &str) -> bool {
+    name.strip_prefix("utun")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()))
+}
+
 fn local_interface(name: &str) -> bool {
-    name == "lo0"
-        || name
-            .strip_prefix("utun")
-            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()))
+    name == "lo0" || is_utun(name)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -34,6 +34,7 @@ mod login_deadline;
 mod login_flow;
 mod login_networks;
 mod pfctl;
+mod state_cleanup;
 pub use login_deadline::LoginDeadlineStatus;
 use login_deadline::LoginDeadline;
 use login_networks::{lan_left_out, own_lan_addresses, LoginNetworks};
@@ -619,7 +620,11 @@ impl Guard {
         if status == PfStatus::Disabled {
             state.pf.token = None;
         }
-        self.apply_locked(&mut state, &record.holder, record.connected, &record.inputs)
+        let error = self.apply_locked(&mut state, &record.holder, record.connected, &record.inputs);
+        if error.is_none() && !record.connected {
+            self.clear_blocking_states_locked(&state, &record.inputs);
+        }
+        error
     }
 
     /// Load the connected or blocking set for `holder`. None on success
@@ -630,7 +635,13 @@ impl Guard {
             return None;
         }
         self.clear_login_deadline(&mut s);
-        self.apply_locked(&mut s,holder,connected,inputs)
+        let was_blocking = s.record.as_ref().is_some_and(|r| !r.connected) && s.confirmed;
+        let shrank = s.record.as_ref().is_some_and(|r| !r.connected && Self::allowlist_shrank(&r.inputs, inputs));
+        let error = self.apply_locked(&mut s, holder, connected, inputs);
+        if error.is_none() && !connected && (!was_blocking || shrank) {
+            self.clear_blocking_states_locked(&s, inputs);
+        }
+        error
     }
 
     pub(crate) fn refresh_proxy_interface(self: &Arc<Self>) -> bool {
@@ -862,7 +873,7 @@ impl Guard {
             return TakeOverOutcome::None;
         }
         self.clear_login_deadline(&mut s);
-        let mut inputs = current.inputs;
+        let mut inputs = current.inputs.clone();
         if let Some(gw) = relay_gateway {
             inputs.gateway_ips = vec![gw.to_owned()];
         }
@@ -872,7 +883,12 @@ impl Guard {
         inputs.block_direct = inputs.direct_table;
         let tunnel_if = inputs.tunnel_if.clone();
         let gateway_ips = inputs.gateway_ips.clone();
+        let was_blocking = !current.connected && s.confirmed;
+        let shrank = !current.connected && Self::allowlist_shrank(&current.inputs, &inputs);
         let error = self.apply_locked(&mut s, holder, false, &inputs);
+        if error.is_none() && (!was_blocking || shrank) {
+            self.clear_blocking_states_locked(&s, &inputs);
+        }
         TakeOverOutcome::TakenOver { prior_holder, tunnel_if, gateway_ips, error }
     }
 
@@ -893,7 +909,11 @@ impl Guard {
         let mut inputs = record.inputs.clone();
         inputs.block_direct = block_direct;
         self.clear_login_deadline(&mut s);
-        DirectToggleOutcome::Applied(self.apply_locked(&mut s, holder, false, &inputs))
+        let error = self.apply_locked(&mut s, holder, false, &inputs);
+        if error.is_none() && block_direct {
+            self.clear_blocking_states_locked(&s, &inputs);
+        }
+        DirectToggleOutcome::Applied(error)
     }
 
     /// An engine is being replaced while a set is held (§30.1): every own
@@ -945,8 +965,12 @@ impl Guard {
         if login_held || current.inputs.allow_networks == networks {
             return login_held;
         }
+        let shrank = !current.connected
+            && current.inputs.allow_networks.iter().any(|net| !networks.iter().any(|next| next == net));
         current.inputs.allow_networks = networks.to_vec();
-        let _=self.apply_locked(&mut s,&current.holder,current.connected,&current.inputs);
+        if self.apply_locked(&mut s, &current.holder, current.connected, &current.inputs).is_none() && shrank {
+            self.clear_blocking_states_locked(&s, &current.inputs);
+        }
         false
     }
 
