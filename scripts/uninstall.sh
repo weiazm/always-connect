@@ -417,15 +417,21 @@ else
     sys pfctl -a "$ANCHOR" -F all || sys pfctl -a "$ANCHOR" -F rules || { NET_OK=0; note_failed "清空防火墙规则"; }
     sys pfctl -a com.apple/301.AlwaysConnectProxy -F nat || note_failed "清空旧代理 NAT 规则"
     sys pfctl -a com.apple/301.AlwaysConnectProxy -F rules || note_failed "清空旧代理过滤规则"
+    PF_CUR_BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null || true)
     for TOKEN_FILE in "$R/Library/Application Support/AlwaysConnect/proxy-pf-token" \
                       "$R/Library/Application Support/AlwaysConnect/pf-release-token"; do
         if [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ]; then
-            PF_TOK=""
-            IFS= read -r PF_TOK < "$TOKEN_FILE" || true
-            case "$PF_TOK" in
-                ''|*[!0-9]*) ;;
-                *) sys pfctl -X "$PF_TOK" || { NET_OK=0; note_failed "归还防火墙引用"; } ;;
+            PF_TOK=""; PF_TOK_META=""; PF_TOK_USE=1
+            { IFS= read -r PF_TOK || true; IFS= read -r PF_TOK_META || true; } < "$TOKEN_FILE"
+            case "$PF_TOK_META" in
+                boot=*) [ -n "$PF_CUR_BOOT" ] && [ "${PF_TOK_META#boot=}" = "$PF_CUR_BOOT" ] || PF_TOK_USE=0 ;;
             esac
+            if [ "$PF_TOK_USE" = 1 ]; then
+                case "$PF_TOK" in
+                    ''|*[!0-9]*) ;;
+                    *) sys pfctl -X "$PF_TOK" || { NET_OK=0; note_failed "归还防火墙引用"; } ;;
+                esac
+            fi
         fi
     done
     # The proxy-only DNS entry (DESIGN.md §69.20).

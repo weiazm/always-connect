@@ -228,6 +228,31 @@ gone "$S/proxy-pf-token"
 no_stage_left
 rm -rf "$R"
 
+CUR_BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
+setup
+printf '55555\nboot=00000000-0000-0000-0000-000000000000\n' > "$S/pf-release-token"
+bash "$WORK/uninstall.sh" >/dev/null 2>&1
+not_logged "pfctl -X 55555"
+gone "$S/pf-release-token"
+no_stage_left
+rm -rf "$R"
+
+setup
+printf '66666\nboot=%s\n' "$CUR_BOOT" > "$S/pf-release-token"
+bash "$WORK/uninstall.sh" >/dev/null 2>&1
+logged "pfctl -X 66666"
+gone "$S/pf-release-token"
+no_stage_left
+rm -rf "$R"
+
+setup
+printf '77777\n' > "$S/pf-release-token"
+bash "$WORK/uninstall.sh" >/dev/null 2>&1
+logged "pfctl -X 77777"
+gone "$S/pf-release-token"
+no_stage_left
+rm -rf "$R"
+
 echo "== 7 stale alwaysconnect-uninst.* cleanup and no temp dir leak across exec"
 setup
 STALE_ROOT="$R/tmp"

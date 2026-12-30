@@ -8343,7 +8343,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 ### 155.1 后台服务与核心引擎修复（R2-8A、R2-8B、R2-1A、R2-7B）
 - **无证书直连中途开断线保护卡死预登录封网（R2-8A）**：`Sources/Helper/HelperDaemon.swift` `connect` 去重条件由 `activeParameters == parameters` 改为 `activeParameters == parameters && preparedLogin == nil && pendingLogin == nil`，避免无证书（`relay == nil`）连接进行中打开断线保护、`startLoginHolder()` 接管并挂起预登录封网后，后续同凭据 `connect` 误早退、旧引擎被 superseded 永远无法切入连接态规则而把用户卡死在封网里。
 - **出口保护与断线保护连点交接期误清会话 Cookie（R2-8B）**：`HelperDaemon` 新增 `stoppingParameters` 记录 `startEngine` 交接中旧引擎的参数（手动断开 `releaseEverythingLocked` 与关停 `HelperDaemon+Shutdown.swift` 显式清 `nil`）。交接期间若因连点再次进入同账号 `startEngine`，按 `stoppingParameters` 判定 `sameLogin = true`，不再误判为换号而清空 `session.json`。另将底部 `@_silgen_name` 声明移至 `Sources/Helper/HelperDaemon+FFI.swift` 保持文件低于 1400 行门禁。
-- **`pf-release-token` 跨重启不误归还（R2-1A）**：`core/src/network_guard.rs` `write_release_token` 保持第 1 行纯数字令牌兼容救急/卸载脚本，并在第 2 行写入 `boot=<boot_id>`；`read_release_token_state` 区分当前开机与跨重启旧令牌，`adopt_at_start` 跨重启启动时直接清除旧开机残留令牌且不装入 `s.pf.token`。
+- **`pf-release-token` 跨重启不误归还（R2-1A）**：`core/src/network_guard.rs` `write_release_token` 保持第 1 行纯数字令牌兼容旧版，并在第 2 行写入 `boot=<boot_id>`；`read_release_token_state` 区分当前开机与跨重启旧令牌，`adopt_at_start` 跨重启启动时直接清除旧开机残留令牌且不装入 `s.pf.token`；`scripts/reset-network.sh` 与 `scripts/uninstall.sh` 同步比对第 2 行 `boot=` 与当前 `kern.bootsessionuuid`，不一致时只删文件、不调用 `pfctl -X` 也不报「归还防火墙引用」失败（无第 2 行按旧格式处理）。
 - **3xx 重定向不计入暂时性失败预算（R2-7B）**：`core/src/oc_engine/hand_back.rs` 将 `HTTP/1.x 300..=399` 归入 `GatewayReply::None`，避免正常网关重定向消耗暂时性重试次数或过早触发密码重登。
 
 ### 155.2 App 侧混用期兼容、切换取消与超时对账（R2-10A/B/C、R2-7A、R2-5A/5B、R2-8C/D/E、低项 1/5）
@@ -8354,7 +8354,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - `ActionConfiguration.egressSaveFailureMessage` 与 `ActionDispatcher` 在旧版后台服务导致保存出口保护失败时，明确提示「后台服务还是旧版本，请先更新后台服务后再修改出口保护。」（低项 5）。
 - **状态同步、切换与连点竞态（R2-7A、R2-5A/5B、R2-8C/D/E、低项 1）**：
   - 面板关闭时一旦进入持锁拦截，`updateNetworkHeld` 主动触发 `refreshPfConfirmed()` 刷新 `pfConfirmed`，断开且无锁后自动复位 `pfConfirmed = true`（R2-7A）；
-  - `restartSession` 引入 `restartSessionGeneration` 代次取消令牌（被 `disconnect`/`disconnectByUser`/`switchServer`/`reconnect` 立即作废），并在重连前串联 `whenOwnEngineStopped` → `getStatus` → `fetchNetworkHeld` 确认直连（R2-5A）；`switchServer` 立即复位 `preparingEngine = false`（R2-5B），且若正处于已武装 2.5 秒冷登录准备窗口（`pendingProtectedStart != nil`），主动调用 `disconnect()` 撤销后台服务的 `pendingLogin` 定时器防止 2.5 秒后误封网，失败才保留恢复直连提示（低项 1）；
+  - `restartSession` 引入 `restartSessionGeneration` 代次取消令牌（被 `disconnect`/`disconnectByUser`/`switchServer`/`reconnect` 立即作废），并在重连前串联 `whenOwnEngineStopped` → `getStatus` → `fetchNetworkHeld` 确认直连（R2-5A）；`switchServer` 立即复位 `preparingEngine = false`（R2-5B），且仅在尚未拦截（`!networkHeld`）且处于已武装 2.5 秒冷登录准备窗口（`pendingProtectedStart != nil`）时调用 `disconnect()` 撤销后台服务的 `pendingLogin` 定时器防止 2.5 秒后误封网；若网络已处拦截（`networkHeld == true`）则严格保持故障关闭、不调用 `disconnect()` 并保留「服务器已切换，本次登录已取消。请先恢复直连。」提示（低项 1）；
   - `applyEgress` 发送前先 `proxyOnlyStartup.cancel()` 防止在途只开代理启动覆写新出口配置（R2-8C）；同版本后台服务下 `pushDropProtection` 3 秒超时不再锁死 `helperIgnoresDropSetting = true` 并调用 `refreshHeld()` 对账（R2-8D）；同版本后台服务下 `applyEgress` 3 秒超时（`answer == nil`）回推已持久化配置 `stored` 对齐后台服务与界面（R2-8E）。
 
 ### 155.3 验证级别

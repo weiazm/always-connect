@@ -717,7 +717,20 @@ if [ -f "$SUPPORT/guard.json" ]; then
         TOKEN=$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' "$SUPPORT/guard.json" 2>/dev/null | head -n 1 || true)
     fi
 fi
-[ -n "$TOKEN" ] || TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/pf-release-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
+if [ -z "$TOKEN" ] && [ -f "$SUPPORT/pf-release-token" ] && [ ! -L "$SUPPORT/pf-release-token" ]; then
+    TOKEN_LINE1=""; TOKEN_LINE2=""
+    { IFS= read -r TOKEN_LINE1 || true; IFS= read -r TOKEN_LINE2 || true; } < "$SUPPORT/pf-release-token" 2>/dev/null || true
+    case "$TOKEN_LINE2" in
+        boot=*)
+            PF_CUR_BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null || true)
+            [ -n "$PF_CUR_BOOT" ] && [ "${TOKEN_LINE2#boot=}" = "$PF_CUR_BOOT" ] \
+                && TOKEN=$(printf '%s' "$TOKEN_LINE1" | /usr/bin/tr -cd '0-9' || true)
+            ;;
+        *)
+            TOKEN=$(printf '%s' "$TOKEN_LINE1" | /usr/bin/tr -cd '0-9' || true)
+            ;;
+    esac
+fi
 PROXY_TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/proxy-pf-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
 for f in guard.json pf-release-token pf-state.json; do
     [ -e "$SUPPORT/$f" ] && { say "forget held state $f"; run rm -f "$SUPPORT/$f" || note_failed "删除 $f"; }
