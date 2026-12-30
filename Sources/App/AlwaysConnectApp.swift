@@ -125,8 +125,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .merge(with: HelperClient.shared.$preparingEngine.map { _ in () },
                    HelperClient.shared.$loginProtectionNotice.map { _ in () },
                    HelperClient.shared.$networkVerdict.map { _ in () },
-                   HelperClient.shared.$loginChallengePending.map { _ in () },
-                   HelperClient.shared.$awaitingCertificatePermission.map { _ in () },
+                   HelperClient.shared.$loginChallengePending.map { _ in () })
+            .merge(with: HelperClient.shared.$awaitingCertificatePermission.map { _ in () },
                    HelperClient.shared.$helperUpdatePending.map { _ in () },
                    HelperClient.shared.$dropRetryCount.map { _ in () },
                    HelperClient.shared.$authRefused.map { _ in () },
