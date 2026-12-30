@@ -424,12 +424,60 @@ impl Shared {
     pub(in crate::oc_engine) fn consume(
         self: &Arc<Self>, c: &mut Core, stdout: bool, bytes: &[u8], read_at_ms: u64, read_at_awake_ms: u64,
     ) {
+        const MAX_CHILD_LINE_BYTES: usize = 64 * 1024;
+        fn bounded_line_split(buf: &[u8], limit: usize) -> usize {
+            let mut cut = limit.min(buf.len());
+            if cut == buf.len() {
+                return cut;
+            }
+            // Do not split mid-UTF-8 character.
+            let mut utf8_cut = cut;
+            let mut steps = 0;
+            while utf8_cut > 0 && steps < 4 && (buf[utf8_cut] & 0b1100_0000) == 0b1000_0000 {
+                utf8_cut -= 1;
+                steps += 1;
+            }
+            if utf8_cut > 0 {
+                cut = utf8_cut;
+            }
+            // Avoid splitting across an open XML tag (<password>/<auth>) or cookie token near the boundary.
+            let window_start = cut.saturating_sub(32);
+            let window = &buf[window_start..cut];
+            if let Some(lt) = window.iter().rposition(|&b| b == b'<') {
+                if !window[lt..].contains(&b'>') && window_start + lt > 0 {
+                    cut = window_start + lt;
+                }
+            }
+            let window_start = cut.saturating_sub(32);
+            if let Some(pos) = buf[window_start..cut].windows(6).rposition(|w| w == b"webvpn") {
+                if window_start + pos > 0 {
+                    cut = window_start + pos;
+                }
+            }
+            cut
+        }
+
         let buffer = if stdout { &mut c.out_buffer } else { &mut c.err_buffer };
         buffer.extend_from_slice(bytes);
         let mut lines = Vec::new();
-        while let Some(i) = buffer.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=i).collect();
-            lines.push(String::from_utf8_lossy(&line).trim_matches(|ch| ch == '\n' || ch == '\r').to_string());
+        loop {
+            if let Some(i) = buffer.iter().position(|&b| b == b'\n') {
+                if i < MAX_CHILD_LINE_BYTES {
+                    let line: Vec<u8> = buffer.drain(..=i).collect();
+                    lines.push(String::from_utf8_lossy(&line).trim_matches(|ch| ch == '\n' || ch == '\r').to_string());
+                    continue;
+                }
+            }
+            if buffer.len() > MAX_CHILD_LINE_BYTES {
+                let cut = bounded_line_split(buffer, MAX_CHILD_LINE_BYTES);
+                let chunk: Vec<u8> = buffer.drain(..cut).collect();
+                lines.push(String::from_utf8_lossy(&chunk).trim_matches(|ch| ch == '\n' || ch == '\r').to_string());
+                continue;
+            }
+            break;
+        }
+        if buffer.capacity() > MAX_CHILD_LINE_BYTES * 2 {
+            buffer.shrink_to(MAX_CHILD_LINE_BYTES);
         }
         for line in lines {
             self.handle_line_at(c, &line, stdout, read_at_ms, read_at_awake_ms);
@@ -592,4 +640,61 @@ fn wipe(s: &mut String) {
         }
     }
     s.clear();
+}
+
+#[cfg(test)]
+mod line_buffer_cap_tests {
+    use crate::network_guard::{self, Guard};
+    use crate::oc_engine::{Config, Engine, Hooks};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn unbounded_newline_free_output_is_bounded_and_still_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.path().to_path_buf(),
+            boot: Some("test-boot".into()),
+            grace: Duration::from_secs(120),
+            pfctl: None,
+        }));
+        let hooks = Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        };
+        let engine = Engine::new(
+            Config {
+                no_routes: true,
+                test_active: true,
+                support_dir: dir.path().to_string_lossy().into_owned(),
+                boot_session: "test-boot".into(),
+                script_path: "/usr/bin/true".into(),
+                ..Config::default()
+            },
+            hooks,
+            guard,
+        );
+        let mut core = engine.shared.core.lock().unwrap();
+        // Feed 200 KiB without any newline, including a secret right across the 64 KiB boundary.
+        let mut chunk = vec![b'x'; 65_530];
+        chunk.extend_from_slice(b"<password>TOPSECRET99</password>");
+        chunk.extend(std::iter::repeat(b'y').take(140_000));
+        engine.shared.consume(&mut core, true, &chunk, 1000, 1000);
+        assert!(
+            core.out_buffer.len() <= 64 * 1024,
+            "out_buffer grew unbounded to {} bytes",
+            core.out_buffer.len()
+        );
+        assert!(
+            core.tail.iter().all(|l| !l.contains("TOPSECRET99")),
+            "secret leaked across chunk boundary: {:?}",
+            core.tail
+        );
+    }
 }

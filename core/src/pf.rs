@@ -223,25 +223,28 @@ pub(crate) fn generate_with_proxy(input: &PfInput, proxy: Option<&str>) -> Resul
         }
     }
     let mut dns_servers: Vec<&str> = Vec::new();
+    let mut seen_dns: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for ip in &input.dns_servers {
         if !valid_ip(ip) {
             return Err(PfError::BadIp(ip.clone()));
         }
-        if !dns_servers.contains(&ip.as_str()) {
+        if seen_dns.insert(ip.as_str()) {
             dns_servers.push(ip.as_str());
         }
     }
     let mut tunnel_dns_servers: Vec<&str> = Vec::new();
+    let mut seen_tunnel_dns: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for ip in &input.tunnel_dns_servers {
         if !valid_ip(ip) { return Err(PfError::BadIp(ip.clone())); }
-        if !tunnel_dns_servers.contains(&ip.as_str()) { tunnel_dns_servers.push(ip.as_str()); }
+        if seen_tunnel_dns.insert(ip.as_str()) { tunnel_dns_servers.push(ip.as_str()); }
     }
     let mut networks: Vec<&str> = Vec::new();
+    let mut seen_networks: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for n in &input.allow_networks {
         if !valid_cidr(n) {
             return Err(PfError::BadNetwork(n.clone()));
         }
-        if !networks.contains(&n.as_str()) {
+        if seen_networks.insert(n.as_str()) {
             networks.push(n.as_str());
         }
     }
@@ -631,5 +634,29 @@ pass out quick on en0 all no state\n";
             generate(&bad),
             Err(PfError::BadNetwork("not-a-cidr".to_string()))
         );
+    }
+
+    #[test]
+    fn large_allow_networks_dedup_preserves_order_in_linear_time() {
+        let mut cidrs = Vec::with_capacity(12_000);
+        for i in 0..10_000u32 {
+            let a = (i >> 8) & 0xFF;
+            let b = i & 0xFF;
+            cidrs.push(format!("10.{a}.{b}.0/24"));
+        }
+        // Repeat the first 2,000 CIDRs to verify order-preserving deduplication.
+        cidrs.extend_from_within(..2_000);
+        let input = PfInput {
+            allow_networks: cidrs,
+            ..secure_input()
+        };
+        let text = generate(&input).unwrap();
+        let net_lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("pass out quick to 10."))
+            .collect();
+        assert_eq!(net_lines.len(), 10_000);
+        assert_eq!(net_lines[0], "pass out quick to 10.0.0.0/24 no state");
+        assert_eq!(net_lines[9_999], "pass out quick to 10.39.15.0/24 no state");
     }
 }
