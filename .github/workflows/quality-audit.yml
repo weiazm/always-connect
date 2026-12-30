@@ -207,6 +207,11 @@ jobs:
             echo "--- MISSED MUTANTS ($MOD) ---"
             head -n 80 mutants.out/missed.txt
           fi
+          # rc=2 means missed mutants (expected audit output); rc=4/other means baseline build/test failure.
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
+            echo "Baseline or tool failure (rc=$rc)"
+            exit "$rc"
+          fi
       - name: Upload mutation results for ${{ matrix.module }}
         if: ${{ always() && (inputs.mutants_module == 'all' || contains(format(',{0},', inputs.mutants_module), format(',{0},', matrix.module))) }}
         uses: actions/upload-artifact@v4

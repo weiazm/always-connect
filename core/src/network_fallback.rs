@@ -988,6 +988,7 @@ mod tests {
 
     #[test]
     fn deadline_json_corrupt_truncated_oversized_and_foreign_boot_are_discarded() {
+        use std::os::unix::fs::PermissionsExt;
         let temp = fixture();
         let store = Store { directory: temp.path(), boot: "boot-current" };
         let huge = vec![b'x'; (MAX_RECORD_BYTES as usize) + 64];
