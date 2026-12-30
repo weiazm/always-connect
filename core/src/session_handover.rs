@@ -740,6 +740,10 @@ impl SessionHandover {
             actions.push(Action::EnableDropProtection);
             if let Some(active) = &self.active {
                 actions.push(Action::UpdateEngineDropProtection { engine: active.engine, on: true });
+            } else if let Some(stopping) = &self.stopping {
+                if let StopIntent::Connect { params, .. } = &stopping.intent {
+                    actions.push(Action::PrepareRestart { server: params.server.clone() });
+                }
             }
             return;
         }

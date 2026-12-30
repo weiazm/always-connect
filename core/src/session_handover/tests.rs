@@ -1308,3 +1308,30 @@ fn connect_during_disconnecting_publishes_connecting_restart_and_sets_session_in
     );
     w.drain_and_assert_final(false);
 }
+
+#[test]
+fn set_drop_protection_on_during_stopping_connect_prepares_restart() {
+    // R4-B1: turning drop protection ON while a previous engine is still stopping
+    // with Connect intent must emit PrepareRestart so Swift prepares login gateways
+    // before StartNewEngine runs (otherwise startEngineInstance fails closed with
+    // empty-gateway PF and blank detail).
+    let mut sm = SessionHandover::new(false, false);
+    sm.handle(Event::Connect { req: ConnectReqId(1), params: params("vpn-a") });
+    let e1 = sm.active_engine().unwrap();
+    sm.handle(Event::EngineStateChanged { engine: e1, phase: EnginePhase::Connected });
+    // Start a handover while drop_protection is OFF (no PrepareRestart emitted yet).
+    let mut p2 = params("vpn-a");
+    p2.password_tag = "p2".into();
+    let handover = sm.handle(Event::Connect { req: ConnectReqId(2), params: p2 });
+    assert!(sm.stopping_engine() == Some(e1));
+    assert!(
+        handover.contains(&Action::PrepareRestart { server: "vpn-a".into() }),
+        "same-server handover emits PrepareRestart (no-op in Swift while drop_protection=false)"
+    );
+    // User turns drop protection ON before E1 finishes stopping.
+    let enable = sm.handle(Event::SetDropProtection { on: true });
+    assert!(
+        enable.contains(&Action::PrepareRestart { server: "vpn-a".into() }),
+        "R4-B1: enabling drop protection while stopping.intent=Connect must emit PrepareRestart: {enable:?}"
+    );
+}

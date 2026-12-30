@@ -2280,6 +2280,34 @@ struct SessionHarness {
             check(info?.0 == 1, "orphan engine ended via grace disconnect (reasonCode=\(info?.0 ?? -1))")
             check(!NetworkGuard.shared.isHoldingLocked && !CLIOrchestrator.localNetworkHeldLocked(),
                   "no held state after grace expiry")
+        case "prepare-restart-refreshes-relay-and-interface":
+            // R4-B1:
+            // (1) prepareRestart must refresh stale physical interface and new relay gateway
+            //     even when preparedLogin already has the same target server.
+            // (2) startEngineInstance failing closed without preparation must publish a
+            //     non-empty detail instead of trapping the user behind blank detail.
+            let server = "vpn.example.test"
+            let target = GatewayAddress(server)!
+            check(prepareRelay(session, gateway: "198.51.100.8"), "prepared relay with backup gateway")
+            let refreshed: (String, [String])? = session.queue.sync {
+                session.preparedLogin = (target, ["198.51.100.7"], "en99", true)
+                session.prepareRestart(server: server)
+                return session.preparedLogin.map { ($0.physical, $0.gateways) }
+            }
+            check(refreshed?.0 == "en0", "prepareRestart refreshed stale physical interface (got \(refreshed?.0 ?? "nil"))")
+            check(refreshed?.1.contains("198.51.100.8") == true && refreshed?.1.contains("198.51.100.7") == true,
+                  "prepareRestart kept verified peer and added current relay gateway (got \(refreshed?.1 ?? []))")
+            // Missing preparation fails closed with a non-empty user-visible detail.
+            session.queue.sync {
+                session.requiresLoginPreparation = true
+                session.preparedLogin = nil
+            }
+            check(connect(session) == false, "unprepared protected connect rejected")
+            check(NetworkGuard.shared.isHoldingLocked, "unprepared protected connect still armed fail-closed PF")
+            check(statusDetail(session).contains("缺少已验证的登录网关地址"),
+                  "unprepared failure published non-empty detail (got '\(statusDetail(session))')")
+            check(disconnect(session), "released failure hold")
+            assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")
             failures += 1

@@ -355,8 +355,10 @@ extension HelperSession {
 
     func publishStoppedHolding() {
         lastHandoverPassword = nil
+        let detail = stoppedHoldingDetail ?? ""
+        stoppedHoldingDetail = nil
         lastStateCode = SessionDriverClient.State.disconnected.rawValue
-        lastDetail = ""
+        lastDetail = detail
         lastReasonCode = 0
         lastRetryCount = 0
         push(state: lastStateCode, detail: lastDetail)
@@ -380,8 +382,9 @@ extension HelperSession {
                 _ = firewall.installLogin(holder: holder, physical: "", gateways: [],
                                           port: GatewayAddress(server)?.port ?? 443, verify: false)
                 Self.log("protected login paused: missing current preparation")
-                reply?(false)
+                stoppedHoldingDetail = "网络已拦截。缺少已验证的登录网关地址，请恢复直连后重试"
                 stepHandover(["type": "startEngineFailed", "engine": engineId])
+                if let reply { queue.async { reply(false) } }
                 return
             }
         }
@@ -391,8 +394,9 @@ extension HelperSession {
         do {
             script = try VpncScript.install()
         } catch {
-            reply?(false)
+            stoppedHoldingDetail = "无法安装连接脚本，登录已停止"
             stepHandover(["type": "startEngineFailed", "engine": engineId])
+            if let reply { queue.async { reply(false) } }
             return
         }
         var config = CLIOrchestrator.Config(
