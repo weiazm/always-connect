@@ -724,35 +724,66 @@ rescue StandardError => error
   raise foresight_wrap_failure(observed, error, attach_evidence: true)
 end
 
+def env_11_subnet_addr_present?(ifconfig_out, subnet_prefix)
+  ifconfig_out.match?(/^\s*inet #{Regexp.escape(subnet_prefix)}\.\d+\b/)
+end
+
+def env_11_lan_route_present?(netstat_out, iface, subnet_prefix)
+  netstat_out.lines.any? do |line|
+    cols = line.split
+    cols.length >= 4 &&
+      (cols[0] == subnet_prefix || cols[0] == "#{subnet_prefix}.0/24") &&
+      cols[1].start_with?('link#') &&
+      cols[3] == iface
+  end
+end
+
+# Sample kernel LAN subnet route alongside whether `iface` holds an IPv4
+# address in `subnet_prefix` both BEFORE and AFTER reading the route table.
+# During `networksetup -setmanual` / `-setdhcp`, macOS removes the old IPv4
+# address first (naturally removing the interface subnet route for ~0.5-1 s
+# until the new address is added). Only a missing subnet route while `iface`
+# has a subnet address both before and after counts as an illegal deletion.
+def env_11_sample_lan_route(iface, subnet_prefix)
+  if_before, _, st_b = Open3.capture3('/sbin/ifconfig', iface)
+  return { status: :error, table: 'ifconfig-before-failed' } unless st_b.success?
+
+  netstat_out, _, st_n = Open3.capture3('/usr/sbin/netstat', '-rn', '-f', 'inet')
+  return { status: :error, table: 'netstat-failed' } unless st_n.success?
+
+  if_after, _, st_a = Open3.capture3('/sbin/ifconfig', iface)
+  return { status: :error, table: 'ifconfig-after-failed' } unless st_a.success?
+
+  addr_before = env_11_subnet_addr_present?(if_before, subnet_prefix)
+  addr_after = env_11_subnet_addr_present?(if_after, subnet_prefix)
+  route_ok = env_11_lan_route_present?(netstat_out, iface, subnet_prefix)
+  if route_ok
+    { status: :ok, addr_before: addr_before, addr_after: addr_after }
+  elsif !addr_before || !addr_after
+    { status: :no_addr, addr_before: addr_before, addr_after: addr_after }
+  else
+    { status: :missing_with_addr, addr_before: addr_before, addr_after: addr_after,
+      table: netstat_out.lines.first(25).join }
+  end
+end
+
 # ENV-11 (DESIGN §148.6, regression, vm): Router is also local DNS; during a
 # same-network IPv4 change (.2 -> .12 -> .2), continuously sample kernel IPv4
 # routes and prove the system LAN subnet route (192.168.127 link# en0) NEVER
-# disappears and the router stays reachable throughout.
+# disappears while en0 holds an address in that subnet, and the router stays
+# reachable throughout.
 def case_env_11(scratch)
   id = 'ENV-11'
   observed = {}
   sample_counter = 0
   seq = -> { sample_counter += 1 }
-  lan_route_present = lambda do |iface, subnet_prefix|
-    out, _, st = Open3.capture3('/usr/sbin/netstat', '-rn', '-f', 'inet')
-    return [false, 'netstat-failed'] unless st.success?
-
-    present = out.lines.any? do |line|
-      cols = line.split
-      cols.length >= 4 &&
-        (cols[0] == subnet_prefix || cols[0] == "#{subnet_prefix}.0/24") &&
-        cols[1].start_with?('link#') &&
-        cols[3] == iface
-    end
-    [present, present ? nil : out.lines.first(25).join]
-  end
 
   connected_case(scratch, id) do |session|
     router = session.options.fetch('router', '192.168.127.1')
     iface = session.options.fetch('physical_interface', 'en0')
     subnet_prefix = router.split('.')[0, 3].join('.')
-    baseline_ok, baseline_table = lan_route_present.call(iface, subnet_prefix)
-    check(baseline_ok, "Baseline LAN subnet route missing on #{iface} before ENV-11: #{baseline_table}")
+    baseline = env_11_sample_lan_route(iface, subnet_prefix)
+    check(baseline[:status] == :ok, "Baseline LAN subnet route missing on #{iface} before ENV-11: #{baseline.inspect}")
     observed[:router_as_dns] = router
     observed[:subnet_prefix] = subnet_prefix
     # Enable a direct split rule so manages_split_dns() is true and the engine
@@ -768,12 +799,21 @@ def case_env_11(scratch)
         sampling = true
         sample_lock = Mutex.new
         samples = 0
+        ok_samples = 0
+        no_addr_samples = 0
         missing = []
         record_sample = lambda do
-          ok, snap = lan_route_present.call(iface, subnet_prefix)
+          res = env_11_sample_lan_route(iface, subnet_prefix)
           sample_lock.synchronize do
             samples += 1
-            missing << { sample: samples, table: snap } if !ok && missing.length < 3
+            case res[:status]
+            when :ok
+              ok_samples += 1
+            when :no_addr
+              no_addr_samples += 1
+            else
+              missing << res.merge(sample: samples) if missing.length < 3
+            end
           end
         end
         record_sample.call
@@ -806,12 +846,14 @@ def case_env_11(scratch)
           sampling = false
           sampler.join(2) rescue nil
         end
-        check(samples >= 2 && missing.empty?,
-              "Kernel LAN subnet route #{subnet_prefix} disappeared during IP change/rollback (samples=#{samples}, missing=#{missing.inspect})")
-        after_ok, after_table = lan_route_present.call(iface, subnet_prefix)
-        check(after_ok, "Kernel LAN subnet route #{subnet_prefix} missing after rollback: #{after_table}")
+        check(ok_samples >= 2 && missing.empty?,
+              "Kernel LAN subnet route #{subnet_prefix} disappeared while #{iface} held a subnet address (samples=#{samples}, ok=#{ok_samples}, no_addr=#{no_addr_samples}, missing=#{missing.inspect})")
+        after = env_11_sample_lan_route(iface, subnet_prefix)
+        check(after[:status] == :ok, "Kernel LAN subnet route #{subnet_prefix} missing after rollback: #{after.inspect}")
         step.merge(
           lan_samples: samples,
+          lan_ok_samples: ok_samples,
+          lan_no_addr_samples: no_addr_samples,
           lan_missing_samples: missing.length,
           restore_settled_s: restore_settled_s,
           lan_route_after_rollback: true

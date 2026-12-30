@@ -61,6 +61,53 @@ class EnvTimeSoakHarnessTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             env_time_soak_cases.soak_cycles(20, {"ALWAYSCONNECT_SOAK_CYCLES": "abc"})
 
+    def test_env_11_sampler_ignores_kernel_no_addr_gap_and_catches_deletion_with_addr(self):
+        harness = f"""
+require 'json'
+require 'open3'
+load {(RUNNER / 'cases_env.rb').as_posix()!r}
+
+$scenarios = []
+class << Open3
+  alias_method :orig_capture3, :capture3
+  def capture3(*cmd)
+    reply = $scenarios.shift
+    st = Struct.new(:success?).new(true)
+    [reply, '', st]
+  end
+end
+
+if_with_addr = "en0: flags=8863\\n\\tinet 192.168.127.12 netmask 0xffffff00 broadcast 192.168.127.255\\n"
+if_no_addr = "en0: flags=8863\\n\\tinet6 fe80::1%en0 prefixlen 64\\n"
+rt_with_lan = "Destination Gateway Flags Netif\\ndefault 192.168.127.1 UGScg en0\\n192.168.127 link#6 UCS en0\\n"
+rt_no_lan = "Destination Gateway Flags Netif\\ndefault 192.168.127.1 UGScg en0\\n127 127.0.0.1 UCS lo0\\n"
+
+# 1. Normal: en0 has address + LAN subnet route exists -> :ok
+$scenarios = [if_with_addr, rt_with_lan, if_with_addr]
+s_ok = env_11_sample_lan_route('en0', '192.168.127')
+
+# 2. Kernel IP teardown gap: en0 temporarily has no subnet IPv4 -> :no_addr (not a failure)
+$scenarios = [if_no_addr, rt_no_lan, if_no_addr]
+s_no_addr = env_11_sample_lan_route('en0', '192.168.127')
+
+# 3. Mid-sample transition (addr dropped during netstat) -> :no_addr (not a false positive)
+$scenarios = [if_with_addr, rt_no_lan, if_no_addr]
+s_transition = env_11_sample_lan_route('en0', '192.168.127')
+
+# 4. Bug: en0 holds 192.168.127.12 BOTH before & after netstat, yet LAN route vanished -> :missing_with_addr
+$scenarios = [if_with_addr, rt_no_lan, if_with_addr]
+s_deleted = env_11_sample_lan_route('en0', '192.168.127')
+
+puts JSON.generate({{ ok: s_ok[:status], no_addr: s_no_addr[:status], transition: s_transition[:status], deleted: s_deleted[:status] }})
+"""
+        proc = subprocess.run(["/usr/bin/ruby", "-e", harness], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["ok"], "ok")
+        self.assertEqual(out["no_addr"], "no_addr")
+        self.assertEqual(out["transition"], "no_addr")
+        self.assertEqual(out["deleted"], "missing_with_addr")
+
     def test_observer_supports_env_time_soak_and_overlap_sample(self):
         proc = subprocess.run(["/usr/bin/ruby", "-c"], input=protection_cases._OBSERVER,
                               text=True, capture_output=True)

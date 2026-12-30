@@ -910,6 +910,65 @@ puts JSON.generate({{ gap: gap, cmd_default: cmd_default, cmd_custom: cmd_custom
         self.assertIn("--chaos-overlap --chaos-overlap-rate 0.75", out["cmd_custom"])
         self.assertIn("--chaos-skip 2", out["cmd_custom"])
 
+    def test_disconnected_other_router_primary_uses_ip_https_probe_instead_of_dns_online(self):
+        harness = f"""
+require 'json'
+CLI = '/fake/alwaysconnect'
+load {(RUNNER / 'cases_chaos.rb').as_posix()!r}
+def safe_error(msg); msg.to_s; end
+def connected_timed_capture(*args, limit:)
+  {{ ok: true, exit: 0, seconds: 0.03, timed_out: false,
+     out: JSON.generate('connection' => {{ 'state' => 'disconnected' }},
+                        'drop_protection' => {{ 'on' => true, 'holding' => false }}) }}
+end
+def protection_anchor(_id, _name); {{ 'rules' => 0, 'block_rules' => 0 }}; end
+$online_calls = 0
+$ip_https_calls = 0
+def online?; $online_calls += 1; false; end
+def protection_https(_addr, seconds: 4); $ip_https_calls += 1; 0; end
+
+Session = Struct.new(:address, :directory, keyword_init: true)
+s = Session.new(address: '203.0.113.1', directory: '/tmp')
+seq = 0
+# Disconnected + second-interface(other-router, primary): SECOND_ROUTER forwards IP/HTTPS
+# but does not serve DNS, so check must use protection_https instead of online?.
+v_other_primary = chaos_check_invariants(
+  nil, s, 'CHAOS-01',
+  {{ connected: false, dns_down: false, second_net: true, second_mode: 'other-router', second_rank: 'primary',
+     proxy_on: false, egress_on: false }},
+  0, 0, -> {{ seq += 1 }}
+)
+# Disconnected + normal en0 (no other-router primary): must still require online? (DNS+HTTPS) and fail when false.
+v_normal = chaos_check_invariants(
+  nil, s, 'CHAOS-01',
+  {{ connected: false, dns_down: false, second_net: false, second_mode: 'other-router', second_rank: 'primary',
+     proxy_on: false, egress_on: false }},
+  0, 0, -> {{ seq += 1 }}
+)
+# Disconnected + other-router secondary (en0 remains primary): must still require online? and fail when false.
+v_other_secondary = chaos_check_invariants(
+  nil, s, 'CHAOS-01',
+  {{ connected: false, dns_down: false, second_net: true, second_mode: 'other-router', second_rank: 'secondary',
+     proxy_on: false, egress_on: false }},
+  0, 0, -> {{ seq += 1 }}
+)
+puts JSON.generate({{
+  other_primary_ok: v_other_primary[:ok],
+  normal_ok: v_normal[:ok],
+  other_secondary_ok: v_other_secondary[:ok],
+  online_calls: $online_calls,
+  ip_https_calls: $ip_https_calls
+}})
+"""
+        proc = subprocess.run(["/usr/bin/ruby", "-e", harness], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        out = json.loads(proc.stdout)
+        self.assertTrue(out["other_primary_ok"], out)
+        self.assertFalse(out["normal_ok"], out)
+        self.assertFalse(out["other_secondary_ok"], out)
+        self.assertEqual(out["ip_https_calls"], 1)
+        self.assertEqual(out["online_calls"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
