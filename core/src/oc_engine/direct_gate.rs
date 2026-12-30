@@ -289,4 +289,21 @@ mod tests {
             "done == ticket must wake immediately instead of waiting PATIENCE"
         );
     }
+
+    #[test]
+    fn commit_strips_hosts_own_ipv4_from_direct_observations() {
+        let own_set = direct_routes::assigned_ipv4().expect("host interface list available");
+        let own_ip = *own_set
+            .iter()
+            .next()
+            .expect("test host has at least one assigned non-loopback IPv4");
+        let gate = DirectGate::default();
+        open(&gate, &[own_ip], &[own_ip]);
+        assert!(gate.commit(answer("self.example", own_ip, true), &|| true, || ()));
+        let (wanted, _) = gate.wanted();
+        assert!(
+            !wanted.contains(&own_ip.to_string()),
+            "DirectGate::commit must filter out the machine's own IPv4 {own_ip} from direct targets"
+        );
+    }
 }
