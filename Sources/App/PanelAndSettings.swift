@@ -252,7 +252,7 @@ struct PanelView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if manager.serverDisconnectedStop, !manager.detail.isEmpty {
+            } else if (manager.serverDisconnectedStop || manager.localNetworkRecoveryUnconfirmed), !manager.detail.isEmpty {
                 Text(manager.detail)
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -454,6 +454,7 @@ struct PanelView: View {
         // Those carry their own way back to the direct network (§132, §136.4).
         guard !manager.loginPausesNetwork, manager.stoppedLogin == nil, !manager.serverDisconnectedStop else { return false }
         return manager.gatewayTrustFailed || manager.state == .reconnecting || manager.networkHeld
+            || manager.localNetworkRecoveryUnconfirmed
             || !manager.hasCredentials
             || (manager.state == .disconnected && manager.loginProtectionNotice != nil)
     }
@@ -543,7 +544,8 @@ struct PanelView: View {
 
     /// Held, dropped or refused: the card's edge says it too.
     private var cardAlarm: Bool {
-        manager.gatewayTrustFailed || manager.cutOff || manager.panelConnectionState == .reconnecting || (manager.networkHeld && manager.panelConnectionState == .disconnected)
+        manager.gatewayTrustFailed || manager.cutOff || manager.panelConnectionState == .reconnecting
+            || ((manager.networkHeld || manager.localNetworkRecoveryUnconfirmed) && manager.panelConnectionState == .disconnected)
     }
 
     /// Cisco: the globe and the server menu on the left, the state under
@@ -902,7 +904,16 @@ struct PanelView: View {
     /// One button, labelled with what it does next.
     @ViewBuilder private var primaryButton: some View {
         let red = manager.gatewayTrustFailed || manager.state == .reconnecting || manager.networkHeld
-        if red {
+        if manager.localNetworkRecoveryUnconfirmed {
+            // Recovery after disconnect was not confirmed: keep a prominent red
+            // escape hatch matching the "可点「恢复网络」" notice.
+            Button { showConfirmReset = true } label: {
+                Text("恢复网络").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .controlSize(.large)
+        } else if red {
             // Never trapped behind drop protection: one click, no
             // confirm, back to the direct network.
             Button { showConfirmDisconnect = false; onStop() } label: {

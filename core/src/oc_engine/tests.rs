@@ -1289,3 +1289,53 @@ fn clocks_hook_fields_check_json_and_approval_backoff_boundaries() {
     drop(e2);
     std::fs::remove_dir_all(s_dir).unwrap();
 }
+
+#[test]
+fn abandoned_engine_late_manual_stop_does_not_clobber_new_route_ledger() {
+    // Review #2: after forced timeout calls stop() + kill_child() (abandoning a
+    // wedged engine) or a newer engine takes over NetworkGuard, a late
+    // finish_manual_stop from the old engine must not wipe a freshly written
+    // route-ledger belonging to the restored network or new session.
+    let (engine, support) = split_engine_with_hooks(
+        "abandoned-late-stop",
+        Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+    );
+    let ledger = support.join(crate::route_owner::LEDGER);
+    // Simulate a route-ledger entry (no kernel tunnel/gateway ops needed so
+    // non-abandoned restore_tunnel deletes it even without root) plus a
+    // manual-disconnect marker owned by a newer stop/session.
+    let new_ledger = "boot B1\ntunnel {\"tunnel\":null,\"physical\":null,\"gateway\":null,\"gateway_owners\":[],\"dns_tunnels\":[]}\n";
+    std::fs::write(&ledger, new_ledger).unwrap();
+    let manual_flag = support.join("manual-disconnect");
+    std::fs::write(&manual_flag, "1").unwrap();
+    // Mark this engine as stopping and forcefully abandoned via kill_child().
+    engine.shared.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+    engine.kill_child();
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.boot_session = "B1".into();
+        c.config.no_routes = false;
+        c.config.test_active = false;
+        engine.shared.finish_manual_stop(&mut c);
+    }
+    assert!(
+        ledger.exists(),
+        "late finish_manual_stop from an abandoned engine must not touch route-ledger"
+    );
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap(), new_ledger);
+    assert!(
+        manual_flag.exists(),
+        "late finish_manual_stop from an abandoned engine must not remove manual-disconnect flag"
+    );
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}

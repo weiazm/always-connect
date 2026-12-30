@@ -1232,7 +1232,37 @@ impl Shared {
         }
     }
 
-    fn finish_manual_stop(&self, c: &mut Core) {
+    pub(super) fn finish_manual_stop(&self, c: &mut Core) {
+        if self.abandoned.load(Ordering::SeqCst)
+            || self.guard.has_other_active_owner_locked(&self.holder)
+        {
+            // Forced timeout recovery or a newer session already owns the
+            // network: only wind down this engine's in-process handles without
+            // touching shared routes, PF, reroute, or the manual-disconnect flag.
+            c.watching = false;
+            if let Some(stop) = c.watch_stop.take() {
+                unsafe { libc::write(std::os::fd::AsRawFd::as_raw_fd(&stop), [1u8].as_ptr() as *const libc::c_void, 1) };
+            }
+            c.routed_networks.clear();
+            c.network_routes_error = None;
+            c.reroute.take();
+            if let Some(f) = c.forwarder.take() {
+                f.stop();
+            }
+            c.proxy = None;
+            c.split_addresses.clear();
+            c.tunnel_lease = None;
+            self.gate.forget();
+            c.reset_direct_retries();
+            c.last_pf = None;
+            c.pf_needs_load = false;
+            c.last_error = None;
+            self.finish_terminal(c, Terminal::StoppedManual, "");
+            for _ in 0..std::mem::take(&mut c.pending_stop_notices) {
+                (self.hooks.stopped)();
+            }
+            return;
+        }
         let check_paths = c.hook_fired || c.tunnel_if.is_some() || c.last_pf.is_some()
             || crate::route_owner::held(&c.support()) || !self.routes.tracked_targets().is_empty();
         // The split's own changes first: the forwarder, then the routes.

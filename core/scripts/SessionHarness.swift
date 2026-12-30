@@ -58,6 +58,10 @@ struct SessionHarness {
         sync { reply in s.getStatus { state, _ in reply(state) } } ?? -1
     }
 
+    static func statusDetail(_ s: HelperSession) -> String {
+        sync { reply in s.getStatus { _, detail in reply(detail) } } ?? ""
+    }
+
     static func loads() -> Int { pfLog().filter { $0.contains(" -f ") }.count }
 
     /// The released end state: our anchor flushed after its last load,
@@ -1694,6 +1698,82 @@ struct SessionHarness {
             let elapsed = Date().timeIntervalSince(t0)
             check(elapsed < 5.0, "disconnect recovered direct within 5 s (\(String(format: "%.3f", elapsed))s)")
             check(sync { session.getNetworkHeld(withReply: $0) } == false, "getNetworkHeld is false after disconnect")
+            assertReleased(scenario)
+        case "disconnect-stuck-engine-restores-and-unconfirmed-notice":
+            // Review #2:
+            // (a) When disconnect hits the bounded stop timeout while the child
+            //     ignores SIGTERM, the fallback must kill the child AND restore
+            //     route-ledger/DNS (not just clear stoppingEngine).
+            // (b) When local network recovery cannot be confirmed (e.g. PF flush
+            //     fails), disconnect must publish the unconfirmed notice instead
+            //     of empty detail (clean "已断开").
+            setenv("FAKE_PRECONNECT", "blocked", 1)
+            defer { unsetenv("FAKE_PRECONNECT") }
+            let marker = root.appendingPathComponent("preconnect.pid")
+            let ledgerURL = root.appendingPathComponent("support/route-ledger")
+            let boot = BootSession.id ?? ""
+            let ledgerBody = "boot \(boot)\ntunnel {\"tunnel\":{\"name\":\"utun9\",\"index\":9,\"address\":\"10.9.0.2\"},\"physical\":null,\"gateway\":\"198.51.100.7\",\"gateway_owners\":[],\"dns_tunnels\":[]}\n"
+            session.stopTimeout = 0.6
+            check(connect(session) == true, "connect accepted")
+            check(waitFor(5) { FileManager.default.fileExists(atPath: marker.path) }, "stuck child spawned")
+            try? ledgerBody.write(to: ledgerURL, atomically: true, encoding: .utf8)
+            check(CLIOrchestrator.localNetworkHeldLocked(), "seeded route-ledger marks local network held")
+            let t0 = Date()
+            check(disconnect(session), "disconnect replied")
+            check(waitFor(4.0) { session.isIdle && !CLIOrchestrator.localNetworkHeldLocked() },
+                  "timeout fallback killed child and restored route-ledger within bounded wait")
+            let elapsed = Date().timeIntervalSince(t0)
+            check(elapsed < 4.0, "timeout fallback finished promptly (\(String(format: "%.3f", elapsed))s)")
+            if let text = try? String(contentsOf: marker, encoding: .utf8),
+               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                check(kill(pid, 0) == -1 && errno == ESRCH, "stuck child killed on timeout fallback")
+            }
+            check(statusDetail(session) == "", "confirmed recovery publishes clean disconnect detail")
+
+            // (b) Now inject PF flush failure while a hold is active and call disconnect:
+            //     recovery cannot be confirmed, so detail must say unconfirmed (not "").
+            let failFlush = root.appendingPathComponent("pfctl-fail-flush")
+            writeOwnRecord(connected: false)
+            NetworkGuard.shared.adoptAtStart()
+            check(CLIOrchestrator.localNetworkHeldLocked(), "adopted hold present before failing disconnect")
+            try? Data().write(to: failFlush)
+            defer { try? FileManager.default.removeItem(at: failFlush) }
+            check(disconnect(session), "disconnect replied under failing pfctl -F rules")
+            check(CLIOrchestrator.localNetworkHeldLocked(), "hold remains active when pfctl -F rules fails")
+            let unconfirmedDetail = statusDetail(session)
+            check(unconfirmedDetail == "本地网络恢复未确认，可点「恢复网络」",
+                  "unconfirmed recovery must publish warning detail, got: \(unconfirmedDetail)")
+            // Clearing the fault and disconnecting again confirms recovery and clears detail.
+            try? FileManager.default.removeItem(at: failFlush)
+            check(disconnect(session), "retry disconnect replied after pfctl recovered")
+            check(!CLIOrchestrator.localNetworkHeldLocked(), "hold cleared after retry disconnect")
+            check(statusDetail(session) == "", "confirmed recovery clears detail, got: \(statusDetail(session))")
+        case "drop-off-after-failed-cold-login-resets-deadline-recovery":
+            // Review #8: after a cold-login preparation fails inside finishLoginDeadline
+            // (clearing pendingLogin while leaving login_deadline_needs_recovery=true and
+            // record=nil), turning drop protection off must reset login_deadline_needs_recovery
+            // so a subsequent cold login can arm a preparation deadline again.
+            let failLoad = root.appendingPathComponent("pfctl-fail-load")
+            defer { try? FileManager.default.removeItem(at: failLoad) }
+            let firewall = NetworkGuard.shared
+            firewall.enableDropProtection()
+            let h1 = firewall.newOwnHolder()
+            let deadline1 = DispatchTime.now().uptimeNanoseconds + 2_500_000_000
+            let ticket1 = firewall.armLoginDeadline(holder: h1, physical: "en0", port: 443, deadline: deadline1)
+            check(ticket1 != 0, "initial cold-login armLoginDeadline succeeded (ticket=\(ticket1))")
+            try? Data().write(to: failLoad)
+            let finishErr = firewall.finishLoginDeadline(ticket1, gateways: ["198.51.100.7"])
+            check(finishErr != nil, "finishLoginDeadline failed as injected (\(String(describing: finishErr)))")
+            check(!firewall.isHoldingLocked, "no guard record persisted after failed load_before")
+            try? FileManager.default.removeItem(at: failLoad)
+            // Turn drop protection off with engine == nil and pendingLogin == nil.
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "setDropProtection(false) replied")
+            check(sync { session.setDropProtection(true, withReply: $0) } == true, "setDropProtection(true) replied")
+            let h2 = firewall.newOwnHolder()
+            let deadline2 = DispatchTime.now().uptimeNanoseconds + 2_500_000_000
+            let ticket2 = firewall.armLoginDeadline(holder: h2, physical: "en0", port: 443, deadline: deadline2)
+            check(ticket2 != 0, "cold-login armLoginDeadline succeeds again after drop-off reset (ticket=\(ticket2))")
+            if ticket2 != 0 { firewall.cancelLoginDeadline(ticket2) }
             assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")
