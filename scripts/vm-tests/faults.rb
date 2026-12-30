@@ -1664,37 +1664,39 @@ module VMFaults
     # Change the guest's local IPv4 address on the same network and router
     # (simulating DHCP renewal to a new lease IP, ENV-03). Restores DHCP on rollback.
     def dhcp_renew_ip
+      service = network_service
+      orig_dns = configured_resolver_values(service, 'dnsservers')
+      effective_dns = orig_dns.empty? ? [@gateway] : orig_dns
       subnet = guest_subnet
       new_ip = IPAddr.new(subnet.to_range.first.to_i + 10, Socket::AF_INET).to_s
-      verify(subnet.include?(IPAddr.new(new_ip)) && ![ @address, @gateway ].include?(new_ip),
+      verify(subnet.include?(IPAddr.new(new_ip)) && ![@address, @gateway].include?(new_ip),
              'Cannot pick an alternate IPv4 in the guest subnet')
       mask_hex = read(IFCONFIG, @interface)[/\binet #{Regexp.escape(@address)} netmask (0x[0-9a-f]+)\b/i, 1]
       verify(mask_hex, 'Could not read netmask for dhcp-renew-ip')
       netmask = IPAddr.new(Integer(mask_hex, 16), Socket::AF_INET).to_s
       arm
       @checks << lambda do
-        restore_dhcp
         execute('undo:ipconfig-waitall', IPCONFIG, 'waitall', limit: 30)
         restored = physical_restored
-        verify(interface_address == @address, "Original DHCP address #{@address} did not return")
+        VMFaults.poll(12, "Original DHCP address #{@address} did not return") do
+          interface_address == @address
+        end
+        VMFaults.poll(8, 'Original resolver settings did not return after dhcp-renew-ip') do
+          configured_resolver_values(service, 'dnsservers') == orig_dns
+        end
         restored.merge(original_address: @address, restored_address: interface_address)
       end
-      @undo << ['restore-dhcp', -> { restore_dhcp }]
-      execute('apply:manual-ip', IPCONFIG, 'set', @interface, 'MANUAL', new_ip, netmask)
-      # Re-establish default router on the same subnet after MANUAL lease change.
-      capture(ROUTE, '-n', 'delete', 'default')
-      execute('apply:manual-router', ROUTE, '-n', 'add', 'default', @gateway)
-      scutil = '/usr/sbin/scutil'
-      en_key, = ethernet_service
-      if en_key
-        execute('apply:scutil-router', scutil,
-                input: "get #{en_key}\nd.add Router #{@gateway}\nd.add Addresses * #{new_ip}\nset #{en_key}\n")
-      end
+      @undo << ['restore-dns', lambda do
+        execute('undo:restore-dns', DNS, '-setdnsservers', service, *(orig_dns.empty? ? ['Empty'] : orig_dns))
+      end]
+      @undo << ['restore-dhcp', -> { execute('undo:setdhcp', DNS, '-setdhcp', service) }]
+      execute('apply:manual-ip', DNS, '-setmanual', service, new_ip, netmask, @gateway)
+      execute('apply:manual-dns', DNS, '-setdnsservers', service, *effective_dns)
       @observe = lambda do
-        VMFaults.poll(8, "Interface #{@interface} did not adopt new IP #{new_ip}") do
+        VMFaults.poll(12, "Interface #{@interface} did not adopt new IP #{new_ip}") do
           interface_address == new_ip && physical_route == [@interface, @gateway]
         end
-        { interface: @interface, previous_address: @address, new_address: new_ip, router: @gateway }
+        { interface: @interface, service: service, previous_address: @address, new_address: new_ip, router: @gateway }
       end
     end
 

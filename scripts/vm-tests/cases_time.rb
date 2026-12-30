@@ -16,39 +16,42 @@ def case_time_01(scratch)
   with_proxy_fixture(scratch) do
     connected_case(scratch, id) do |session|
       vm_proxy_on
-      baseline_proxy_ip = wait_until(10, 'Baseline proxy did not answer before backward clock jump') do
-        system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
-      end
-      observed[:baseline_proxy_ip] = baseline_proxy_ip.to_s
-
-      VMFaults.with_fault('clock-jump', seconds: 110, parameters: ['-3600']) do |jump|
-        observed[:clock_jump] = jump.applied
-        st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
-        check(st[:ok] && st[:seconds] <= 1.0, "status was slow or failed after backward clock jump (#{st[:seconds]}s)")
-        parsed = JSON.parse(st[:out])
-        check(parsed.dig('connection', 'state') == 'connected',
-              "Connection dropped solely from backward clock jump: #{parsed.dig('connection').inspect}")
-        own_tun_dns(session.directory, session.options)
-        check(chaos_tunnel_web_ok?(session), 'Tunnel site failed after backward clock jump')
-        check(vm_proxy_https(scratch, PROXY_HOST, baseline_proxy_ip.to_s).zero?,
-              'Proxied HTTPS failed after backward clock jump')
-
-        # Trigger a real tunnel drop while clock is 1 hour behind: reconnect backoff
-        # must stay monotonic (seconds, never waiting 3600s) and never leak.
-        before = connected_counts(session.directory)
-        connected_without_leaks(session) do
-          FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
-          wait_until(12, 'Staged gateway did not drop tunnel during backward clock jump') do
-            own_tun_events(session.directory, 'tunnel-dropped').any?
-          end
-          FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
-          connected_wait_for_hold
-          observed[:reconnected_s] = connected_again(session, before)
+      begin
+        baseline_proxy_ip = wait_until(10, 'Baseline proxy did not answer before backward clock jump') do
+          system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
         end
-        observed[:status_seconds_after_jump] = st[:seconds]
-      end
+        observed[:baseline_proxy_ip] = baseline_proxy_ip.to_s
 
-      vm_proxy_off
+        VMFaults.with_fault('clock-jump', seconds: 110, parameters: ['-3600']) do |jump|
+          observed[:clock_jump] = jump.applied
+          st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
+          check(st[:ok] && st[:seconds] <= 1.0, "status was slow or failed after backward clock jump (#{st[:seconds]}s)")
+          parsed = JSON.parse(st[:out])
+          check(parsed.dig('connection', 'state') == 'connected',
+                "Connection dropped solely from backward clock jump: #{parsed.dig('connection').inspect}")
+          own_tun_dns(session.directory, session.options)
+          check(chaos_tunnel_web_ok?(session), 'Tunnel site failed after backward clock jump')
+          check(vm_proxy_https(scratch, PROXY_HOST, baseline_proxy_ip.to_s).zero?,
+                'Proxied HTTPS failed after backward clock jump')
+
+          # Trigger a real tunnel drop while clock is 1 hour behind: reconnect backoff
+          # must stay monotonic (seconds, never waiting 3600s) and never leak.
+          before = connected_counts(session.directory)
+          observed[:reconnect_leak_check] = connected_without_leaks(session) do
+            FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
+            wait_until(12, 'Staged gateway did not drop tunnel during backward clock jump') do
+              own_tun_events(session.directory, 'tunnel-dropped').any?
+            end
+            FileUtils.rm_f(File.join(session.directory, 'drop-tunnel'))
+            connected_wait_for_hold
+            { reconnected_s: connected_again(session, before) }
+          end
+          observed[:reconnected_s] = observed.dig(:reconnect_leak_check, :reconnected_s)
+          observed[:status_seconds_after_jump] = st[:seconds]
+        end
+      ensure
+        vm_proxy_off rescue nil
+      end
       observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
       observed
     end
@@ -68,26 +71,29 @@ def case_time_02(scratch)
   with_proxy_fixture(scratch) do
     connected_case(scratch, id) do |session|
       vm_proxy_on
-      proxy_ip = wait_until(10, 'Baseline proxy did not answer before timezone change') do
-        system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
-      end
-      observed[:zones] = []
-      %w[America/New_York Asia/Tokyo].each do |zone|
-        VMFaults.with_fault('timezone', seconds: 45, parameters: [zone]) do |tz|
-          sleep 2
-          st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
-          check(st[:ok] && st[:seconds] <= 1.0, "status slow after timezone #{zone} (#{st[:seconds]}s)")
-          parsed = JSON.parse(st[:out])
-          check(parsed.dig('connection', 'state') == 'connected',
-                "Connection dropped after switching timezone to #{zone}")
-          own_tun_dns(session.directory, session.options)
-          check(chaos_tunnel_web_ok?(session), "Tunnel site failed in timezone #{zone}")
-          check(vm_proxy_https(scratch, PROXY_HOST, proxy_ip.to_s).zero?,
-                "Proxied HTTPS failed in timezone #{zone}")
-          observed[:zones] << tz.applied.merge(status_seconds: st[:seconds])
+      begin
+        proxy_ip = wait_until(10, 'Baseline proxy did not answer before timezone change') do
+          system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
         end
+        observed[:zones] = []
+        %w[America/New_York Asia/Tokyo].each do |zone|
+          VMFaults.with_fault('timezone', seconds: 45, parameters: [zone]) do |tz|
+            sleep 2
+            st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
+            check(st[:ok] && st[:seconds] <= 1.0, "status slow after timezone #{zone} (#{st[:seconds]}s)")
+            parsed = JSON.parse(st[:out])
+            check(parsed.dig('connection', 'state') == 'connected',
+                  "Connection dropped after switching timezone to #{zone}")
+            own_tun_dns(session.directory, session.options)
+            check(chaos_tunnel_web_ok?(session), "Tunnel site failed in timezone #{zone}")
+            check(vm_proxy_https(scratch, PROXY_HOST, proxy_ip.to_s).zero?,
+                  "Proxied HTTPS failed in timezone #{zone}")
+            observed[:zones] << tz.applied.merge(status_seconds: st[:seconds])
+          end
+        end
+      ensure
+        vm_proxy_off rescue nil
       end
-      vm_proxy_off
       observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
       observed
     end
@@ -112,7 +118,7 @@ def case_time_03(scratch)
       before_connects = connected_counts(session.directory).fetch('connected')
       observed[:initial_counts] = { logins: before_logins, connects: before_connects }
 
-      connected_without_leaks(session) do
+      observed[:reauth_leak_check] = connected_without_leaks(session) do
         wait_until(20, 'Staged gateway did not fire session-timeout') do
           own_tun_events(session.directory, 'session-timeout').any?
         end
@@ -124,8 +130,9 @@ def case_time_03(scratch)
             own_tun_events(session.directory, 'connected').size > before_connects &&
             connected_state == 'connected'
         end
-        observed[:reauth_seconds] = (lifecycle_now - started).round(2)
+        { reauth_seconds: (lifecycle_now - started).round(2) }
       end
+      observed[:reauth_seconds] = observed.dig(:reauth_leak_check, :reauth_seconds)
 
       own_tun_dns(session.directory, session.options)
       check(chaos_tunnel_web_ok?(session), 'Tunnel site failed after session-timeout re-authentication')
@@ -159,7 +166,7 @@ def case_time_04(scratch)
     check(connected_state == 'connected', 'Tunnel dropped unexpectedly before expiry drop trigger')
     before_logins = connected_counts(session.directory).fetch('login-complete')
 
-    connected_without_leaks(session) do
+    observed[:expiry_leak_check] = connected_without_leaks(session) do
       FileUtils.touch(File.join(session.directory, 'drop-tunnel'))
       wait_until(12, 'Staged gateway did not drop tunnel after client certificate expired') do
         own_tun_events(session.directory, 'tunnel-dropped').any?
@@ -187,6 +194,12 @@ def case_time_04(scratch)
       check(after_logins == before_logins,
             "Expired client certificate unexpectedly completed a new login (#{before_logins} -> #{after_logins})")
       observed[:no_extra_login] = true
+      {
+        expired_status: observed[:expired_status],
+        block_rules: anchor.fetch('block_rules'),
+        probe_exit: probe_exit,
+        no_extra_login: true
+      }
     end
 
     observed[:disconnect] = env_verify_disconnect_restores(session, id, seq)
