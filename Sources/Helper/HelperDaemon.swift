@@ -900,9 +900,19 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         queue.async {
             guard DispatchTime.now().uptimeNanoseconds < deadline else { reply(0, false, [], ProtectedLoginNotice.requestExpired); return }
             let firewall = NetworkGuard.shared
-            let canPrepare = allowPreparation && !rejected && candidate.isEmpty && self.pendingLogin == nil
-                && self.handoverState.activeEngine == nil && !firewall.isHoldingLocked
             let target = GatewayAddress(server)
+            if allowPreparation && !rejected && candidate.isEmpty && self.pendingLogin == nil
+                && self.handoverState.activeEngine == nil && self.handoverState.stoppingEngine != nil
+                && !firewall.isHoldingLocked,
+               let target, self.savedGatewayReadiness(target) == 0 {
+                // Previous engine is still unwinding routes/DNS during 0-5 s disconnect:
+                // defer direct preparation via the normal retry budget instead of probing
+                // over stale routes or installing a dead empty-gateway block (R4-B5).
+                reply(0, false, [], ProtectedLoginNotice.requestExpired)
+                return
+            }
+            let canPrepare = allowPreparation && !rejected && candidate.isEmpty && self.pendingLogin == nil
+                && !self.handoverState.engineActive && !firewall.isHoldingLocked
             let holder = self.startLoginHolder()
             func protect(blockOnly: Bool, notice: String = ProtectedLoginNotice.noTrustedAddress) {
                 self.installProtectedLogin(target: target, holder: holder, candidate: candidate,

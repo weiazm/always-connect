@@ -2341,6 +2341,51 @@ struct SessionHarness {
             check(resumed, "proxy-only resumed automatically after disconnect released PF")
             _ = sync { reply in session.setProxyOnly(false) { running, _ in reply(running) } }
             assertReleased(scenario)
+        case "prelogin-defers-direct-prep-while-stopping":
+            // R4-B5: while a previous engine is still unwinding during 0-5 s disconnect
+            // (activeEngine == nil, stoppingEngine != nil, PF already released),
+            // requestProtectedLogin for an uncached server with allowPreparation=true
+            // must NOT grant a direct-prep ticket or hijack stopping.intent before
+            // routes/DNS finish cleaning up; it returns requestExpired so App retries.
+            setenv("FAKE_STOP_DELAY", "1.0", 1)
+            setenv("FAKE_UP_SECONDS", "60", 1)
+            defer { unsetenv("FAKE_STOP_DELAY"); unsetenv("FAKE_UP_SECONDS") }
+            try! Data().write(to: root.appendingPathComponent("current.rules"))
+            check(connect(session) == true, "initial connect accepted")
+            check(waitFor(5) { status(session) == SessionDriverClient.State.connected.rawValue }, "initial connected")
+            check(disconnect(session), "disconnect accepted")
+            let midStop = waitFor(0.5) {
+                session.queue.sync {
+                    session.handoverState.activeEngine == nil
+                        && session.handoverState.stoppingEngine != nil
+                        && !NetworkGuard.shared.isHoldingLocked
+                }
+            }
+            check(midStop, "in disconnecting teardown with stoppingEngine != nil and PF released")
+            let cutoff = DispatchTime.now() + .milliseconds(2500)
+            let duringStop: (UInt64, Bool, String)? = sync { reply in
+                session.requestProtectedLogin("uncached.example.test", candidate: "", rejected: false,
+                                              allowPreparation: true, deadline: cutoff.uptimeNanoseconds) {
+                    ticket, ok, _, notice in reply((ticket, ok, notice))
+                }
+            }
+            check(duringStop?.0 == 0 && duringStop?.1 == false
+                  && duringStop?.2 == ProtectedLoginNotice.requestExpired
+                  && !NetworkGuard.shared.isHoldingLocked && !NetworkGuard.shared.hasPendingLoginDeadlineLocked,
+                  "R4-B5: uncached prep deferred with requestExpired while stopping (got ticket=\(duringStop?.0 ?? 99) ok=\(duringStop?.1 ?? true) notice='\(duringStop?.2 ?? "")')")
+            // Once stopping finishes cleanly, the retry gets a real direct-prep ticket!
+            check(waitFor(5) { session.isIdle }, "disconnect teardown finished cleanly")
+            let afterStop: (UInt64, Bool, String)? = sync { reply in
+                let nextCutoff = DispatchTime.now() + .milliseconds(2500)
+                session.requestProtectedLogin("uncached.example.test", candidate: "", rejected: false,
+                                              allowPreparation: true, deadline: nextCutoff.uptimeNanoseconds) {
+                    ticket, ok, _, notice in reply((ticket, ok, notice))
+                }
+            }
+            check((afterStop?.0 ?? 0) != 0 && !NetworkGuard.shared.isHoldingLocked,
+                  "R4-B5: retry after teardown obtains direct-prep ticket")
+            check(disconnect(session), "cancelled prep ticket")
+            assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")
             failures += 1
