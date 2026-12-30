@@ -156,6 +156,48 @@ struct FaultInjectionHarness {
             _ = waitFor(5) { !NetworkGuard.shared.isHoldingLocked }
             check(Date().timeIntervalSince(d0) < 5.0, "disconnect completed within 5s")
 
+        case "proxy-only-lifecycle":
+            // Exercises ProxyOnlySession scutil DNS setup/teardown + status responsiveness.
+            session.harnessOwner(attached: true)
+            _ = sync { session.setDirectRuleText("proxy:a.example,socks5://127.0.0.1:1080", withReply: $0) }
+            _ = sync { (reply: @escaping (Bool) -> Void) in
+                session.setProxyOnly(true) { ok, _ in reply(ok) }
+            }
+            let t0 = Date()
+            let st = status(session)
+            check(st >= 0 && Date().timeIntervalSince(t0) < 1.0, "proxy-only status responsive (<1s)")
+            _ = sync { (reply: @escaping (Bool) -> Void) in
+                session.setProxyOnly(false) { ok, _ in reply(ok) }
+            }
+            check(disconnect(session), "proxy-only disconnect replied")
+
+        case "slow-overlap-check":
+            // C-01 non-pfctl slow wait overlap: runs a flow while a slow stub
+            // (route / scutil / ifconfig / openconnect) is active and verifies
+            // concurrent status (<1s) and disconnect (<5s) never deadlock.
+            session.harnessOwner(attached: true)
+            _ = sync { session.setDirectRuleText("full:direct.example\ndirectnet:203.0.113.0/24", withReply: $0) }
+            _ = sync { session.updateAllowNetworks(["192.168.0.0/16"], withReply: $0) }
+            let connectDone = DispatchSemaphore(value: 0)
+            session.connect(server: "vpn.example.test", group: "", username: "u", password: "p") { _ in
+                connectDone.signal()
+            }
+            // Wait briefly for the slow stub to enter, then overlap status + drop-off + disconnect.
+            let enteredLog = root.appendingPathComponent("stub-entered.log")
+            _ = waitFor(3) {
+                ((try? String(contentsOf: enteredLog, encoding: .utf8)) ?? "").contains("slow")
+            }
+            let t0 = Date()
+            let st = status(session)
+            let statusElapsed = Date().timeIntervalSince(t0)
+            check(st >= 0 && statusElapsed < 1.0, "C-01 slow-stub status responsive (\(String(format: "%.3f", statusElapsed))s)")
+            let d0 = Date()
+            check(disconnect(session), "C-01 slow-stub disconnect replied")
+            let cleared = waitFor(5) { !NetworkGuard.shared.isHoldingLocked }
+            let dElapsed = Date().timeIntervalSince(d0)
+            check(cleared && dElapsed < 5.0, "C-01 slow-stub disconnect restored direct within 5s (\(String(format: "%.3f", dElapsed))s)")
+            _ = connectDone.wait(timeout: .now() + 5)
+
         case "recover-after-crash":
             // C-03: fresh helper startup after SIGKILL mid-command.
             let guardFile = supportDir.appendingPathComponent("guard.json")
