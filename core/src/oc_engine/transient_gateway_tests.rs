@@ -684,3 +684,124 @@ exit 1
     assert_eq!(h.pf_flushes(), 0, "drop protection must never flush");
     h.stop_and_cleanup();
 }
+
+/// 11. After the 10-minute password cooldown elapses (shortened in test), one
+/// more password probe is allowed while keeping old SESSION1 intact in between,
+/// and manual disconnect still works anytime; if a password probe rang the
+/// phone, it NEVER rings the phone a second time even after cooldown.
+#[test]
+fn persistent_503_cooldown_allows_bounded_reprobe_but_never_repeats_phone_approval() {
+    // Part A: login endpoint returns immediate 503 (no phone ring); once cooldown
+    // elapses and attempt cap is hit again, a second bounded password probe runs,
+    // all intermediate attempts reuse SESSION1, and manual disconnect works anytime.
+    let script_a = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+echo '< Retry-After: 1'
+if [ "$fed" = "password" ]; then
+    echo 'Got HTTP response: HTTP/1.1 503 Service Unavailable' >&2
+else
+    echo 'VPN service unavailable; reason: <unknown>' >&2
+fi
+exit 1
+"#;
+    let ha = ProbeHarness::new("503-cooldown-reprobe", script_a, |c| {
+        c.test_transient_max_attempts = Some(3);
+        c.test_transient_password_cooldown = Some(Duration::from_millis(180));
+        c.test_retry_after_cap = Some(0.05);
+    });
+    ha.seed_session("SESSION1");
+    ha.arm_login_hold();
+    ha.engine.start();
+    assert!(
+        wait_for(WAIT, || ha.starts().iter().filter(|s| s.starts_with("password ")).count() >= 2),
+        "expected second password probe after cooldown; starts={:?}",
+        ha.starts()
+    );
+    let starts_a = ha.starts();
+    let pw_a: Vec<usize> = starts_a
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.starts_with("password ").then_some(i))
+        .collect();
+    assert_eq!(pw_a[0], 3, "first password probe at cap=3: {starts_a:?}");
+    assert!(
+        pw_a[1] >= pw_a[0] + 4,
+        "between two password probes, at least 3 cookie retries + cooldown must elapse: {starts_a:?}"
+    );
+    assert!(
+        starts_a[pw_a[0] + 1..pw_a[1]].iter().all(|s| s == "cookie SESSION1"),
+        "retries between password probes must reuse old SESSION1: {starts_a:?}"
+    );
+    assert!(ha.saw_detail(LOGIN_SERVER_UNAVAILABLE));
+    assert_eq!(ha.pf_flushes(), 0);
+    let stop_t0 = Instant::now();
+    ha.engine.stop(false, true);
+    assert!(ha.stopped.recv_timeout(Duration::from_secs(3)).is_ok());
+    assert!(stop_t0.elapsed() < Duration::from_secs(3));
+    assert!(!ha.guard.is_holding_locked());
+    drop(ha.engine);
+    let _ = std::fs::remove_dir_all(&ha.dir);
+
+    // Part B: password probe triggers phone confirmation (state 3) and THEN
+    // fails with 503 without issuing a new cookie -> MUST NOT ring phone a
+    // second time even after cooldown expires; keeps retrying SESSION1.
+    let script_b = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+if [ "$fed" = "password" ]; then
+    printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$cred"
+    sleep 0.12
+    echo '< Retry-After: 1'
+    echo 'Got HTTP response: HTTP/1.1 503 Service Unavailable' >&2
+    exit 1
+fi
+echo '< Retry-After: 1'
+echo 'VPN service unavailable; reason: <unknown>' >&2
+exit 1
+"#;
+    let hb = ProbeHarness::new("503-no-repeat-phone", script_b, |c| {
+        c.approval_quiet_secs = 0.04;
+        c.test_transient_max_attempts = Some(3);
+        c.test_transient_password_cooldown = Some(Duration::from_millis(50));
+        c.test_retry_after_cap = Some(0.05);
+    });
+    hb.seed_session("SESSION1");
+    hb.arm_login_hold();
+    hb.engine.start();
+    assert!(
+        wait_for(WAIT, || hb.starts().len() >= 11),
+        "expected >=11 attempts; starts={:?}",
+        hb.starts()
+    );
+    let starts_b = hb.starts();
+    let pw_b: Vec<usize> = starts_b
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.starts_with("password ").then_some(i))
+        .collect();
+    assert_eq!(
+        pw_b,
+        vec![3],
+        "once a password probe rang the phone, must NEVER run password/phone again even after cooldown: {starts_b:?}"
+    );
+    assert!(starts_b[4..].iter().all(|s| s == "cookie SESSION1"), "{starts_b:?}");
+    let mut prev_code = -1;
+    let phone_episodes = hb
+        .details
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(code, _)| {
+            let entered = *code == 3 && prev_code != 3;
+            prev_code = *code;
+            entered
+        })
+        .count();
+    assert_eq!(phone_episodes, 1, "phone confirmation must be requested at most once");
+    hb.stop_and_cleanup();
+}

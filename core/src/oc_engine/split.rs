@@ -903,6 +903,10 @@ impl Shared {
                 c.connect_hook_timeouts = 0;
                 c.router_lost = false;
                 c.cookie_fallback_used = false;
+                c.force_password_once = false;
+                c.transient_password_in_flight = false;
+                c.captured_cookie_in_attempt = false;
+                c.transient_password_attempted_at = None;
                 c.silent_since = None;
                 c.transient_since = None;
                 c.transient_attempts = 0;

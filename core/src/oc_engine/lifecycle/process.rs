@@ -189,6 +189,7 @@ impl Shared {
         c.transport_error = None;
         c.gateway_reply = hand_back::GatewayReply::None;
         c.gateway_retry_after = None;
+        c.captured_cookie_in_attempt = false;
         c.gave_back_in_login = false;
         c.tunnel_dns.clear();
         c.cstp_dns = Default::default();
@@ -200,7 +201,12 @@ impl Shared {
         if c.in_drop_episode {
             c.episode_retries += 1;
         }
-        let cookie = cookie_load(&c.config.cookie_store_path, &c.config.server);
+        let force_password = std::mem::take(&mut c.force_password_once);
+        let cookie = if force_password {
+            None
+        } else {
+            cookie_load(&c.config.cookie_store_path, &c.config.server)
+        };
         if let Err(detail) = super::redact::validate_login_inputs(
             &c.config.username,
             &c.config.group,
@@ -563,6 +569,7 @@ impl Shared {
         }
         if let Some(cookie) = capture_cookie(line) {
             cookie_save(&c.config.cookie_store_path, &cookie, &c.config.server);
+            c.captured_cookie_in_attempt = true;
             return;
         }
         if Self::carries_login_input(c, line) {

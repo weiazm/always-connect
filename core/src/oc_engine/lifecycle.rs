@@ -1050,22 +1050,31 @@ impl Shared {
         }
         let mut transient_unavailable = false;
         let retry_after_delay = c.gateway_retry_after;
+        let was_transient_probe = std::mem::take(&mut c.transient_password_in_flight);
         if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost && !connect_hook_timed_out {
             match c.evaluate_cookie_failure() {
                 hand_back::CookieOutcome::DropForRelogin { server_unavailable } => {
-                    // Explicit 401/403, silent timeout, or first transient cap:
-                    // drop cookie and fall back to password once (§125.1, §151).
+                    // Explicit 401/403 or silent timeout: invalidate session.json
+                    // now and fall back to password once (§125.1).
+                    // Transient server-unavailable cap (§151, review-a #1): keep
+                    // old session.json intact on disk until a fresh cookie is
+                    // actually saved, and try password once via `force_password_once`.
                     if server_unavailable {
                         c.last_error = Some(LOGIN_SERVER_UNAVAILABLE.to_owned());
                         self.report(c, LOGIN_SERVER_UNAVAILABLE);
-                    }
-                    if !c.cookie_fallback_used {
-                        let _ = std::fs::remove_file(&c.config.cookie_store_path);
-                        c.cookie_fallback_used = true;
-                        self.spawn_next(c);
-                        return;
-                    }
-                    if !server_unavailable {
+                        if !c.cookie_fallback_used {
+                            c.force_password_once = true;
+                            c.transient_password_in_flight = true;
+                            self.spawn_next(c);
+                            return;
+                        }
+                    } else {
+                        if !c.cookie_fallback_used {
+                            let _ = std::fs::remove_file(&c.config.cookie_store_path);
+                            c.cookie_fallback_used = true;
+                            self.spawn_next(c);
+                            return;
+                        }
                         let _ = std::fs::remove_file(&c.config.cookie_store_path);
                     }
                 }
@@ -1074,10 +1083,26 @@ impl Shared {
                 }
                 hand_back::CookieOutcome::KeepSilent => {}
             }
-        } else if !c.hook_fired && !gate_lost && !connect_hook_timed_out
-            && c.gateway_reply == hand_back::GatewayReply::Transient
-        {
-            transient_unavailable = true;
+        } else if !c.hook_fired && !gate_lost && !connect_hook_timed_out {
+            if was_transient_probe {
+                if c.captured_cookie_in_attempt || c.approval_waited {
+                    // Either auth succeeded and atomically replaced session.json
+                    // with a new cookie, or phone approval was already triggered:
+                    // never prompt for password/phone a second time in this episode.
+                    c.cookie_fallback_used = true;
+                } else {
+                    // Login endpoint itself failed before issuing a new session or
+                    // ringing the phone: old session.json is still on disk, so
+                    // resume cookie retries under backoff and cap password probes
+                    // to at most once every 10 minutes.
+                    c.transient_password_attempted_at = Some(Instant::now());
+                    c.transient_attempts = 0;
+                    c.transient_since = None;
+                }
+            }
+            if c.gateway_reply == hand_back::GatewayReply::Transient {
+                transient_unavailable = true;
+            }
         }
         c.tunnel_if = None;
         self.update_forwarder(c);
