@@ -116,6 +116,7 @@ final class HelperClient {
     var state: State = .disconnected
     var detail: String = ""
     var networkHeld: Bool = false
+    var protectsDrops: Bool { ProfileStore.loadAppSettings().isDropProtectionOn }
     var endingApp: Bool = false
     var resettingNetwork: Bool = false
     var preparingEngine: Bool = false
@@ -124,9 +125,6 @@ final class HelperClient {
     var protectedLoginRetryPending: Bool = false
     var loginProtectionNotice: String?
     var helperIgnoresDropSetting: Bool = false
-    var protectsDrops: Bool {
-        ProfileStore.loadAppSettings().isDropProtectionOn || helperIgnoresDropSetting
-    }
     var egressSavePending: Bool = false
     var restartSessionGeneration: UInt64 = 0
 
