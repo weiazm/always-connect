@@ -465,6 +465,8 @@ def own_tun_exercise(id, scratch, proxy:)
           end
           check(proxy_utun_during == proxy_utun_before,
                 "Proxy utun changed across proxy->tunnel handoff (#{proxy_utun_before} -> #{proxy_utun_during})")
+          body2, _, st2 = proxy_curl(scratch)
+          check(st2.success? && body2.strip == PROXY_ORIGIN, 'Proxy HTTPS failed after handoff into tunnel')
           observed[:phase] = 'protected-reconnect'
           cli('drop-protection', 'on')
           check(proxy_checkup.dig('protection.rules', 'passed') == true, 'Protection was not active before injection')

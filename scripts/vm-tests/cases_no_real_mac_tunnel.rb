@@ -24,7 +24,7 @@ def case_egr_19(scratch)
     case_dir = lifecycle_case_dir('EGR-19')
     File.write(File.join(case_dir, 'egress-ready'), "ready\n")
     wait_until(30, 'Host did not confirm gate kill') { File.file?(File.join(case_dir, 'gate-killed')) }
-    anchor = protection_anchor(session.id, 'after-gate-kill')
+    anchor = protection_anchor(session.id, 'after-1')
     check(anchor.fetch('rules').positive?, 'PF anchor cleared unexpectedly after killing gate')
 
     # Turning off drop protection must cleanly deactivate tunnel egress protection.

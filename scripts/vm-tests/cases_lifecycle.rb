@@ -103,11 +103,6 @@ end
 
 def lifecycle_fixture_https(scratch, host, address)
   body, _, status = proxy_curl(scratch, '--ipv4', '--resolve', "#{host}:443:#{address}", host: host)
-  if !status.success? && status.exitstatus == 35
-    # Brief retry if the newly started proxy/fixture closes the very first TLS handshake.
-    sleep 0.6
-    body, _, status = proxy_curl(scratch, '--ipv4', '--resolve', "#{host}:443:#{address}", host: host)
-  end
   check(status.success? && body.strip == PROXY_ORIGIN, "The HTTPS fixture did not answer (curl #{status.exitstatus})")
   status.exitstatus
 end
@@ -276,7 +271,21 @@ def case_rcv_01(scratch)
       lifecycle_mark(id, 'route-observation.json',
                      left.merge(curl_exit: stale.exitstatus, curl_signal: stale.termsig, curl_error: safe_error(stderr)))
       check(left.values.all? { |value| [false, 0].include?(value) }, 'The old synthetic address still used the proxy')
-      { before: before, recovered: recovered, old_proxy_https_exit: stale.exitstatus }.merge(left)
+      # Folded from RCV-03: running recover again when already clean must be idempotent
+      # and preserve both App settings and guest network configuration.
+      idle_before = lifecycle_status
+      idle_snapshot = cli_case_snapshot(scratch, 'before-idle-recover')
+      lifecycle_mark(id, 'idle-recover-ready')
+      lifecycle_wait(id, 'idle-recover', 30)
+      cli('recover')
+      idle_after = lifecycle_status
+      idle_after_snapshot = cli_case_snapshot(scratch, 'after-idle-recover')
+      lifecycle_mark(id, 'idle-recovered')
+      lifecycle_wait(id, 'idle-network-observed', 30)
+      check(idle_after == idle_before, "Idle Recover changed CLI status (#{idle_before} -> #{idle_after})")
+      check(File.read(idle_after_snapshot) == File.read(idle_snapshot), 'Idle Recover altered saved settings')
+      { before: before, recovered: recovered, old_proxy_https_exit: stale.exitstatus,
+        idle_recover_idempotent: true }.merge(left)
     end
   end
 end

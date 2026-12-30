@@ -632,7 +632,31 @@ def _recover_case(guest, output, case_id, *, verify_proxy):
                 (output / "panel-observation.json").write_text(json.dumps(last_rows, ensure_ascii=False) + "\n")
                 raise
             (output / "panel-verified").touch()
-            return {**_guest_result(output), **captions, "console_authorization_observed": True}
+            idle_network_changes = None
+            if case_id == "RCV-01":
+                # Folded from RCV-03: verify a second recover on an already-clean
+                # guest leaves routes, DNS, firewall rules, and journals unchanged.
+                _await_file(output, "idle-recover-ready", 25)
+                idle_before = _idle_recovery_network(guest)
+                _require_idle_recovery_network(guest, idle_before, after_reset=True)
+                (output / "idle-recover").touch()
+
+                def idle_approved():
+                    if (output / "idle-recovered").is_file() or (output / "exit-code").is_file():
+                        raise RuntimeError("Idle Recover completed without console authorization")
+                    return guest.approve_helper_prompt()
+
+                host.await_condition(35, "The idle Recover authorization dialog was not approved", idle_approved)
+                _await_file(output, "idle-recovered", 35)
+                idle_after = _idle_recovery_network(guest)
+                idle_network_changes = sorted(field for field in idle_before if idle_before[field] != idle_after[field])
+                (output / "idle-network-observed").touch()
+                _require(not idle_network_changes,
+                         f"Idle Recover changed guest network configuration: {idle_network_changes}")
+            result = {**_guest_result(output), **captions, "console_authorization_observed": True}
+            if idle_network_changes is not None:
+                result["idle_network_changes"] = idle_network_changes
+            return result
 
 
 def case_egr_13(guest, output):

@@ -4528,7 +4528,7 @@ harness = "batch"
 entry = "py:no_real_mac_cases:case_egr_19"
 isolation = "shared"
 cuts_network = true
-requires = ["own_cstp"]
+requires = ["own_cstp", "guarded_run"]
 timeout_sec = 260
 steps = [
   "来宾在模拟隧道内开启断线保护与出口保护",

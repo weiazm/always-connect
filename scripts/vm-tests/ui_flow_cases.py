@@ -447,14 +447,8 @@ def case_ui_07(guest, output):
         ui.panel()
         ui.text("Cisco 已连接", read=ui.panel_rows)
         ui.click_in("menu-panel", "恢复网络", bottom=True)
-        try:
-            ui.expect("恢复网络 did not ask first", lambda rows: len(rows) == 2,
-                      read=lambda: ui.labels("恢复网络", ui.window("menu-panel")), seconds=5)
-        except RuntimeError:
-            # Panel height can shift once the network quality card renders; re-click once settled.
-            ui.click_in("menu-panel", "恢复网络", bottom=True)
-            ui.expect("恢复网络 did not ask first", lambda rows: len(rows) == 2,
-                      read=lambda: ui.labels("恢复网络", ui.window("menu-panel")), seconds=6)
+        ui.expect("恢复网络 did not ask first", lambda rows: len(rows) == 2,
+                  read=lambda: ui.labels("恢复网络", ui.window("menu-panel")), seconds=5)
         ui.click_in("menu-panel", "退出", bottom=True)
         ui.text("断开并退出", read=ui.panel_rows)
         fits("two-questions")
