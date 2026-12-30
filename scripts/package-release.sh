@@ -92,30 +92,36 @@ for bundled in app.rglob("*"):
         contents = bundled.read_bytes()
         if any(marker in contents for marker in markers):
             sys.exit(f"Build-machine path found in {bundled.relative_to(app)}; not packaging")
-# Production App, Helper and CLI binaries must never carry test-stub tool hooks
+# Production App, Helper and Gate binaries must never carry test-stub tool hooks
 # (DESIGN §145.2), and the non-root App binary must not reference ALWAYSCONNECT_TEST_ROOT.
-for rel in ("Contents/MacOS/AlwaysConnect", "Contents/Resources/AlwaysConnectHelper", "Contents/Resources/alwaysconnect"):
+for rel in (
+    "Contents/MacOS/AlwaysConnect",
+    "Contents/Library/LaunchDaemons/AlwaysConnectHelper",
+    "Contents/Resources/openconnect/bin/alwaysconnect-gate",
+):
     target = app / rel
-    if target.is_file():
-        raw = target.read_bytes()
-        if b"ac_test_set_tool_root" in raw:
-            sys.exit(f"Test-stub symbol ac_test_set_tool_root found in {rel}; not packaging")
+    if not target.is_file():
+        sys.exit(f"Expected packaged binary missing: {rel}; not packaging")
+    raw = target.read_bytes()
+    if b"ac_test_set_tool_root" in raw:
+        sys.exit(f"Test-stub symbol ac_test_set_tool_root found in {rel}; not packaging")
 app_bin = app / "Contents/MacOS/AlwaysConnect"
-if app_bin.is_file() and b"ALWAYSCONNECT_TEST_ROOT" in app_bin.read_bytes():
+if b"ALWAYSCONNECT_TEST_ROOT" in app_bin.read_bytes():
     sys.exit("ALWAYSCONNECT_TEST_ROOT found in production App binary; not packaging")
 PY
-# Behavioral smoke check on the packaged CLI binary: setting ALWAYSCONNECT_TEST_ROOT
-# with sentinel system-tool stubs must never execute any stub (DESIGN §145.2).
-if [ -x "$APP/Contents/Resources/alwaysconnect" ]; then
+# Behavioral smoke check on the packaged App CLI personality (`AlwaysConnect ctl`):
+# setting ALWAYSCONNECT_TEST_ROOT with sentinel system-tool stubs must never execute any stub (DESIGN §145.2).
+APP_CLI="$APP/Contents/MacOS/AlwaysConnect"
+if [ -x "$APP_CLI" ]; then
     SENTINEL_DIR=$(mktemp -d)
     for t in route scutil ifconfig pfctl netstat; do
         printf '#!/bin/sh\necho invoked > "%s/hit"\nexit 0\n' "$SENTINEL_DIR" > "$SENTINEL_DIR/$t"
         chmod +x "$SENTINEL_DIR/$t"
     done
-    ALWAYSCONNECT_TEST_ROOT="$SENTINEL_DIR" "$APP/Contents/Resources/alwaysconnect" --help >/dev/null 2>&1 || true
+    ALWAYSCONNECT_TEST_ROOT="$SENTINEL_DIR" "$APP_CLI" ctl --help >/dev/null 2>&1 || true
     if [ -e "$SENTINEL_DIR/hit" ]; then
         rm -rf "$SENTINEL_DIR"
-        echo "packaged alwaysconnect binary honored ALWAYSCONNECT_TEST_ROOT; not packaging" >&2
+        echo "packaged AlwaysConnect binary honored ALWAYSCONNECT_TEST_ROOT; not packaging" >&2
         exit 1
     fi
     rm -rf "$SENTINEL_DIR"
