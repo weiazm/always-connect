@@ -596,6 +596,9 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         // A helper upgrade, stale relay or direct XPC caller cannot skip protection.
         // The non-root session harness exercises legacy starts with its private firewall.
         let login = preparedLogin
+        if dropProtection {
+            NetworkGuard.shared.enableDropProtection()
+        }
         if dropProtection && requiresLoginPreparation {
             guard let login, login.target == GatewayAddress(server),
                   relay.map({ login.gateways.contains($0.gatewayIp) }) ?? true else {
@@ -811,7 +814,9 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
             let changed = self.dropProtection != on
             let wasGated = self.dropProtection && self.egress.isActive
             self.dropProtection = on
-            if !on {
+            if on {
+                NetworkGuard.shared.enableDropProtection()
+            } else {
                 if self.pendingLogin != nil {
                     self.pendingLogin = nil
                     NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
@@ -819,18 +824,21 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 self.preparedLogin = nil
                 self.egress.enabled = false
                 self.proxyOnly?.updateEgress(nil)
-                self.reconcileProxyOnly()
                 if wasGated {
-                    // Flush PF before restartForEgressChange pushes .connecting
-                    // so status never reports drop_protection.on=false + holding=true (§141).
+                    // Atomically suppress queued engine PF loads and flush PF
+                    // before restartForEgressChange pushes .connecting (§141, §144.4).
+                    NetworkGuard.shared.disableDropProtectionAndRelease(reason: NetworkGuard.Reason.user)
                     NetworkGuard.shared.supersedeOwnHolders()
-                    NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
+                    self.reconcileProxyOnly()
                     if self.restartForEgressChange() { reply(true); return }
                 }
             }
             if let engine = self.engine {
                 if !on {
-                    NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
+                    // Single-lock suppress + release so queued engine events
+                    // cannot reload PF after drop protection is off (§144.4).
+                    NetworkGuard.shared.disableDropProtectionAndRelease(reason: NetworkGuard.Reason.user)
+                    self.reconcileProxyOnly()
                 }
                 engine.updateDropProtection(on)
             } else if !on {
@@ -841,8 +849,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 if NetworkGuard.shared.isHoldingLocked {
                     CLIOrchestrator.restoreLocalNetworkWithoutEngine(reason: NetworkGuard.Reason.user,
                                                                      proxyOnlyActive: self.proxyOnly != nil)
-                    self.reconcileProxyOnly()
                 }
+                self.reconcileProxyOnly()
             }
             if changed && self.engine == nil { ac_reroute_drop_protection_changed() }
             reply(true)
@@ -1077,6 +1085,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         self.userReleased = false
         self.dropProtection = true
         let firewall = NetworkGuard.shared
+        firewall.enableDropProtection()
         firewall.supersedeOwnHolders()
         return firewall.newOwnHolder()
     }

@@ -821,6 +821,10 @@ pub struct Shared {
     /// Set atomically by Engine::stop so an in-flight network refresh aborts
     /// before touching routes or PF again (§141).
     stopping: AtomicBool,
+    /// Latest requested drop-protection toggle so rapid off->on / on->off->on
+    /// sequences skip stale intermediate events (§144.4).
+    drop_protection_epoch: AtomicU64,
+    drop_protection_desired: AtomicBool,
     manual_flag_path: PathBuf,
     timer_seq: AtomicU64,
     /// The last state and detail handed to the service: an unchanged one is
@@ -855,6 +859,7 @@ impl Engine {
         let protected_sites = egress_active(&config)
             .then(|| Arc::new(config.egress.as_ref().expect("active").protected_sites()));
         let key_permission_waiting = Arc::new(AtomicBool::new(false));
+        let drop_protection_initial = config.drop_protection;
         let shared = Arc::new(Shared {
             core: Mutex::new(Core {
                 respawn_waiting: false,
@@ -972,6 +977,8 @@ impl Engine {
             gate: direct_gate::DirectGate::default(),
             child_pid: Mutex::new(None),
             stopping: AtomicBool::new(false),
+            drop_protection_epoch: AtomicU64::new(0),
+            drop_protection_desired: AtomicBool::new(drop_protection_initial),
             manual_flag_path: support.join("manual-disconnect"),
             timer_seq: AtomicU64::new(0),
             last_report: Mutex::new(None),
@@ -1099,6 +1106,8 @@ impl Engine {
         self.send(Event::DirectDomains(d));
     }
     pub fn update_drop_protection(&self, on: bool) {
+        self.shared.drop_protection_desired.store(on, Ordering::SeqCst);
+        self.shared.drop_protection_epoch.fetch_add(1, Ordering::SeqCst);
         self.send(Event::DropProtection(on));
     }
     pub fn update_allow_networks(&self, n: Vec<String>) {

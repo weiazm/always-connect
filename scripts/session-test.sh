@@ -29,6 +29,7 @@ SCENARIOS=("$@")
     takeover-adopted takeover-replace old-cisco-hold-takeover protection-off-adopted held-allow-update
     status-reads-never-wait-for-slow-pfctl drop-protection-off-flushes-before-egress-restart
     drop-protection-off-mid-load proxy-only-mid-load resolve-gateway-mid-load update-allow-networks-mid-load owner-gone-mid-load
+    drop-off-queued-no-ghost-reload drop-off-then-proxy-only drop-off-crash-restart-clean drop-protection-rapid-toggles
     direct-table direct-before-hold direct-adopt old-record)
 # Each scenario has its own scratch root, stubs and harness process, so
 # they run in parallel (SESSION_JOBS at a time); reports print in order.

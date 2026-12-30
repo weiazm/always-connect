@@ -7964,6 +7964,15 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - 架构门禁与 FFI ABI 检查：`scripts/arch-guard-check.py`、`scripts/arch-guard-check-test.py`、`scripts/ffi-abi-check.py`、`scripts/gateway-resolution-test.sh` 通过。
 - 签名虚拟机回归（发版前必要集）：全部 `DROP-*`、`OWN-TUN-*`、`EGR-*`、`DNS-*`、`IMM-*`、`RCV-*` 与 `CHAOS-01` 六个种子；发版后补跑全量虚拟机回归。
 
+### 144.4 关断线保护持锁抑制在途与排队引擎重装（2026-12-30）
+- **现象与根因**：慢 `pfctl` 重叠矩阵（`queued-reload x drop-off`）在 `22770b6f` 上发现一处 **0.7.34 提交 `1a370500` 引入的退步**（`v0.7.33` 对照实测 PASS 不存在）：连接运行中当引擎正在执行慢 `pfctl` 且 `engine.inbox` 里还有排队的 `AllowNetworks`/换网/`connect` 事件时，`HelperDaemon.setDropProtection(false)` 先调 `NetworkGuard.shared.release(holder: nil)` 释放 PF 并回复 `true`，再把 `Event::DropProtection(false)` 排到 `inbox` 末尾；引擎随后先消费旧事件（此时 `c.config.drop_protection` 仍为 `true`），重新执行 `pfctl -E` 和两段 `-f -` 把刚放开的防火墙再次封上并写回 `guard.json`，直到后面消费到 `Event::DropProtection(false)` 才再卸掉（真实命令速度约 50–600 ms）。该窗口内若用户立刻开启只开代理，`reconcileProxyOnly` 会报「本地网络恢复未确认」且取消重试；若期间服务崩溃重启，`adoptAtStart` 会误接管幽灵写入的 `guard.json`。
+- **修复**：将关闭抑制放入 `NetworkGuard::state` 同一把互斥锁内，消除读状态与装载之间的 TOCTOU：
+  - `NetworkGuard::State` 新增 `suppressed_own_generation: u64` 与两个单锁原语：`disable_drop_protection_and_release`（持锁记录 `suppressed_own_generation = max(..., own_generation)` 并释放 PF、删 `guard.json`）与 `enable_drop_protection`（持锁清零恢复）；
+  - `apply`、`install_login`、`install_and_verify_login`（引擎 `require_login_hold` 使用）、`set_direct_blocked`、`audit_pf`、`allow_login_flow`、`take_over_held_set` 均在同一把 `state` 锁内检查 `is_suppressed`：被抑制的旧 holder 直接跳过装载，不调 `pfctl`、不写 `guard.json`、不返回错误也不触发重试；
+  - 合法装载入口逐一确认无误伤：`adopt_at_start` 仅在启动时运行（`suppressed == 0`）；受保护登录（`startLoginHolder`）与带保护启动（`startEngineNow`）均先恢复允许并递增 `own_generation`；出口保护强制依赖 `dropProtection == true`；`take_over_held_set` 自身按 `drop_protection` 判定释放或接管；
+  - `oc_engine::Shared` 同步记录最新开关代次，快速「开 → 关 → 开」与「关 → 开 → 关」连续切换时跳过被覆盖的中间事件，并在最终为「开」且当前未持锁拦截时重新装载 PF。
+- **验证级别**：Rust 单测（`disable_drop_protection_and_release_suppresses_queued_loads_without_error_and_enable_restores`、`drop_protection_off_mid_queued_loads_never_ghost_reloads_and_rapid_toggles_converge`）与 Swift 整环（`scripts/session-test.sh` `DROP-19`：`drop-off-queued-no-ghost-reload`、`drop-off-then-proxy-only`、`drop-off-crash-restart-clean`、`drop-protection-rapid-toggles`），并经慢 `pfctl` 190 组合矩阵与 100 次连续重跑验证。
+
 ## 一百四十八、网络环境、时间、长跑资源稳定与随机演练重叠模式（2026-12-30）
 
 对应 `spec/test-coverage.md` 丁批（C-08、C-09、C-10 及 `CHAOS-01` 重叠模式；C-14 转由专责线程推进），不依赖真机，全部通过一次性 macOS 来宾、用户态网络与核心整环模拟闭环覆盖，并补齐一处排查中发现的系统 PAC 自动代理提示缺口。
@@ -8005,4 +8014,3 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 - 离线单元测试与整环模拟（已在本机通过）：`scripts/vm-tests/test_chaos_drill.py`（17 项，含重叠规划与 PF 空窗断言）、`scripts/vm-tests/test_env_time_soak.py`（5 项，含 35 秒短有效期证书真实签发与 V8 7 项阈值告警）、`scripts/vm-tests/test_faults_used.py`、`scripts/mock-cstp-gateway-test.py`（14 项，含 `mtu-cap` 与 `session-timeout`）、`scripts/neighbors-test.sh`（11 项，含 PAC 活/死/远端分类）、Rust `env_soak_tests`（`ENV-09` 含 `NetworkGuard` 拦网与解封闭环、`TIME-05` 10 轮暗唤醒闸门与出口保护闭环、`SOAK-03` 300 轮 FD 零泄漏）与 `network_fallback`（墙钟回拨与 10 轮暗唤醒）、`scripts/test-cases-check.py`、`scripts/feature-coverage-check-test.sh`、`scripts/arch-guard-check.py`。
 - 签名来宾实测（`ENV-01`–`ENV-08`、`TIME-01`–`TIME-04`、`SOAK-01`、`CHAOS-01 --chaos-overlap`）：待 0.7.36 虚拟机批次空闲后执行并回写结果。
-

@@ -1348,6 +1348,86 @@ struct SessionHarness {
             check(relaunches() == 1, "ownerGone during mid-load must relaunch App (relaunches=\(relaunches()))")
             unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD")
             NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
+        case "drop-off-queued-no-ghost-reload", "drop-off-then-proxy-only", "drop-off-crash-restart-clean", "drop-protection-rapid-toggles":
+            // §144.4: turning drop protection off while the engine is in a slow pfctl
+            // load with queued AllowNetworks events must never ghost-reload PF, never
+            // leave guard.json for crash-restart adoption, never block an immediate
+            // proxy-only start, and rapid off->on->off / on->off->on must converge.
+            check(sync { session.setDirectRuleText("full:direct.example\ndirectnet:203.0.113.0/24", withReply: $0) } == true, "split rules set")
+            check(sync { session.updateAllowNetworks(["192.168.0.0/16", "198.51.100.9/32"], withReply: $0) } == true, "initial allowlist set")
+            check(connect(session) == true && waitFor(10) { status(session) == 4 && NetworkGuard.shared.isHoldingLocked }, "connected with PF held")
+            setenv("FAKE_PFCTL_SLEEP_ON_LOAD", "0.35", 1)
+            defer { unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD") }
+            check(sync { session.updateAllowNetworks(["192.168.10.0/24", "198.51.100.9/32"], withReply: $0) } == true, "queued reload 1")
+            check(sync { session.updateAllowNetworks(["192.168.20.0/24", "198.51.100.9/32"], withReply: $0) } == true, "queued reload 2")
+            usleep(120_000)
+            if scenario == "drop-protection-rapid-toggles" {
+                // Case A: on -> off -> on while queued loads are running.
+                check(sync { session.setDropProtection(false, withReply: $0) } == true, "on->off->on: off replied")
+                check(sync { session.setDropProtection(true, withReply: $0) } == true, "on->off->on: on replied")
+                unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD")
+                check(waitFor(5) { NetworkGuard.shared.isHoldingLocked }, "on->off->on: PF hold re-established")
+                let loadedOn = (try? String(contentsOf: root.appendingPathComponent("current.rules"), encoding: .utf8)) ?? ""
+                check(loadedOn.contains("block drop out quick all"), "on->off->on: blocking rule present")
+                // Case B: off -> on -> off with queued reload in flight.
+                setenv("FAKE_PFCTL_SLEEP_ON_LOAD", "0.3", 1)
+                check(sync { session.updateAllowNetworks(["192.168.30.0/24", "198.51.100.9/32"], withReply: $0) } == true, "off->on->off: queued reload 1")
+                check(sync { session.updateAllowNetworks(["192.168.40.0/24", "198.51.100.9/32"], withReply: $0) } == true, "off->on->off: queued reload 2")
+                usleep(100_000)
+                let toggleStart = Date()
+                check(sync { session.setDropProtection(false, withReply: $0) } == true, "off->on->off: first off replied")
+                check(sync { session.setDropProtection(true, withReply: $0) } == true, "off->on->off: mid on replied")
+                check(sync { session.setDropProtection(false, withReply: $0) } == true, "off->on->off: final off replied")
+                unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD")
+                let flushIndex = pfLog().lastIndex { $0.contains("-F rules") } ?? -1
+                usleep(600_000)
+                let elapsed = Date().timeIntervalSince(toggleStart)
+                check(!NetworkGuard.shared.isHoldingLocked && elapsed < 5.0,
+                      "off->on->off: direct restored within 5s (\(String(format: "%.3f", elapsed))s)")
+                let afterFinalFlush = flushIndex >= 0 ? Array(pfLog()[(flushIndex + 1)...]) : []
+                let ghost = afterFinalFlush.filter { $0.contains(" -f ") || $0 == "-E" }
+                check(ghost.isEmpty, "off->on->off: no ghost PF reload after final off (found \(ghost))")
+                check(disconnect(session), "disconnect replied")
+                assertReleased(scenario)
+            } else {
+                let dropStart = Date()
+                let readStarted = Date()
+                let stCode: Int? = sync { reply in session.getStatus { code, _ in reply(code) } }
+                let readElapsed = Date().timeIntervalSince(readStarted)
+                check(stCode != nil && readElapsed < 1.0, "status responsive under slow pfctl (\(String(format: "%.3f", readElapsed))s)")
+                check(sync { session.setDropProtection(false, withReply: $0) } == true, "setDropProtection(false) replied")
+                unsetenv("FAKE_PFCTL_SLEEP_ON_LOAD")
+                let flushIndex = pfLog().lastIndex { $0.contains("-F rules") } ?? -1
+                // Let queued engine events fully drain.
+                usleep(700_000)
+                let dropElapsed = Date().timeIntervalSince(dropStart)
+                check(!NetworkGuard.shared.isHoldingLocked && !CLIOrchestrator.localNetworkHeldLocked() && dropElapsed < 5.0,
+                      "direct network stays clear within 5s (\(String(format: "%.3f", dropElapsed))s)")
+                let afterFlush = flushIndex >= 0 ? Array(pfLog()[(flushIndex + 1)...]) : []
+                let ghost = afterFlush.filter { $0.contains(" -f ") || $0 == "-E" }
+                check(ghost.isEmpty, "no ghost PF reload after drop-protection off (found \(ghost))")
+                check(!FileManager.default.fileExists(atPath: guardFile.path), "guard.json not recreated by queued events")
+                if scenario == "drop-off-then-proxy-only" {
+                    // Disconnect and immediately enable proxy-only: must never fail with "恢复网络".
+                    check(disconnect(session), "disconnect after drop-off replied")
+                    check(waitFor(5) { status(session) == 0 }, "disconnected")
+                    let proxyRes: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, err in reply((ok, err)) } }
+                    check(proxyRes?.0 == true && proxyRes?.1.contains("恢复网络") != true,
+                          "proxy-only starts cleanly right after drop-off (got \(String(describing: proxyRes)))")
+                    _ = sync { reply in session.setProxyOnly(false) { ok, _ in reply(ok) } }
+                } else if scenario == "drop-off-crash-restart-clean" {
+                    // Simulate helper crash + restart adoption while no hold exists:
+                    // must stay unblocked (no ghost guard.json adopted).
+                    NetworkGuard.shared.adoptAtStart()
+                    let loadedAfterAdopt = (try? String(contentsOf: root.appendingPathComponent("current.rules"), encoding: .utf8)) ?? ""
+                    check(!NetworkGuard.shared.isHoldingLocked && !loadedAfterAdopt.contains("block drop out quick all"),
+                          "restart adoptAtStart after drop-off must not block network")
+                    check(disconnect(session), "disconnect replied")
+                } else {
+                    check(disconnect(session), "disconnect replied")
+                }
+                assertReleased(scenario)
+            }
         default:
             print("unknown scenario \(scenario)")
             failures += 1

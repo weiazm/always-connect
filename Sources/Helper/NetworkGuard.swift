@@ -123,6 +123,16 @@ final class NetworkGuard {
     /// Let go of `holder`'s set; nil = whatever is held.
     func release(holder: String?, reason: String) { ac_guard_release(holder, reason) }
 
+    /// Atomically suppress PF loads for current own holders and release any
+    /// active hold under the same state lock (DESIGN §144.4).
+    @discardableResult
+    func disableDropProtectionAndRelease(reason: String) -> Bool {
+        ac_guard_disable_drop_protection_and_release(reason)
+    }
+
+    /// Re-allow PF loads for active own holders under the state lock (DESIGN §144.4).
+    func enableDropProtection() { ac_guard_enable_drop_protection() }
+
     /// Non-blocking snapshot for read-only status XPC only (DESIGN §141, §144).
     var isBlockingOwnSnapshot: Bool { ac_guard_is_blocking_own_snapshot() }
 
@@ -283,6 +293,8 @@ private func ac_guard_apply_c32(_ holder: UnsafePointer<CChar>, _ connected: UIn
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 func ac_guard_apply(_ holder: UnsafePointer<CChar>, _ connected: Bool, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? { ac_guard_apply_c32(holder, connected ? 1 : 0, inputs) }
 @_silgen_name("ac_guard_release") func ac_guard_release(_ holder: UnsafePointer<CChar>?, _ reason: UnsafePointer<CChar>)
+@_silgen_name("ac_guard_disable_drop_protection_and_release") func ac_guard_disable_drop_protection_and_release(_ reason: UnsafePointer<CChar>) -> Bool
+@_silgen_name("ac_guard_enable_drop_protection") func ac_guard_enable_drop_protection()
 @_silgen_name("ac_guard_is_holding_locked") func ac_guard_is_holding_locked() -> Bool
 @_silgen_name("ac_guard_is_blocking_own_snapshot") func ac_guard_is_blocking_own_snapshot() -> Bool
 @_silgen_name("ac_guard_held_locked") func ac_guard_held_locked() -> UnsafeMutablePointer<CChar>?
