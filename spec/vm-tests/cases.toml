@@ -9173,6 +9173,34 @@ expect = [
 refs = ["DESIGN §146.3"]
 
 [[case]]
+id = "MIG-05"
+feature = "app-update"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "update-geo"
+isolation = "fresh-base"
+cuts_network = true
+requires = ["console", "own_cstp"]
+entry = "py:service_cases:case_mig_05"
+timeout_sec = 480
+harness = "batch"
+title = "连着 VPN 且开着断线保护与出口保护从 v0.7.33 换新 App（先不更新后台服务），验证掉线、断开、恢复网络与更新后自动接上"
+actions = ["app.update.install", "helper.install", "disconnect", "recover"]
+steps = [
+  "全新来宾安装 v0.7.33 及配套后台服务，配置自建隧道、断线保护与出口保护并连上 VPN",
+  "保持 v0.7.33 后台服务与活隧道不断，替换 AlwaysConnect.app 为候选版并取消首次自动更新后台服务弹窗",
+  "在新 App 配旧 v0.7.33 后台服务状态下依次验证：活隧道与隧道 DNS 未被破坏、主动掉线时断线保护持锁封网且状态如实显示、手动断开恢复直连、执行恢复网络保持直连",
+  "随后重新打开候选版 App 同意更新后台服务，验证后台服务换版为候选版且自动重新连上 VPN、断线保护与出口保护恢复生效",
+]
+expect = [
+  "换新 App 但未更新后台服务期间，不误接管或破坏已连接的隧道与隧道 DNS（R2-10B/C），掉线时 drop_protection.holding 如实回落 getNetworkHeld 为 true 且外网探测被拦（R2-10A）",
+  "混用期手动断开与恢复网络均干净恢复直连不困住用户；更新后台服务后 helper.matches_bundle 为 true、服务 PID 切换且自动连回 VPN 并恢复断线保护与出口保护",
+]
+refs = ["DESIGN §155"]
+notes = "第二轮用户操作路径对照审查（v0.7.33 → v0.7.36）新增的真实升级混用期虚拟机回归用例，覆盖 R2-10A/B/C。"
+
+[[case]]
 id = "EDGE-01"
 feature = "own-connection"
 type = "edge"
