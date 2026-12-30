@@ -62,6 +62,7 @@
 | `SIM-03` | 旧连接清理失败兜底 | 本地 & macOS CI | 模拟旧连接逐条/整表清理失败与异常内核表返回，验证登录不卡死且断线保护全程不撤（补齐 `DROP-04` 边界） |
 | `SIM-04` | 睡眠 / 暗唤醒 / 时钟跳变 | 本地 & macOS CI | 通过产品同一唤醒入口（`ac_oc_woke` + 含睡眠时钟 + `DropHistory`）验证登录期睡眠超时、退避期唤醒立即重连、多次暗唤醒折叠、时钟回拨与时区变化（补齐 `SLP-03`、`I57`、`D8`） |
 | `SIM-05` | Wi-Fi 接口层替身 | 本地 & macOS CI | 在系统接口层替换 Wi-Fi SSID、定位权限拒绝、网卡介质类型，验证按需连接 SSID 条件、拒绝定位不弹窗且其他条件照常、网络卡 Wi-Fi/有线标识切换（补齐 `I35`、`NQ-02`、`L88`） |
+| `SIM-06` | Hysteria2 带宽参数与 SOCKS5 UDP | 本地 & macOS CI | 校验 `split_proxy::managed::tests` 生成 `up_mbps`/`down_mbps`（Brutal/BBR）配置，并经真实 Dante `socks5-interop-test.sh` 验证 TCP 与 UDP ASSOCIATE 互操作（补齐 `L4`、`L23`） |
 | `HWR-01` | GitHub `macos-15` (ARM64) 实装闭环 | GitHub Actions（`macos-15-e2e`） | 现生成现销毁临时自签证书打包、实装 App 与后台服务（真实 LaunchDaemon）、验证同证书校验与降权代理、连模拟 CSTP 网关建真实隧道、带独立超时自动恢复兜底验证 `pf` 锚点装载/拦截/恢复、干净卸载 |
 | `HWR-02` | GitHub `macos-15-intel` (x86_64) 实装闭环 | GitHub Actions（`macos-15-intel-e2e`） | 同 `HWR-01` 在真实 Intel macOS 15 上跑全套 x86_64 实装、自包含 openconnect（GnuTLS+DTLS）、`alwaysconnect-proxy` x86_64、保护与卸载，覆盖 `N1`～`N6` 与 `C-14` |
 | `HWR-03` | GitHub `macos-26` (ARM64) 实装闭环 | GitHub Actions（`macos-26-e2e`） | 同 `HWR-01` 在真实 macOS 26 上跑全套实装与卸载，覆盖 `C-14` |

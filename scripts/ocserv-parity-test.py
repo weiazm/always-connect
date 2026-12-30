@@ -218,9 +218,10 @@ def inspect_target(name, openconnect, url, ca, user, password, work_dir):
     if not good["cookie"]:
         raise RuntimeError(f"{name}: failed to obtain cookie (rc={good['rc']}):\n{good['stderr'][-1200:]}")
 
-    # Helper script for --script-tun: sleeps until openconnect terminates it.
+    # Helper script for --script-tun: drain stdin until EOF and close stdout/stderr
+    # so parent proc.communicate() returns immediately when openconnect exits.
     tun_script = work_dir / f"tun-{name}.sh"
-    tun_script.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+    tun_script.write_text("#!/bin/sh\nexec >/dev/null 2>&1\nexec cat >/dev/null\n", encoding="utf-8")
     tun_script.chmod(0o755)
 
     # 3. Bogus cookie CONNECT must be rejected cleanly (no keep-alive hang).
@@ -275,7 +276,7 @@ def inspect_target(name, openconnect, url, ca, user, password, work_dir):
 
 def check_mock_extended_behaviors(openconnect, url, ca, control, user, password, work_dir):
     tun_script = work_dir / "tun-mock-ext.sh"
-    tun_script.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+    tun_script.write_text("#!/bin/sh\nexec >/dev/null 2>&1\nexec cat >/dev/null\n", encoding="utf-8")
     tun_script.chmod(0o755)
 
     # A. Server-initiated disconnect with reason text (DESIGN §136.4).

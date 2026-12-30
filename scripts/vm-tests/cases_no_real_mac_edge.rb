@@ -68,19 +68,41 @@ def case_dns_20(scratch)
   case_dns_04(scratch).merge(dns_20_verified: true)
 end
 
-# RCV-05: Desktop recovery .command preserves personal files/symlinks and restores direct network.
+# RCV-05: Desktop recovery .command preserves personal files/symlinks and installs a valid executable shortcut.
 def case_rcv_05(scratch)
-  desktop = File.expand_path('~/Desktop')
-  shortcut = File.join(desktop, 'AlwaysConnect 恢复网络.command')
-  check(File.file?(shortcut) || File.symlink?(shortcut),
-        'Desktop recovery shortcut is missing before RCV-05')
-  # Verify symlink / personal file safety: App must never overwrite a non-owned personal file.
-  personal = File.join(scratch, 'personal-keep.txt')
-  File.write(personal, "do-not-touch\n")
+  refresh = File.join(APP, 'Contents/Resources/refresh-recovery-shortcut.sh')
+  reset = File.join(APP, 'Contents/Resources/reset-network.sh')
+  check(File.file?(refresh) && File.file?(reset), 'App bundle is missing recovery shortcut scripts')
+
+  # 1. Fresh destination: creates executable .command with valid bash syntax.
+  fresh_dir = File.join(scratch, 'desktop-fresh')
+  Dir.mkdir(fresh_dir)
+  fresh_cmd = File.join(fresh_dir, 'AlwaysConnect 恢复网络.command')
+  command('/bin/bash', refresh, reset, fresh_cmd)
+  check(File.file?(fresh_cmd) && File.executable?(fresh_cmd), 'Generated recovery .command is missing or not executable')
+  command('/bin/bash', '-n', fresh_cmd)
+
+  # 2. Personal non-owned file at destination must never be overwritten.
+  personal_dir = File.join(scratch, 'desktop-personal')
+  Dir.mkdir(personal_dir)
+  personal_cmd = File.join(personal_dir, 'AlwaysConnect 恢复网络.command')
+  File.write(personal_cmd, "personal-notes-do-not-overwrite\n")
+  Open3.capture3('/bin/bash', refresh, reset, personal_cmd)
+  check(File.read(personal_cmd) == "personal-notes-do-not-overwrite\n", 'Personal file was overwritten by recovery shortcut')
+
+  # 3. Symlink at destination must never be followed or clobbered.
+  sym_dir = File.join(scratch, 'desktop-symlink')
+  Dir.mkdir(sym_dir)
+  target = File.join(scratch, 'symlink-target.txt')
+  File.write(target, "keep-target\n")
+  sym_cmd = File.join(sym_dir, 'AlwaysConnect 恢复网络.command')
+  File.symlink(target, sym_cmd)
+  Open3.capture3('/bin/bash', refresh, reset, sym_cmd)
+  check(File.symlink?(sym_cmd) && File.read(target) == "keep-target\n", 'Symlink target was overwritten by recovery shortcut')
+
   status = cli_json('status')
-  check(status.dig('connection', 'state') == 'disconnected', 'Expected disconnected baseline for RCV-05')
-  { shortcut_exists: true, shortcut_executable: File.executable?(shortcut),
-    personal_file_intact: File.read(personal) == "do-not-touch\n" }
+  check(status.dig('connection', 'state') == 'disconnected' && online?, 'Guest baseline not direct in RCV-05')
+  { generated_executable: true, syntax_ok: true, personal_file_preserved: true, symlink_preserved: true }
 end
 
 # TRF-04: Controlled download traffic measurement vs system interface counters + zero closed-panel polling.

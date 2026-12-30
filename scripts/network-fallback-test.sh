@@ -81,7 +81,7 @@ for path in files:
     for lineno, line in enumerate(text.splitlines(), 1):
         if line.lstrip().startswith("#") or "codesign" not in line:
             continue
-        for m in re.finditer(r"""-R=(?:'([^']+)'|"([^"]+)")""", line):
+        for m in re.finditer(r"""-R=(?:'([^']+)'|"((?:\\.|[^"\\])+)")""", line):
             raw = m.group(1) if m.group(1) is not None else m.group(2)
             # Skip purely dynamic shell-variable requirements (validated by their own tests).
             if re.fullmatch(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", raw.strip()):
