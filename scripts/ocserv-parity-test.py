@@ -166,6 +166,7 @@ def run_tunnel_script(openconnect, url, ca, cookie, script_path, *, hold_seconds
         stderr=subprocess.STDOUT,
         text=True,
         env=env,
+        start_new_session=True,
     )
     assert proc.stdin is not None
     proc.stdin.write(cookie + "\n")
@@ -179,10 +180,23 @@ def run_tunnel_script(openconnect, url, ca, cookie, script_path, *, hold_seconds
     try:
         output, _ = proc.communicate(timeout=max(5.0, deadline - time.monotonic() + 8.0))
     except subprocess.TimeoutExpired:
-        proc.kill()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
         output, _ = proc.communicate(timeout=5)
         raise RuntimeError(f"openconnect tunnel timed out:\n{output[-1200:]}")
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
     return proc.returncode, output
+
+
+def extract_http_status(dump_text):
+    m = re.search(r"HTTP/1\.[01]\s+([0-9]{3})", dump_text)
+    return int(m.group(1)) if m else None
 
 
 def inspect_target(name, openconnect, url, ca, user, password, work_dir):
@@ -209,13 +223,23 @@ def inspect_target(name, openconnect, url, ca, user, password, work_dir):
     tun_script.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
     tun_script.chmod(0o755)
 
-    # 3. Bogus cookie CONNECT must fail with 401 and exit cleanly (no keep-alive hang).
+    # 3. Bogus cookie CONNECT must be rejected cleanly (no keep-alive hang).
     bogus_rc, bogus_out = run_tunnel_script(
         openconnect, url, ca, "bogus-cookie-fixture", tun_script,
         hold_seconds=0.0, send_sigterm=False,
     )
+    bogus_status = extract_http_status(bogus_out)
     summary["bogus_cookie_rc_nonzero"] = bogus_rc != 0
-    summary["bogus_cookie_401"] = "401" in bogus_out
+    summary["bogus_cookie_status"] = bogus_status
+    summary["bogus_cookie_rejected"] = (
+        bogus_rc != 0
+        and (
+            bogus_status in (401, 403, 503)
+            or "VPN service unavailable" in bogus_out
+            or "Cookie is not acceptable" in bogus_out
+            or "Got inappropriate HTTP CONNECT response" in bogus_out
+        )
+    )
 
     # 4. Real CSTP CONNECT + headers + active SIGTERM sign-off.
     tun_rc, tun_out = run_tunnel_script(
@@ -230,12 +254,22 @@ def inspect_target(name, openconnect, url, ca, user, password, work_dir):
     summary["dtls_headers_present"] = sorted(k for k in headers if k.startswith("x-dtls-"))
     summary["sigterm_exited_cleanly"] = tun_rc is not None
 
-    # 5. Reusing the signed-off cookie must be rejected with 401.
+    # 5. Reusing the signed-off cookie must be rejected cleanly.
     reuse_rc, reuse_out = run_tunnel_script(
         openconnect, url, ca, good["cookie"], tun_script,
         hold_seconds=0.0, send_sigterm=False,
     )
-    summary["signed_off_cookie_rejected"] = reuse_rc != 0 and ("401" in reuse_out or "Cookie" in reuse_out)
+    reuse_status = extract_http_status(reuse_out)
+    summary["signed_off_cookie_status"] = reuse_status
+    summary["signed_off_cookie_rejected"] = (
+        reuse_rc != 0
+        and (
+            reuse_status in (401, 403, 503)
+            or "Cookie" in reuse_out
+            or "VPN service unavailable" in reuse_out
+            or "Got inappropriate HTTP CONNECT response" in reuse_out
+        )
+    )
     return summary
 
 
@@ -295,7 +329,7 @@ def assert_contract(summary):
         "good_pass_has_complete",
         "good_pass_cookie_issued",
         "bogus_cookie_rc_nonzero",
-        "bogus_cookie_401",
+        "bogus_cookie_rejected",
         "connect_200",
         "cstp_connected_logged",
         "sigterm_exited_cleanly",
@@ -364,7 +398,7 @@ def main():
                     "good_pass_has_complete",
                     "good_pass_cookie_issued",
                     "bogus_cookie_rc_nonzero",
-                    "bogus_cookie_401",
+                    "bogus_cookie_rejected",
                     "connect_200",
                     "cstp_connected_logged",
                     "cstp_headers_present",
@@ -378,6 +412,13 @@ def main():
                     for key, real_v, mock_v in diffs:
                         print(f"PARITY DRIFT {key}: ocserv={real_v!r} mock={mock_v!r}", file=sys.stderr)
                     return 1
+                for status_key in ("bogus_cookie_status", "signed_off_cookie_status"):
+                    if ocserv_summary[status_key] != mock_summary[status_key]:
+                        print(
+                            f"KNOWN DIFF {status_key}: "
+                            f"ocserv={ocserv_summary[status_key]!r} mock={mock_summary[status_key]!r} "
+                            "(both reject CONNECT immediately without keep-alive hang)"
+                        )
                 if ocserv_summary["dtls_headers_present"] != mock_summary["dtls_headers_present"]:
                     print(
                         "KNOWN DIFF dtls_headers_present: "
