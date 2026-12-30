@@ -671,6 +671,8 @@ jobs:
         # Settings and the one-click update quit from inside main-queue
         # blocks. The real quit on a Mac is Mac proof.
         run: scripts/quit-test.sh
+      - name: Signal, notification, wake and NWPathMonitor matrix coverage
+        run: scripts/signal-and-notify-matrix-test.sh
       - name: One-line installer (install.sh, local fake releases)
         # DESIGN.md §三十五: release choice, checksum, refusals, replace,
         # stage-then-install, quarantine cleared. Quitting a real running

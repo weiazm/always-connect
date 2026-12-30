@@ -191,8 +191,10 @@ jobs:
               FILES+=(--file "$f")
             done < <(find "src/${MOD}" -name '*.rs' ! -name 'tests.rs' ! -name '*_tests.rs' ! -path '*/tests/*')
           fi
+          # Tests use include_str!("../Sources/...") and ../docs/, so run --in-place
+          # inside the ephemeral runner (also reuses incremental target/ per mutant).
           set +e
-          cargo mutants --no-times --jobs 2 --timeout 90 "${FILES[@]}" -- --lib --skip fuzz_tests
+          cargo mutants --in-place --no-times --timeout 90 "${FILES[@]}" -- --lib -- --skip fuzz_tests
           rc=$?
           set -e
           echo "=== SUMMARY ($MOD, rc=$rc) ==="
@@ -204,6 +206,11 @@ jobs:
           if [ -f mutants.out/missed.txt ]; then
             echo "--- MISSED MUTANTS ($MOD) ---"
             head -n 80 mutants.out/missed.txt
+          fi
+          # rc=2 means missed mutants (expected audit output); rc=4/other means baseline build/test failure.
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
+            echo "Baseline or tool failure (rc=$rc)"
+            exit "$rc"
           fi
       - name: Upload mutation results for ${{ matrix.module }}
         if: ${{ always() && (inputs.mutants_module == 'all' || contains(format(',{0},', inputs.mutants_module), format(',{0},', matrix.module))) }}

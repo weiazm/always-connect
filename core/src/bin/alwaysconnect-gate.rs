@@ -548,4 +548,18 @@ mod tests {
         apply(&mut gate, &vpn, &tun, &mut control);
         assert_eq!(remote.recv(&mut [0; 128]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
+
+    #[test]
+    fn signal_handler_sets_stop_on_sighup_sigint_and_sigterm() {
+        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            STOP.store(false, Ordering::SeqCst);
+            let prev = unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
+            assert_ne!(prev, libc::SIG_ERR, "installing signal {sig} must succeed");
+            let rc = unsafe { libc::raise(sig) };
+            unsafe { libc::signal(sig, prev) };
+            assert_eq!(rc, 0, "raising signal {sig} must succeed");
+            assert!(STOP.load(Ordering::SeqCst), "signal {sig} must set STOP");
+        }
+        STOP.store(false, Ordering::SeqCst);
+    }
 }

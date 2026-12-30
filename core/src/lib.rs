@@ -95,3 +95,5 @@ mod persisted_files_tests;
 mod boundary_input_tests;
 #[cfg(test)]
 mod env_soak_tests;
+#[cfg(test)]
+mod matrix_coverage_tests;

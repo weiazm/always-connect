@@ -1570,6 +1570,81 @@ struct SessionHarness {
                let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 check(kill(pid, 0) == -1 && errno == ESRCH, "stuck child was force-killed and reaped")
             }
+        case "xpc-matrix-coverage":
+            // Exercises remaining HelperSession XPC methods + CookieStore session.json recovery
+            // so spec/test-matrix.toml has 0 pending items (DESIGN §147).
+            let evalRes: (Int, String)? = sync { reply in
+                session.evaluateRule(
+                    app: "",
+                    domain: "direct.example",
+                    ip: "",
+                    rulesJSON: #"[{"id":"1","kind":"domain","pattern":"direct.example","action":"direct","enabled":true}]"#,
+                    defaultMode: 0
+                ) { action, detail in reply((action, detail)) }
+            }
+            check(evalRes != nil && !evalRes!.1.isEmpty, "evaluateRule returned verdict (\(String(describing: evalRes)))")
+
+            // startProxyProbe + getProxyProbeResult (valid & expired ticket paths).
+            let expiredProbe: (Bool, String)? = sync { reply in
+                session.getProxyProbeResult(999_999) { done, json in reply((done, json)) }
+            }
+            check(expiredProbe?.0 == true && expiredProbe?.1.contains("过期") == true,
+                  "getProxyProbeResult reports expired ticket")
+            let startedProbe: (UInt64, String)? = sync { reply in
+                session.startProxyProbe("not-a-valid-proxy-line", rules: "") { ticket, err in reply((ticket, err)) }
+            }
+            check(startedProbe != nil && (startedProbe!.0 == 0 || !startedProbe!.1.isEmpty),
+                  "startProxyProbe handled invalid line cleanly")
+
+            // CookieStore session.json corruption/truncation/valid round-trip.
+            let cookieFile = root.appendingPathComponent("support/session.json")
+            let cookieStore = CookieStore(fileURL: cookieFile)
+            for bad in ["", "{", "not-json", "{\"cookie\":123}"] {
+                try? bad.write(to: cookieFile, atomically: true, encoding: .utf8)
+                check(cookieStore.load() == nil && cookieStore.usableRecord(for: "vpn.example") == nil,
+                      "CookieStore rejects corrupt session.json (\(bad.count)B)")
+            }
+            cookieStore.save(cookie: "tok-123", gateway: "vpn.example", serverFingerprint: "pin-sha256:abc")
+            check(cookieStore.usableRecord(for: "vpn.example")?.cookie == "tok-123", "CookieStore round-trip valid")
+            check(cookieStore.usableRecord(for: "other.example") == nil, "CookieStore rejects mismatched gateway")
+            cookieStore.clear()
+            check(cookieStore.load() == nil, "CookieStore clear removes session.json")
+
+            // Start an active session with a relay pin so relay-gated XPC methods run end-to-end.
+            let relayPin = "pin-sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            let relayCert = sync { reply in
+                session.prepareRelay(gatewayIp: "198.51.100.7", serverPin: relayPin, withReply: reply)
+            }
+            check(relayCert != nil && !relayCert!.isEmpty, "prepareRelay returned client cert")
+            check(connect(session) == true, "connect with relay pin")
+            check(waitFor(5) { status(session) == 2 }, "connected for XPC matrix coverage")
+
+            // Wrong pin must be rejected by every relay-gated XPC method.
+            check(sync { session.noteRelayKeyPermission("pin-sha256:wrong", waiting: true, withReply: $0) } == false,
+                  "noteRelayKeyPermission rejects wrong pin")
+            check(sync { session.noteRelayDatagram("pin-sha256:wrong", flow: "4464 127.0.0.1:50000 198.51.100.1:443 en0", withReply: $0) } == false,
+                  "noteRelayDatagram rejects wrong pin")
+            check(sync { session.hasVerifiedRelayTunnel("pin-sha256:wrong", incident: 0, withReply: $0) } == false,
+                  "hasVerifiedRelayTunnel rejects wrong pin")
+            check(sync { session.recordGatewayRejection("pin-sha256:wrong", incident: 0, withReply: $0) } == false,
+                  "recordGatewayRejection rejects wrong pin")
+            check(sync { session.gatewayCertificateRejected("pin-sha256:wrong", withReply: $0) } == false,
+                  "gatewayCertificateRejected rejects wrong pin")
+
+            // Active pin must be accepted.
+            check(sync { session.noteRelayKeyPermission(relayPin, waiting: true, withReply: $0) } == true,
+                  "noteRelayKeyPermission toggles on for active pin")
+            check(sync { session.noteRelayKeyPermission(relayPin, waiting: false, withReply: $0) } == true,
+                  "noteRelayKeyPermission toggles off for active pin")
+            _ = sync { session.noteRelayDatagram(relayPin, flow: "4464 127.0.0.1:50000 198.51.100.1:443 en0", withReply: $0) }
+            let verifiedRes = sync { session.hasVerifiedRelayTunnel(relayPin, incident: 1, withReply: $0) }
+            check(verifiedRes != nil, "hasVerifiedRelayTunnel replied for active pin")
+            let rejRes = sync { session.recordGatewayRejection(relayPin, incident: 2, withReply: $0) }
+            check(rejRes == true, "recordGatewayRejection accepted for active pin")
+            let certRejRes = sync { session.gatewayCertificateRejected(relayPin, withReply: $0) }
+            check(certRejRes != nil, "gatewayCertificateRejected replied for active pin")
+
+            check(disconnect(session), "disconnect after xpc-matrix-coverage")
             assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")
