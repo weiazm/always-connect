@@ -42,12 +42,13 @@ extension HelperClient {
         preparingEngine = false
         if !loginIntentActive { prepareGatewayWhileDirect() }
         if (pendingProtectedStart != nil || retryWasPending) && loginIntentActive && state == .disconnected {
-            let hadArmedDeadline = pendingProtectedStart != nil
+            let hadUnheldDeadline = pendingProtectedStart != nil && !networkHeld
             pendingProtectedStart = nil
             loginIntentActive = false
-            if hadArmedDeadline {
-                // Cancel the Helper's armed 2.5 s login deadline (pendingLogin) so it
-                // cannot fire and block the network after switching servers (DESIGN §155).
+            if hadUnheldDeadline {
+                // Cancel the Helper's armed 2.5 s login deadline (pendingLogin) only
+                // while the network is not yet held; when already held, stay fail-closed
+                // so switching servers never releases an active block (DESIGN §155).
                 disconnect { [weak self] released in
                     guard let self else { return }
                     if !released {

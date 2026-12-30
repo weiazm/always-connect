@@ -748,5 +748,58 @@ assert fb_pos < restore_pos < def_pos < case_pos, (
 before_fb = s[:fb_pos]
 assert 'route -n get default' not in before_fb, "stale DEF_IF sampled before USE_FALLBACK=1 block"
 PY
+# R2-1A follow-up: pf-release-token boot-id check in reset-network.sh (stale boot skips pfctl -X,
+# current boot and legacy single-line still call pfctl -X, and all cases delete the file).
+python3 - "$ROOT/scripts/reset-network.sh" "$WORK/pf-token-section.sh" <<'PY'
+from pathlib import Path
+import sys
+s = Path(sys.argv[1]).read_text()
+start = s.index('# 2 CRITICAL FIRST:')
+end = s.index('# 3 routes:')
+Path(sys.argv[2]).write_text(s[start:end])
+PY
+(
+    set -eu
+    CUR_BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
+    run_pf_case() {
+        local label=$1 content=$2 expect_x=$3
+        local dir="$WORK/pf-tok-$label"
+        mkdir -p "$dir"
+        printf '%b' "$content" > "$dir/pf-release-token"
+        local calls="$dir/calls.log"
+        : > "$calls"
+        (
+            set +e; set -u
+            SUPPORT="$dir"; DRY=0; CMD_TIMEOUT=4; CAP_OUT=""; PROXY_ANCHOR="com.apple/301.AlwaysConnectProxy"
+            FAILED_STEPS=""
+            say() { :; }
+            note_failed() { FAILED_STEPS="${FAILED_STEPS}${FAILED_STEPS:+、}$1"; }
+            clear_our_anchor() { return 0; }
+            capture_bounded() { return 1; }
+            run() {
+                if [ "$1" = "rm" ]; then rm -f "$3"; return 0; fi
+                printf '%s\n' "$*" >> "$calls"
+                if [ "$1" = "pfctl" ] && [ "$2" = "-X" ] && [ "$3" = "55555" ]; then
+                    return 1
+                fi
+                return 0
+            }
+            source "$WORK/pf-token-section.sh"
+            [ ! -e "$dir/pf-release-token" ] || { echo "FAIL $label: pf-release-token not removed"; exit 1; }
+            if [ -n "$expect_x" ]; then
+                grep -Fxq "pfctl -X $expect_x" "$calls" || { echo "FAIL $label: expected pfctl -X $expect_x, got: $(cat "$calls")"; exit 1; }
+                [ -z "$FAILED_STEPS" ] || { echo "FAIL $label: unexpected failure: $FAILED_STEPS"; exit 1; }
+            else
+                if grep -Fq "pfctl -X" "$calls"; then
+                    echo "FAIL $label: stale-boot pf-release-token must NOT invoke pfctl -X (got: $(cat "$calls"))"; exit 1
+                fi
+                [ -z "$FAILED_STEPS" ] || { echo "FAIL $label: stale-boot must not fail: $FAILED_STEPS"; exit 1; }
+            fi
+        )
+    }
+    run_pf_case stale "55555\nboot=00000000-0000-0000-0000-000000000000\n" ""
+    run_pf_case current "66666\nboot=${CUR_BOOT}\n" "66666"
+    run_pf_case legacy "77777\n" "77777"
+)
 bash -n "$ROOT/scripts/reset-network.sh"
 echo 'PASS emergency recovery: process order, journal ownership, failure handling, root-private tmp, diskless bounded timeouts and shared PF preservation (stubbed)'
