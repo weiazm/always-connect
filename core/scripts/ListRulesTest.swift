@@ -569,7 +569,8 @@ struct ListRulesTest {
         check("IDN full: and domain: preserved for UI display",
               ListRule.parse("full:子.例子.测试")?.text == "full:子.例子.测试"
               && ListRule.parse("domain:MÜNCHEN.DE")?.text == "münchen.de")
-        let overlongIDN = String(repeating: "测", count: 35) + ".测试"
+        // 60 repeated CJK chars encode to a 66-byte Punycode label (> 63-byte DNS label cap).
+        let overlongIDN = String(repeating: "测", count: 60) + ".测试"
         check("overlong IDN label rejected immediately with Punycode hint",
               ListRule.parse(overlongIDN) == nil
               && (ListRule.problem(overlongIDN)?.contains("Punycode") == true))
