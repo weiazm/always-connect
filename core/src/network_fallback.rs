@@ -985,4 +985,81 @@ mod tests {
         assert_eq!((waits.get(), probes.get()), (1, 1));
         assert!(!store.path().exists());
     }
+
+    #[test]
+    fn persisted_file_deadline_json_seven_faults() {
+        use std::os::unix::fs::PermissionsExt;
+        let non_root = unsafe { libc::geteuid() != 0 };
+        let modes = ["corrupt", "truncated", "empty", "legacy", "future", "ro", "powerloss"];
+        for mode in modes {
+            let dir = fixture();
+            let store = Store { directory: dir.path(), boot: "boot-1" };
+            let pending = store.pending();
+            std::fs::create_dir_all(&pending).unwrap();
+            std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = store.path();
+            match mode {
+                "corrupt" => {
+                    std::fs::write(&path, b"not-json").unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "truncated" => {
+                    std::fs::write(&path, b"{\"boot\":\"boot-1\",\"uid\":").unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "empty" => {
+                    std::fs::write(&path, b"").unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "legacy" => {
+                    // Legacy lease without monotonic uptime/sleep fields + legacy host-network.json.
+                    std::fs::write(&path, r#"{"boot":"boot-1","uid":501,"deadline":9999999999}"#).unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                    std::fs::write(store.fingerprint_path(), b"{}").unwrap();
+                }
+                "future" => {
+                    std::fs::write(
+                        &path,
+                        r#"{"boot":"boot-1","uid":501,"deadline":9999999999,"futurePolicy":"strict"}"#,
+                    )
+                    .unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "ro" => {
+                    if non_root {
+                        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+                    }
+                }
+                "powerloss" => {
+                    std::fs::write(&path, r#"{"boot":"boot-1","uid":501,"deadline":9999999999}"#).unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                    std::fs::write(dir.path().join(".deadline.12345"), b"{\"boot\":\"boot-").unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            match mode {
+                "corrupt" | "truncated" | "empty" => {
+                    assert!(store.current().unwrap().is_none(), "{mode}: unreadable deadline must be cleared");
+                    assert!(!path.exists(), "{mode}: unreadable deadline.json deleted");
+                    // Rebuilds cleanly on next arm.
+                    store.arm(501, 2000, 1000, || ()).unwrap();
+                    assert!(store.current().unwrap().is_some());
+                }
+                "legacy" => {
+                    assert!(store.current().unwrap().is_some());
+                    store.disarm(501, || ()).unwrap();
+                    assert!(!store.fingerprint_path().exists(), "legacy host-network.json cleaned up");
+                }
+                "future" | "powerloss" => {
+                    assert!(store.current().unwrap().is_some(), "{mode}: valid lease preserved");
+                }
+                "ro" if non_root => {
+                    assert!(store.arm(501, 2000, 1000, || ()).is_err(), "read-only root must reject arm");
+                    let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700));
+                }
+                _ => {}
+            }
+        }
+    }
 }

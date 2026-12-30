@@ -88,3 +88,4 @@ pub mod on_demand;
 
 #[cfg(test)]
 mod fuzz_tests;
+mod persisted_files_tests;

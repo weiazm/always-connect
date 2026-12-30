@@ -77,7 +77,7 @@ diagnostics_bundle = "connection"
 share = "general.drop_protection"
 uninstall = "恢复网络，清除防火墙锚点及持有记录"
 cli = ["drop-protection.set"]
-tests = ["scripts/session-test.sh", "scripts/pf-loopback-test.sh", "scripts/uninstall-test.sh", "scripts/on-demand-test.sh", "core/src/network_check.rs", "core/src/network_guard.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs"]
+tests = ["scripts/session-test.sh", "scripts/pf-loopback-test.sh", "scripts/uninstall-test.sh", "scripts/on-demand-test.sh", "scripts/persisted-files-test.sh", "core/src/persisted_files_tests.rs", "core/src/network_check.rs", "core/src/network_guard.rs", "core/src/oc_engine/tests/session_and_policy_tests.rs"]
 mac_proof = "H8"
 
 [[feature]]

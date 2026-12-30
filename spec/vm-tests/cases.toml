@@ -8962,3 +8962,102 @@ expect = [
   "804 个格子无一空格，全部用例/单测/脚本引用真实存在，不适用格均具具体理由且不含敷衍措辞",
 ]
 refs = ["DESIGN §146.1"]
+
+id = "FILE-01"
+feature = "drop-protection"
+type = "fault"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test persisted_files_tests"
+timeout_sec = 180
+title = "guard.json、last-release.json 与遗留 pf-state.json 七种落盘故障（损坏/半截/空/旧/未来/只读/断电）"
+run = ["cd core && cargo test persisted_files_tests"]
+expect = [
+  "损坏、半截或空 guard.json 启动恢复时卸载 pf 不将用户困在断网并删除坏文件；同开机旧版/未来版/含残留 .tmp 的有效记录正常接管不漏",
+  "无写权限支持目录下 pf 仍在内存强制生效不漏；last-release.json 七种故障均不崩溃",
+]
+refs = ["DESIGN §146.2"]
+
+[[case]]
+id = "FILE-02"
+feature = "route-ownership"
+type = "fault"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test persisted_files_tests"
+timeout_sec = 180
+title = "route-ledger、proxy-routes、login-gateway-cache.json 与 session.json 七种落盘故障"
+run = ["cd core && cargo test persisted_files_tests"]
+expect = [
+  "route-ledger 与 proxy-routes 遇损坏、半截、空、旧格式、未来版本、无写权限及断电残留 .tmp 均不崩溃，只读返回明确未确认状态",
+  "login-gateway-cache.json 损坏时故障关闭返回空且下次写入自动重建；session.json 损坏时平滑回退密码登录并自动重建，未来多字段继续复用 cookie",
+]
+refs = ["DESIGN §146.2"]
+
+[[case]]
+id = "FILE-03"
+feature = "network-recovery"
+type = "fault"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test network_fallback"
+timeout_sec = 180
+title = "network-fallback/pending/deadline.json 与遗留 host-network.json 七种落盘故障"
+run = ["cd core && cargo test network_fallback"]
+expect = [
+  "损坏、半截或空 deadline.json 被安全清除且不误触发恢复，下次登记自动重建",
+  "旧格式无单调时钟字段与未来扩展字段正常兼容，只读目录返回明确错误，残留 .deadline.* 临时文件不影响有效租约",
+]
+refs = ["DESIGN §146.2"]
+
+[[case]]
+id = "FILE-04"
+feature = "network-incidents"
+type = "fault"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test event_history"
+timeout_sec = 180
+title = "events.jsonl、incidents/rate.json、快照、GeoData 与 service-update.pending 七种落盘故障"
+run = ["cd core && cargo test event_history", "cd core && cargo test network_snapshot", "cd core && cargo test persisted_files_tests"]
+expect = [
+  "events.jsonl 逐行跳过损坏、半截与不认识的未来字段行并保留有效行；incidents/rate.json 与快照损坏或只读不崩溃",
+  "GeoData 损坏/截断不覆写旧清单；service-update.pending 严拒宽权限与符号链接",
+]
+refs = ["DESIGN §146.2"]
+
+[[case]]
+id = "FILE-05"
+feature = "config-share"
+type = "fault"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/persisted-files-test.sh"
+timeout_sec = 180
+title = "App 与 Helper Swift 落盘存储（appSettings/profile/rules/dropHistory/CookieStore/VpncScript）七种故障"
+run = ["scripts/persisted-files-test.sh"]
+expect = [
+  "appSettings 空/半截/损坏/未来未知枚举时原样备份不覆盖、未知出口枚举故障关闭为 block，只读备份目录拒绝覆写原设置",
+  "CookieStore 损坏自动重建且未来字段兼容；VpncScript 空/损坏/宽权限 0644 自动以 0700 重建，只读目录报明确错误",
+]
+refs = ["DESIGN §146.2"]

@@ -8009,6 +8009,13 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **Swift 编排层状态矩阵（`core/scripts/StateMatrixHarness.swift` + `scripts/state-matrix-test.sh`，登记为 `STA-04`～`STA-07`）**：在隔离 `ALWAYSCONNECT_TEST_ROOT` 下直接驱动 `HelperSession` / `NetworkGuard` / `CLIOrchestrator`，重点补齐登录准备、等手机、等验证码、正在更新后台服务（`shutdown(releaseNetwork: false)` 保 pf + SIGHUP 保会话 + 新服务同 boot 接管与随时断开）、只开代理、未连接、被拒停下（reason=7）与被踢停下（reason=6）8 组整环场景。
 - **验证级别**：Rust 单测与 Swift CI harness（mock `pfctl` / 模拟 openconnect，不碰真实网络与 pf）；另经变异验证确认故意改坏产品代码（如移除 `keep_session` 对 `SIGHUP` 的分支或撤除登录准备期不放松 pf 的保护）时新用例稳定失败。真实网关与跨进程 UI 仍见 `docs/mac-proof-checklist.md`。
 
+### 146.2 C-05 落盘文件七种故障矩阵（`FILE-01`～`FILE-05`）
+
+- **全量覆盖对象与七类故障**：按 `spec/test-coverage.md` C-05，对后台服务与 App 落盘的 `guard.json`（含遗留 `pf-state.json`、`proxy-pf-token`）、`last-release.json`、`route-ledger`（含遗留 `route-state`、`direct-routes`）、`proxy-routes`、`session.json`（Rust 引擎与 Swift `CookieStore`）、`login-gateway-cache.json`、`network-fallback/pending/deadline.json`（含遗留 `host-network.json`）、`events.jsonl`、`incidents/rate.json` 与快照、`service-update.pending`、`GeoData/{geosite.txt, version}`、`appSettings`、`profile`、`rules`、`dropHistory`、`alwaysconnect-vpnc.sh`，统一以表驱动注入 7 种故障：损坏、半截、空文件、旧格式、未来版本、无写权限（`0500` 只读目录）、写到一半断电（残留 `.tmp`）。
+- **验证不变量**：损坏/半截/空 `guard.json` 启动自动清空 pf 不将用户困在断网；同开机有效/未来版/带残留 `.tmp` 的 `guard.json` 正常接管不漏；无写权限时 pf 仍在内存强制生效，设置备份不可写时拒绝覆盖原数据；缓存与 `vpnc-script` 损坏后自动安全重建。
+- **实现与接入**：Rust 侧位于 `core/src/persisted_files_tests.rs` 及 `network_fallback.rs` / `event_history.rs` / `network_snapshot/store.rs` 单测；Swift 侧位于 `core/scripts/PersistedFilesTest.swift` + `scripts/persisted-files-test.sh`，接入 `scripts/local-checks.sh` 与 CI，登记为 `FILE-01`～`FILE-05`。
+- **验证级别**：Rust 单测（Linux + macOS CI）与 Swift CI harness（隔离 `UserDefaults` 与 `mktemp` 目录，不触碰真实系统配置与网络）。
+
 ## 一百四十七、测试覆盖登记检查、并发检查、测试有效性与畸形输入验证（2026-12-30）
 
 ### 147.1 测试覆盖登记检查（`spec/test-matrix.toml`、`scripts/test-matrix-check.py`）

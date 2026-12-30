@@ -28,7 +28,7 @@ pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 PARALLEL="ffi-abi arch-guard feature-coverage test-cases test-matrix state-matrix-check vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
 login-gateway system-roots egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
-privileged-bundle service-swap network-fallback connection-check quit settings-transport settings-recovery update-check install-script
+privileged-bundle service-swap network-fallback connection-check quit settings-transport settings-recovery persisted-files update-check install-script
 install-policy dns-forwarder dns-picker rust-notices app-notices"
 # In this order, alone: port 4444 (gateway), the engine and pf checks,
 # the dumped vpnc-script, ports 4463/4464 (relay), and the harnesses that
@@ -185,6 +185,7 @@ check_connection-check() { "$REPO/scripts/connection-check-test.sh" > "$WORK/ac-
 check_quit() { "$REPO/scripts/quit-test.sh" > "$WORK/ac-quit.log" 2>&1 && pass quit || { fail quit; grep FAIL "$WORK/ac-quit.log" || true; }; }
 check_settings-transport() { "$REPO/scripts/settings-transport-test.sh" && pass settings-transport || fail settings-transport; }
 check_settings-recovery() { "$REPO/scripts/settings-recovery-test.sh" > "$WORK/ac-settings-recovery.log" 2>&1 && pass settings-recovery || { fail settings-recovery; grep FAIL "$WORK/ac-settings-recovery.log" || tail -20 "$WORK/ac-settings-recovery.log"; }; }
+check_persisted-files() { "$REPO/scripts/persisted-files-test.sh" > "$WORK/ac-persisted-files.log" 2>&1 && pass persisted-files || { fail persisted-files; grep FAIL "$WORK/ac-persisted-files.log" || tail -20 "$WORK/ac-persisted-files.log"; }; }
 check_update-check() { "$REPO/scripts/update-check-test.sh" > "$WORK/ac-update-check.log" 2>&1 && pass update-check || { fail update-check; grep FAIL "$WORK/ac-update-check.log" || true; }; }
 check_install-script() { "$REPO/scripts/install-test.sh" > "$WORK/ac-install.log" 2>&1 && pass install-script || { fail install-script; grep FAIL "$WORK/ac-install.log" || true; }; }
 check_install-policy() { "$REPO/scripts/install-policy-test.sh" && pass install-policy || fail install-policy; }
