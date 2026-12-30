@@ -2727,6 +2727,27 @@ expect = [
 refs = ["DESIGN §137.7", "DESIGN §27.3"]
 notes = "F-17：旧版 --cafile 只导出了 SystemRootCertificates.keychain，公司私有 CA 签发的网关直连会校验失败"
 
+[[case]]
+id = "OWN-30"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/relay-test.sh"
+timeout_sec = 300
+title = "单飞登录准备、转接端口释放同步与短暂 EADDRINUSE 重试"
+run = ["scripts/relay-test.sh", "scripts/on-demand-test.sh"]
+expect = [
+  "无断线保护与有断线保护在准备转接期间再次触发连接合并为一次；切换断线保护时顶掉旧准备；断开后立即重连正常启动",
+  "真实 CertificateRelay 连续 20 次 stop 后零延迟同端口 start 全部成功；150 ms 短暂占端口自动重试恢复；长期外部占端口报占用文案；等待中 stop 干净取消",
+]
+refs = ["DESIGN §160", "DESIGN §23"]
+notes = "CHAOS-01 第 14 步暴露：CertificateRelay.stop 异步关 NWListener 且 EADDRINUSE 零重试，叠加 startStoredConnection 准备中单飞缺口，导致断开即重连或短暂端口冲突时卡死在未连接"
+
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
 [[case]]
