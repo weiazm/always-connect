@@ -392,6 +392,12 @@ pub extern "C" fn ac_proxy_only_update_network(handle: *mut ProxyOnlyHandle, net
     }
 }
 
+#[no_mangle]
+pub extern "C" fn ac_proxy_only_woke(handle: *mut ProxyOnlyHandle) {
+    let Some(handle) = (unsafe { handle.as_ref() }) else { return };
+    handle.shared.0.lock().unwrap().session.woke();
+}
+
 /// The panel's split status for this session (same keys as the engine's).
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_status(handle: *mut ProxyOnlyHandle) -> *mut c_char {

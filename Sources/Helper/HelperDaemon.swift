@@ -413,7 +413,8 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 return
             }
             let (session, error) = ProxyOnlySession.start(rules: directRuleText,
-                                                          egressJSON: egress.isActive && !egressJSON.isEmpty ? egressJSON : nil)
+                                                          egressJSON: egress.isActive && !egressJSON.isEmpty ? egressJSON : nil,
+                                                          wakeQueue: queue)
             guard let session else {
                 let reason = error ?? "只开代理没能启动"
                 let previousReason: String?

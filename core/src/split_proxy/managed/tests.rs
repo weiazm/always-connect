@@ -654,3 +654,68 @@ fn route_via_same_route_rejects_same_index_node_or_credential_change() {
     assert!(!proxy_a.same_route(&native_0));
     assert!(!standby_a.same_route(&native_0));
 }
+
+#[test]
+fn sync_on_path_with_local_ip_revokes_live_entrance_when_same_network_local_ip_changes() {
+    use crate::split_proxy::{Routing, Table};
+    use std::collections::BTreeMap;
+
+    let mgr = super::ManagedManager::isolated_for_test();
+    let spec = ManagedSpec::Trojan(trojan::TrojanSpec {
+        host: "t.example".into(),
+        port: 443,
+        password: "pw".into(),
+        sni: Some("t.example".into()),
+        pin_sha256: None,
+        via_cisco: false,
+    });
+    let mut specs = BTreeMap::new();
+    specs.insert(0, spec.clone());
+    let routing = Routing::new(Table::default());
+
+    let lease = super::process::GenerationLease::dummy_for_test();
+    mgr.install_test_lease(0, spec.clone(), lease);
+
+    // First sync binds (en0, 192.168.127.1) + local IP .2 -> keeps live entrance.
+    mgr.sync_on_path_with_local_ip(
+        specs.clone(),
+        routing.clone(),
+        None,
+        Some(("en0", "192.168.127.1")),
+        Some("192.168.127.2"),
+        None,
+    );
+    assert!(
+        mgr.running_socks_for(&spec).is_some(),
+        "initial sync on same local IP must keep running managed entrance"
+    );
+
+    // Same interface + same gateway + SAME local IP -> still reuses live entrance.
+    mgr.sync_on_path_with_local_ip(
+        specs.clone(),
+        routing.clone(),
+        None,
+        Some(("en0", "192.168.127.1")),
+        Some("192.168.127.2"),
+        None,
+    );
+    assert!(
+        mgr.running_socks_for(&spec).is_some(),
+        "unchanged local IP must reuse live managed entrance"
+    );
+
+    // Same interface + same gateway + DIFFERENT local IP (DHCP renewal) ->
+    // MUST revoke the old-source-IP entrance so sockets do not hang until timeout.
+    mgr.sync_on_path_with_local_ip(
+        specs,
+        routing,
+        None,
+        Some(("en0", "192.168.127.1")),
+        Some("192.168.127.12"),
+        None,
+    );
+    assert!(
+        mgr.running_socks_for(&spec).is_none(),
+        "same-network local IP change must revoke stale-source-IP managed entrance"
+    );
+}

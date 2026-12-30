@@ -50,6 +50,7 @@ pub fn sync_with_egress(
     egress: Option<crate::egress_control::RelayGate>,
     local_egress: bool,
     physical_path: Option<(&str, &str)>,
+    physical_local_ip: Option<&str>,
     change: Option<&'static str>,
     direct: &[String],
     vpn_tunnel_if: Option<&str>,
@@ -128,11 +129,12 @@ pub fn sync_with_egress(
             }
         }
     };
-    super::managed::shared().sync_on_path(
+    super::managed::shared().sync_on_path_with_local_ip(
         managed_specs,
         state.routing.clone(),
         Some(resolver),
         physical_path,
+        physical_local_ip,
         vpn_tunnel_if,
     );
     ready

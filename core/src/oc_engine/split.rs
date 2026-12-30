@@ -209,9 +209,10 @@ impl Shared {
         let mut direct = c.direct_networks();
         direct.extend(self.routes.addresses());
         let vpn_tunnel_if = (!c.recovery_suspended()).then(|| c.tunnel_if.as_deref()).flatten();
+        let local_ip_str = c.physical_local_ip.map(|ip| ip.to_string());
         let redirected = crate::split_proxy::redirect::sync_with_egress(
             &mut c.proxy, table, forwarder, &self.proxy_routes, c.config.no_routes, gate, false, path,
-            change, &direct, vpn_tunnel_if);
+            local_ip_str.as_deref(), change, &direct, vpn_tunnel_if);
         if !redirected {
             c.last_error = Some(PROXY_START_ERROR.into());
             self.report(c, PROXY_START_ERROR);
