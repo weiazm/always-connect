@@ -834,5 +834,45 @@ fn guard_helpers_snapshots_and_locked_decisions_cover_all_boundaries() {
     guard.install_login(&h3, &login).unwrap();
     assert!(guard.gateway_lookup_context_locked().is_blocked());
     assert!(guard.update_held_allow_networks(&["10.0.0.0/8".into()]));
+
+    // expire_login_flow removes only matching holder + matching flow.
+    let flow = crate::relay::DatagramFlow {
+        listener: 45011,
+        source: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 10), 54322),
+        peer: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 7), 443),
+        interface: "en0".into(),
+    };
+    let other_flow = crate::relay::DatagramFlow { listener: 45012, ..flow.clone() };
+    assert!(guard.allow_login_flow(&h3, &flow));
+    assert!(guard.expire_login_flow("cisco", &flow));
+    assert_eq!(guard.held_record_snapshot().and_then(|r| r.inputs.negotiated_flow), Some(flow.clone()));
+    assert!(guard.expire_login_flow(&h3, &other_flow));
+    assert_eq!(guard.held_record_snapshot().and_then(|r| r.inputs.negotiated_flow), Some(flow.clone()));
+    assert!(guard.expire_login_flow(&h3, &flow));
+    assert_eq!(guard.held_record_snapshot().and_then(|r| r.inputs.negotiated_flow), None);
+
+    // USER release does not write last-release.json; APP_GONE release writes it.
     assert!(!guard.release(Some(&h3), reason::USER));
+    assert!(guard.last_release().is_none());
+
+    // excludes_tunnel_dns_snapshot checks tunnel_if, strict_dns/direct_table, and tunnel_dns_servers.
+    let h4 = guard.new_own_holder();
+    let dns_tunnel = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        tunnel_dns_servers: vec!["10.0.0.53".into()],
+        strict_dns: true,
+        direct_table: false,
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&h4, true, &dns_tunnel), None);
+    assert!(!guard.excludes_tunnel_dns_snapshot("utun5", std::net::Ipv4Addr::new(10, 0, 0, 53)));
+    assert!(guard.excludes_tunnel_dns_snapshot("utun5", std::net::Ipv4Addr::new(10, 0, 0, 54)));
+    assert!(!guard.excludes_tunnel_dns_snapshot("utun9", std::net::Ipv4Addr::new(10, 0, 0, 54)));
+    let loose_tunnel = Inputs { strict_dns: false, direct_table: false, ..dns_tunnel };
+    assert_eq!(guard.apply(&h4, true, &loose_tunnel), None);
+    assert!(!guard.excludes_tunnel_dns_snapshot("utun5", std::net::Ipv4Addr::new(10, 0, 0, 54)));
+    assert!(!guard.release(Some(&h4), reason::APP_GONE));
+    assert_eq!(guard.last_release().map(|r| r.reason), Some(reason::APP_GONE.to_string()));
 }

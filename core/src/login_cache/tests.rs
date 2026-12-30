@@ -423,6 +423,9 @@ fn cache_validation_usable_address_redirect_authority_and_file_size_bounds() {
     assert_eq!(checked_lookup(&dir.0, HOST, 443).unwrap(), Vec::<String>::new());
 
     let now = unix_time().unwrap();
+    assert!(now > 1_600_000_000, "unix_time must return realistic epoch seconds, got {now}");
+    let ip_single = parse_address(FIRST).unwrap();
+    assert_eq!(PreparedGateway::Address(ip_single).peers(), vec![ip_single]);
     let cache_file = dir.0.join("login-gateway-cache.json");
     let write_raw = |json: &str| {
         std::fs::write(&cache_file, json).unwrap();

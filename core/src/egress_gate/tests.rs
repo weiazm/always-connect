@@ -912,4 +912,30 @@ fn evidence_clock_dns_policies_blocked_flows_and_verdict_age_boundary() {
     g.verdict(1, req2, Verdict::Allow { evidence_at_ms: 20_000 - (EVIDENCE_AGE_MS - 1) }, now);
     let out2 = g.drain();
     assert!(out2.iter().any(|o| matches!(o, Out::SendChecked(_))), "age == EVIDENCE_AGE_MS - 1 must queue release: {out2:?}");
+
+    // 5. send_checked strict boundary: age == EVIDENCE_AGE_MS retries; tick evicts cached verdict at exact reuse.
+    let [Out::SendChecked(rid)] = out2.as_slice() else { panic!("expected SendChecked") };
+    CLOCK.set(Some(20_000 + 1)); // evidence_at_ms = 20_000 - (EVIDENCE_AGE_MS - 1) => age == EVIDENCE_AGE_MS
+    g.send_checked(*rid, now, |_| panic!("age == EVIDENCE_AGE_MS at send_checked must not send"));
+    assert!(g.drain().iter().any(|o| matches!(o, Out::ToHost(_) | Out::Check { .. })));
+
+    let mut g2 = gate();
+    CLOCK.set(Some(30_000));
+    connect_and_send(&mut g2, 47402, SITE, &hello(Some("protected.example"), &[], false, 0), now);
+    let r = request_for(&g2.drain(), 1);
+    g2.verdict(1, r, allow(), now);
+    let _ = drain(&mut g2);
+    // Advance exactly by cfg.reuse -> cached entry must expire and trigger a fresh Check.
+    let t_exp = now + g2.cfg.reuse;
+    g2.tick(t_exp);
+    connect_and_send(&mut g2, 47403, SITE, &hello(Some("protected.example"), &[], false, 0), t_exp);
+    assert!(g2.drain().iter().any(|o| matches!(o, Out::Check { .. })), "cached verdict must expire at exact reuse boundary");
+
+    // 6. group_for_addresses excludes a host matching except: even when its IP is inside a protected CIDR.
+    let ps_exc = ProtectedSites::new(&[SiteGroup {
+        id: 1,
+        sites: vec!["198.51.100.0/24".into(), "except:full:bypass.example".into()],
+    }]);
+    assert_eq!(ps_exc.group_for_addresses("bypass.example", std::iter::once(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))), None);
+    assert_eq!(ps_exc.group_for_addresses("other.example", std::iter::once(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))), Some(1));
 }
