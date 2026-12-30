@@ -1260,6 +1260,9 @@ fn clocks_hook_fields_check_json_and_approval_backoff_boundaries() {
             stopped: Box::new(|| {}),
         },
     );
+    let fake_now = Arc::new(std::sync::atomic::AtomicU64::new(10_000_000));
+    let fake_now_c = fake_now.clone();
+    e2.set_test_clock(Arc::new(move || fake_now_c.load(std::sync::atomic::Ordering::SeqCst)));
     {
         let mut c = e2.shared.core.lock().unwrap();
         c.config.push_backoff = vec![20.0, 180.0];
@@ -1271,7 +1274,7 @@ fn clocks_hook_fields_check_json_and_approval_backoff_boundaries() {
         assert_eq!(c.expired_approvals, 2);
         assert!(details.lock().unwrap().last().unwrap().contains("分钟后重新发起批准"));
         // After QUIET_AFTER, delay switches to QUIET_INTERVAL (minutes).
-        c.unanswered_since_ms = Some(e2.shared.now_ms().saturating_sub((QUIET_AFTER as u64 + 10) * 1000));
+        fake_now.fetch_add((QUIET_AFTER as u64 + 10) * 1000, std::sync::atomic::Ordering::SeqCst);
         c.config.push_backoff = vec![10.0];
         e2.shared.reinitiate_expired_approval(&mut c);
         assert!(details.lock().unwrap().last().unwrap().contains("分钟后重新发起批准"));
