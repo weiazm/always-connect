@@ -389,7 +389,6 @@ final class Client {
     func syncProxyOnly() {}
     func stopProxyOnly() {}
     func pushDirectDomains() { directDomainPushes += 1 }
-    func scheduleDeferredHelperUpdateCheck() {}
     var startedServer: String?
     var startedPeers: [String]?
     func continueStoredConnection(_ profile: Profile, username: String, server: String, addresses: [String]?, session: UInt64) -> Bool {

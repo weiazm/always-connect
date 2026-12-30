@@ -51,7 +51,9 @@ scenario() {
         fi
     } > "$WORK/$s.report" 2>&1
 }
-JOBS=${SESSION_JOBS:-$(( $(sysctl -n hw.ncpu 2>/dev/null || echo 2) * 2 ))}
+NCPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 2)
+DEFAULT_JOBS=$(( NCPU > 6 ? 6 : NCPU ))
+JOBS=${SESSION_JOBS:-$DEFAULT_JOBS}
 for s in "${SCENARIOS[@]}"; do
     while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 0.1; done
     scenario "$s" &
