@@ -490,8 +490,8 @@ fn single_line_challenge_xml_also_opens_and_connects() {
 fn the_answer_is_masked_like_the_password() {
     assert_eq!(redact("> <auth><answer>123456</answer></auth>"), "> <auth><answer>***</answer></auth>");
     assert_eq!(
-        redact("> <config-auth><auth><username>staff</username><password>p</password><otp>1</otp><x></x></auth></config-auth>"),
-        "> <config-auth><auth><username>staff</username><password>***</password><otp>***</otp><x>***</x></auth></config-auth>"
+        redact("> <config-auth><auth><username>staff</username><password>p</password><otp>1</otp><x></x><y>secret</y></auth></config-auth>"),
+        "> <config-auth><auth><username>staff</username><password>***</password><otp>***</otp><x></x><y>***</y></auth></config-auth>"
     );
     assert_eq!(redact("< <auth><message>Hi</message></auth>"), "< <auth><message>Hi</message></auth>", "the gateway's words stay");
     assert_eq!(redact("> <auth><broken>1"), "> <auth><broken>***", "no panic on half a line and unclosed auth tag stays fail-closed");

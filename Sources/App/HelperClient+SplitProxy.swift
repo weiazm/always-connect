@@ -3,7 +3,29 @@ import Foundation
 extension HelperClient {
     // MARK: - Proxies with Cisco off (DESIGN.md §69.20)
 
-    func syncProxyOnly() { pushDirectDomains() }
+    func syncProxyOnly() {
+        // While attached to a live outdated Helper (e.g. v0.7.33 during upgrade),
+        // avoid pushing legacy-stripped rules that would overwrite its active tunneldns policy (R2-10C).
+        if HelperInstaller.installedHelperOutdated && state != .disconnected { return }
+        pushDirectDomains()
+    }
+
+    /// Refresh `pfConfirmed` (and `oldStateNotice`) when the network is held even
+    /// while the menu-bar panel is closed, so tooltip, Settings, and CLI stay in sync (R2-7A).
+    func refreshPfConfirmed() {
+        guard !AppRole.isSettings, helperAvailable, HelperInstaller.installedHelperMatchesBundle else { return }
+        egressRPC({ $0.getSplitStatus(withReply: $1) }) { [weak self] (text: String?) in
+            guard let self, let text else { return }
+            struct PfCheck: Decodable {
+                var pfConfirmed: Bool?
+                var oldStateNotice: String?
+            }
+            guard let decoded = try? JSONDecoder().decode(PfCheck.self, from: Data(text.utf8)) else { return }
+            if self.oldStateNotice != decoded.oldStateNotice { self.oldStateNotice = decoded.oldStateNotice }
+            let confirmed = decoded.pfConfirmed ?? true
+            if self.pfConfirmed != confirmed { self.pfConfirmed = confirmed }
+        }
+    }
 
     func stopProxyOnly() {
         guard !AppRole.isSettings else { return }
@@ -416,6 +438,9 @@ extension HelperClient {
         let allowed = !config.enabled || settings.isDropProtectionOn
         guard !egressSavePending, previous == nil || previous == stored,
               config.permitsActivation(comparedTo: stored), allowed else { completion(false); return }
+        // Cancel any in-flight proxy-only startup so its captured old egress config
+        // cannot overwrite this update after `sendEgress` succeeds (R2-8C).
+        proxyOnlyStartup.cancel()
         egressSavePending = true
         sendEgress(config) { ok in
             self.egressSavePending = false

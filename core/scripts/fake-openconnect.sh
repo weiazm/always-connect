@@ -103,7 +103,15 @@ stop_on_term() {
   exit 143
 }
 trap stop_on_term TERM
-[ -n "${FAKE_SIGNAL_LOG:-}" ] && trap 'kill $up 2>/dev/null; echo HUP >> "$FAKE_SIGNAL_LOG"; exit 129' HUP
+stop_on_hup() {
+  kill "$up" 2>/dev/null || true
+  [ -n "${FAKE_SIGNAL_LOG:-}" ] && echo HUP >> "$FAKE_SIGNAL_LOG"
+  [ -n "${FAKE_HUP_DELAY:-}" ] && sleep "$FAKE_HUP_DELAY"
+  exit 129
+}
+if [ -n "${FAKE_SIGNAL_LOG:-}" ] || [ -n "${FAKE_HUP_DELAY:-}" ]; then
+  trap stop_on_hup HUP
+fi
 wait $up
 trap - TERM
 # FAKE_INTERNAL_RECONNECT=1: lose the session once and get it back inside

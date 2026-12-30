@@ -34,13 +34,16 @@ extension HelperClient {
         guard profile.server != target else { return }
         profile.server = target
         ProfileStore.saveProfile(profile)
+        restartSessionGeneration &+= 1
         sessions.invalidate(.serverChanged)
         let retryWasPending = protectedLoginRetryPending
         cancelProtectedLoginRetry()
         resetGatewayPreparation()
+        preparingEngine = false
         if !loginIntentActive { prepareGatewayWhileDirect() }
         if (pendingProtectedStart != nil || retryWasPending) && loginIntentActive && state == .disconnected {
             pendingProtectedStart = nil
+            loginIntentActive = false
             loginProtectionNotice = "服务器已切换，本次登录已取消。请先恢复直连。"
             return
         }
@@ -51,28 +54,45 @@ extension HelperClient {
     /// 「重新连接」 while Cisco is up and no site answers (§134.5).
     func reconnect() {
         guard state != .disconnected else { return }
+        restartSessionGeneration &+= 1
         sessions.invalidate(.serverChanged)
         cancelProtectedLoginRetry()
         restartSession(at: ProfileStore.loadProfile().server)
     }
 
     private func restartSession(at target: String) {
-        let reconnect = { [weak self] in
-            guard let self, !self.endingApp, !self.resettingNetwork,
+        restartSessionGeneration &+= 1
+        let gen = restartSessionGeneration
+        let stillWanted: () -> Bool = { [weak self] in
+            guard let self, self.restartSessionGeneration == gen,
+                  !self.endingApp, !self.resettingNetwork,
                   self.onDemand.permitsConnection(),
-                  ProfileStore.loadProfile().server == target else { return }
+                  ProfileStore.loadProfile().server == target else { return false }
+            return true
+        }
+        let reconnect = { [weak self] in
+            guard let self, stillWanted() else { return }
             _ = self.connectWithStoredCredentials(manual: true)
         }
-        disconnect { [weak self] _ in
-            guard let self, !self.endingApp, !self.resettingNetwork,
-                  self.onDemand.permitsConnection(),
-                  ProfileStore.loadProfile().server == target else { return }
+        disconnect(cancelsRestart: false) { [weak self] _ in
+            guard let self, stillWanted() else { return }
             if self.state == .disconnected && !self.networkHeld {
                 reconnect()
             } else {
                 self.whenOwnEngineStopped(timeout: 6) { [weak self] in
-                    self?.refreshStatus()
-                    reconnect()
+                    guard let self, stillWanted() else { return }
+                    // Confirm both state and held flag before starting the new login
+                    // so an uncached server switch sees `state == .disconnected && !networkHeld`
+                    // and allows direct gateway preparation (R2-5A).
+                    self.ask({ proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (st: (Int, String)?) in
+                        guard let self, stillWanted() else { return }
+                        if let (code, detail) = st { self.applyState(stateCode: code, detail: detail) }
+                        self.fetchNetworkHeld { [weak self] held in
+                            guard let self, stillWanted() else { return }
+                            if let held { self.networkHeld = held }
+                            reconnect()
+                        }
+                    }
                 }
             }
         }
@@ -270,6 +290,7 @@ extension HelperClient {
     }
 
     func disconnectByUser() {
+        restartSessionGeneration &+= 1
         cancelProtectedLoginRetry()
         sessions.invalidate(.manualStop)
         onDemand.userStop()
@@ -279,10 +300,12 @@ extension HelperClient {
     /// when it did not answer. Then the panel offers the forced restore (F9)
     /// and whatever waited for the disconnect goes on.
     func disconnect(
+        cancelsRestart: Bool = true,
         completion: ((Bool) -> Void)? = nil,
         onLocalStopped: (() -> Void)? = nil,
         isCurrent: @escaping () -> Bool = { true }
     ) {
+        if cancelsRestart { restartSessionGeneration &+= 1 }
         let keepRelayForLogout = showsConnected
         cancelProtectedLoginRetry()
         watchLogin("stopped")
@@ -514,6 +537,7 @@ extension HelperClient {
         }
         guard HelperInstaller.installedHelperMatchesBundle else {
             resetGatewayPreparation()
+            loginIntentActive = false
             loginProtectionNotice = "请更新后台服务。网络拦截尚未确认，已停止登录。"
             return false
         }
@@ -1102,6 +1126,7 @@ extension HelperClient {
         guard stateCode != State.disconnected.rawValue,
               relay == nil, retiringRelay == nil,
               ProfileStore.loadAppSettings().clientCertificate != "none",
+              !(stateCode == State.connected.rawValue && protectsDrops && !HelperInstaller.installedHelperMatchesBundle),
               sessions.claimOrphaned()
         else { return }
         _ = connectWithStoredCredentials()

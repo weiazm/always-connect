@@ -1125,14 +1125,22 @@ impl Guard {
         let saved: Option<Record> = std::fs::read(self.record_path()).ok().and_then(|d| serde_json::from_slice(&d).ok());
         let Some(mut saved) = saved else {
             let _ = std::fs::remove_file(self.record_path());
+            let mut stale_boot_token = false;
             if s.pf.token.is_none() {
-                s.pf.token = self.read_release_token();
+                match self.read_release_token_state() {
+                    ReleaseToken::Current(token) => s.pf.token = Some(token),
+                    ReleaseToken::StaleBoot => {
+                        stale_boot_token = true;
+                        let _ = std::fs::remove_file(self.release_token_path());
+                    }
+                    ReleaseToken::Empty => {}
+                }
             }
             // No record, nothing may be held: a crash between a load and
             // its record (or mid-release after guard.json removal) must not
             // leave an invisible block or leaked PF enable token.
             let _ = s.pf.unload("startup-no-record");
-            if s.pf.token.is_none() {
+            if s.pf.token.is_none() && !stale_boot_token {
                 let _ = std::fs::remove_file(self.release_token_path());
             }
             return;
@@ -1214,7 +1222,7 @@ impl Guard {
         // `pfctl -X` keeps the network open on restart AND still returns the
         // kernel PF token without leaking it.
         if let Some(token) = s.pf.token.as_deref() {
-            let _ = self.atomic_write(&self.release_token_path(), token.as_bytes(), Some(0o600));
+            let _ = self.write_release_token(token);
         }
         let _ = std::fs::remove_file(self.record_path());
         if s.pf.unload(why).is_err() {
@@ -1328,10 +1336,43 @@ impl Guard {
         self.persist_record(record)
     }
 
+    fn write_release_token(&self, token: &str) -> std::io::Result<()> {
+        // Line 1 stays a bare decimal token so shell recovery scripts
+        // (`reset-network.sh`, `uninstall.sh`) can read it with `IFS= read -r`;
+        // optional line 2 records `boot=<uuid>` so `adopt_at_start` drops
+        // expired tokens from an earlier boot without poisoning `s.pf.token` (R2-1A).
+        let body = match self.settings.boot.as_deref() {
+            Some(boot) if !boot.is_empty() => format!("{token}\nboot={boot}\n"),
+            _ => format!("{token}\n"),
+        };
+        self.atomic_write(&self.release_token_path(), body.as_bytes(), Some(0o600))
+    }
+
+    fn read_release_token_state(&self) -> ReleaseToken {
+        let Ok(raw) = std::fs::read_to_string(self.release_token_path()) else {
+            return ReleaseToken::Empty;
+        };
+        let mut lines = raw.lines();
+        let token = lines.next().unwrap_or("").trim();
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+            return ReleaseToken::Empty;
+        }
+        if let Some(boot_line) = lines.next().map(str::trim) {
+            if let Some(saved_boot) = boot_line.strip_prefix("boot=") {
+                if !matches!(self.settings.boot.as_deref(), Some(cur) if cur == saved_boot) {
+                    return ReleaseToken::StaleBoot;
+                }
+            }
+        }
+        ReleaseToken::Current(token.to_owned())
+    }
+
+    #[cfg(test)]
     fn read_release_token(&self) -> Option<String> {
-        let raw = std::fs::read_to_string(self.release_token_path()).ok()?;
-        let token = raw.trim();
-        (!token.is_empty() && token.bytes().all(|b| b.is_ascii_digit())).then(|| token.to_owned())
+        match self.read_release_token_state() {
+            ReleaseToken::Current(token) => Some(token),
+            ReleaseToken::Empty | ReleaseToken::StaleBoot => None,
+        }
     }
 
     fn write_release(&self, why: &str) {
@@ -1340,6 +1381,13 @@ impl Guard {
         let Ok(data) = serde_json::to_vec(&release) else { return };
         let _ = self.atomic_write(&self.release_path(), &data, None);
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReleaseToken {
+    Empty,
+    Current(String),
+    StaleBoot,
 }
 
 #[cfg(test)]

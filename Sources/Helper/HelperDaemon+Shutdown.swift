@@ -41,6 +41,7 @@ extension HelperSession {
         Self.log("disconnect: stopping engine did not finish within \(Int(stopTimeout)) s; forcing child stop and local network restore")
         if startGeneration != generation {
             stoppingEngine = nil
+            stoppingParameters = nil
             stoppingDeadline = nil
             DispatchQueue.global(qos: .userInitiated).async { stopping.killChild() }
             return
@@ -52,6 +53,7 @@ extension HelperSession {
             self.queue.async {
                 if self.stoppingEngine === stopping {
                     self.stoppingEngine = nil
+                    self.stoppingParameters = nil
                     self.stoppingDeadline = nil
                 }
                 guard self.startGeneration == generation else { return }
@@ -100,6 +102,7 @@ extension HelperSession {
             engine = nil
             activeParameters = nil
             stoppingEngine = nil
+            stoppingParameters = nil
             stoppingDeadline = nil
             return list
         }

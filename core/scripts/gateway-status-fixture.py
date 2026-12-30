@@ -35,6 +35,9 @@ struct ProfileStore {
     struct Profile { var server = "gateway.example" }
     static func loadProfile() -> Profile { Profile() }
 }
+enum HelperInstaller {
+    static var installedHelperMatchesBundle = true
+}
 final class Notifier {
     static let shared = Notifier()
     var failures = 0
@@ -94,7 +97,10 @@ final class HelperClient {
     let reachability = Watch()
     var networkVerdict = Reachability.Verdict.unknown
     func updateReachability(unproven: Bool = false) {}
+    var pfConfirmedRefreshCount = 0
+    func refreshPfConfirmed() { pfConfirmedRefreshCount += 1 }
     func egressRPC(_ call: (Service, @escaping (Bool) -> Void) -> Void, completion: @escaping (Bool?) -> Void) {
+        guard HelperInstaller.installedHelperMatchesBundle else { completion(nil); return }
         call(service) { completion($0) }
     }
 ''' + '\n'.join(declaration(m) for m in members) + '\n}\n'

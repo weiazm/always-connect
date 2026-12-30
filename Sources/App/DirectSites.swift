@@ -26,7 +26,9 @@ enum DirectSites {
     /// Rust (`ac_list_rule_valid` / `idn::host_to_ascii`) validates Punycode
     /// convertibility and length limits (DESIGN.md §146.8).
     static func clean(_ input: String) -> String? {
-        var s = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var s = input.precomposedStringWithCanonicalMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         if let r = s.range(of: "://") { s = String(s[r.upperBound...]) }
         s = String(s.split(separator: "/").first ?? "")
         s = String(s.split(separator: ":").first ?? "")
