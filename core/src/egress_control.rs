@@ -313,7 +313,7 @@ pub fn valid_rule(raw: &str, expanded: bool) -> bool {
     }
     match rule.split_once(':') {
         Some(("full" | "domain", value)) => valid_host(value),
-        Some(("keyword", value)) => !value.is_empty(),
+        Some(("keyword", value)) => !value.is_empty() && value.is_ascii(),
         Some(("regexp", value)) => !value.is_empty() && regex_lite::Regex::new(value).is_ok(),
         Some(("ipcidr", value)) if expanded => crate::dns_forwarder::cidr_range(value).is_some(),
         Some(("geoip", "cn")) if !expanded => true,
@@ -325,7 +325,7 @@ pub fn valid_rule(raw: &str, expanded: bool) -> bool {
             })
         }
         Some(_) => false,
-        None => (rule.contains('.') && valid_host(rule))
+        None => ((rule.contains('.') || rule.contains(['。', '．', '｡'])) && valid_host(rule))
             || (!expanded && crate::dns_forwarder::cidr_range(rule).is_some()),
     }
 }

@@ -39,11 +39,25 @@ pub struct CompanyDnsRulesStatus {
 }
 
 fn trim_domain(s: &str) -> String {
-    s.to_lowercase().trim_matches(|c| c == '.' || c == ' ' || c == '*').to_string()
+    let normalized = crate::idn::normalize_dots(s);
+    let trimmed = normalized
+        .to_lowercase()
+        .trim_matches(|c| c == '.' || c == ' ' || c == '*')
+        .to_string();
+    if trimmed.is_ascii() {
+        trimmed
+    } else {
+        crate::idn::host_to_ascii(&trimmed).unwrap_or(trimmed)
+    }
 }
 
 pub(super) fn trim_dots(s: &str) -> String {
-    s.trim_matches('.').to_lowercase()
+    if s.is_ascii() {
+        return s.trim_matches('.').to_ascii_lowercase();
+    }
+    let normalized = crate::idn::normalize_dots(s);
+    let trimmed = normalized.trim_matches('.').to_lowercase();
+    crate::idn::host_to_ascii(&trimmed).unwrap_or(trimmed)
 }
 
 /// "a.b.c.d" as a number.
@@ -188,7 +202,10 @@ impl SplitRules {
         for raw in list {
             let item = raw.trim_matches(|c: char| c == ' ' || c == '\t');
             if let Some(v) = item.strip_prefix("full:") {
-                r.fulls.push(v.to_lowercase());
+                let host = trim_dots(v);
+                if !host.is_empty() {
+                    r.fulls.push(host);
+                }
             } else if let Some(v) = item.strip_prefix("keyword:") {
                 if !v.is_empty() {
                     r.keywords.push(v.to_lowercase());

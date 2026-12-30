@@ -561,6 +561,24 @@ struct ListRulesTest {
               && crossDraft.obfsPasswordStamp == nil && crossDraft.uuidStamp != nil && crossDraft.passwordStamp != nil)
         ProxyPasswords.delete(for: crossDraft)
 
+        // IDN rules (DESIGN §147.3): UI keeps readable Unicode text; invalid/overlong IDN and
+        // non-ASCII keywords fail immediately with clear Chinese feedback.
+        check("IDN bare domain preserved for UI display",
+              ListRule.parse("例子.测试") == .domain("例子.测试")
+              && ListRule.parse("例子。测试")?.text == "例子.测试")
+        check("IDN full: and domain: preserved for UI display",
+              ListRule.parse("full:子.例子.测试")?.text == "full:子.例子.测试"
+              && ListRule.parse("domain:MÜNCHEN.DE")?.text == "münchen.de")
+        let overlongIDN = String(repeating: "测", count: 35) + ".测试"
+        check("overlong IDN label rejected immediately with Punycode hint",
+              ListRule.parse(overlongIDN) == nil
+              && (ListRule.problem(overlongIDN)?.contains("Punycode") == true))
+        check("malformed edge-hyphen IDN rejected immediately",
+              ListRule.parse("-例子.测试") == nil && ListRule.parse("例子-.测试") == nil)
+        check("non-ASCII keyword rejected immediately with clear Chinese hint",
+              ListRule.parse("keyword:例子") == nil
+              && (ListRule.problem("keyword:例子")?.contains("中文域名") == true))
+
         print("list-rules FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }

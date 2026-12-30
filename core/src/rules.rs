@@ -62,15 +62,23 @@ fn is_lan(ip: &str) -> bool {
 /// trailing dot is not part of the host (`Mail.Example.COM.` is
 /// `mail.example.com`).
 fn domain_matches(pattern: &str, domain: &str) -> bool {
-    let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
-    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    let normalize = |s: &str| {
+        let stripped = s.trim_end_matches('.');
+        if stripped.is_ascii() {
+            stripped.to_ascii_lowercase()
+        } else {
+            crate::idn::host_to_ascii(stripped).unwrap_or_else(|_| stripped.to_lowercase())
+        }
+    };
+    let domain = normalize(domain);
     if domain.is_empty() {
         return false;
     }
-    if let Some(suffix) = pattern.strip_prefix("*.") {
+    if let Some(raw_suffix) = pattern.strip_prefix("*.") {
+        let suffix = normalize(raw_suffix);
         domain == suffix || domain.ends_with(&format!(".{suffix}"))
     } else {
-        domain == pattern
+        domain == normalize(pattern)
     }
 }
 

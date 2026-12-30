@@ -81,7 +81,7 @@ mac_proof = "H8"
 [[feature]]
 id = "split-direct"
 title = "分流直连"
-design = ["26.12", "26.13", "71.6", "78", "89.8", "125.13", "133"]
+design = ["26.12", "26.13", "71.6", "78", "89.8", "125.13", "133", "147"]
 settings = "分流 / 分流直连"
 panel = "分流直连开关、路由异常提示"
 panel_status = ["splitActivity", "splitWarning"]
@@ -90,7 +90,7 @@ diagnostics_bundle = "split"
 share = "split.direct"
 uninstall = "清除直连设置与路由"
 cli = ["split.direct.set", "split.status"]
-tests = ["scripts/list-rules-test.sh", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh", "scripts/control-test.sh"]
+tests = ["scripts/list-rules-test.sh", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh", "scripts/control-test.sh", "core/src/idn.rs"]
 mac_proof = "L40"
 
 [[feature]]

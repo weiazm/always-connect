@@ -19,6 +19,7 @@ pub mod egress_control;
 pub mod egress_gate;
 mod event_history;
 pub mod ffi;
+pub mod idn;
 pub mod leak_probe;
 pub mod login_cache;
 pub(crate) const MAX_NETWORK_FALLBACK_LEASE_SECONDS: i64 = 24 * 60 * 60;

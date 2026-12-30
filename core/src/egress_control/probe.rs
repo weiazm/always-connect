@@ -51,9 +51,7 @@ pub struct Observation {
 }
 
 pub fn valid_host(host: &str) -> bool {
-    host.len() <= 253 && host.trim_end_matches('.').split('.').all(|label|
-        !label.is_empty() && label.len() <= 63
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    crate::idn::host_to_ascii(host).is_ok()
 }
 
 /// The site's own trace page (§66.4): `GET https://{host}/cdn-cgi/trace`.

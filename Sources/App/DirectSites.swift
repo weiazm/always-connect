@@ -22,15 +22,25 @@ enum DirectSites {
     }
 
     /// A name the user typed, cleaned: lower case, no scheme, path,
-    /// port, leading "*." or dots. Nil when it cannot be a domain.
+    /// port, leading "*." or dots. Keeps Unicode domain text for UI display;
+    /// Rust (`ac_list_rule_valid` / `idn::host_to_ascii`) validates Punycode
+    /// convertibility and length limits (DESIGN.md §147.3).
     static func clean(_ input: String) -> String? {
         var s = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let r = s.range(of: "://") { s = String(s[r.upperBound...]) }
         s = String(s.split(separator: "/").first ?? "")
         s = String(s.split(separator: ":").first ?? "")
+        s = s.replacingOccurrences(of: "。", with: ".")
+            .replacingOccurrences(of: "．", with: ".")
+            .replacingOccurrences(of: "｡", with: ".")
         s = s.trimmingCharacters(in: CharacterSet(charactersIn: "*."))
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-.")
-        guard s.contains("."), !s.contains(".."), s.unicodeScalars.allSatisfy(allowed.contains) else { return nil }
+        let asciiAllowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-.")
+        let validChars = s.unicodeScalars.allSatisfy { scalar in
+            if scalar.isASCII { return asciiAllowed.contains(scalar) }
+            return !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                && !CharacterSet.controlCharacters.contains(scalar)
+        }
+        guard s.contains("."), !s.contains(".."), validChars else { return nil }
         return s
     }
 }

@@ -126,6 +126,12 @@ enum ListRule: Equatable {
         }
         if lower.hasPrefix("geoip:") { return "目前只支持 geoip:cn" }
         if lower.hasPrefix("regexp:") { return "正则表达式写得不对" }
+        if lower.hasPrefix("keyword:"), !lower.unicodeScalars.allSatisfy(\.isASCII) {
+            return "关键词只支持 ASCII 或 xn-- 编码；中文域名请直接写完整域名（如 例子.测试）"
+        }
+        if !lower.unicodeScalars.allSatisfy(\.isASCII) {
+            return "国际化域名无法转为 Punycode（单段过长或含不支持的字符）"
+        }
         return "认不出来：可以写网址、full:、keyword:、regexp:、geosite:清单名、geoip 或网段"
     }
 
