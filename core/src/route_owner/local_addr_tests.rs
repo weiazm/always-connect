@@ -730,8 +730,58 @@ fn round2_local_addr_cross_platform_mutants_killed() {
         Some(ip_24),
         "must ignore mask==0 and prefer more specific /24 over /16"
     );
+    // Kill `mask != 0 &&` -> `||`: when neither entry matches router's /24, fallback min() must pick the lower IP.
+    let unrelated_lo = Ipv4Addr::new(10, 0, 0, 1);
+    let unrelated_hi = Ipv4Addr::new(172, 16, 0, 2);
+    assert_eq!(
+        select_ipv4_for_router(&[(unrelated_lo, 0), (unrelated_hi, m24)], Some(router)),
+        Some(unrelated_lo),
+        "non-matching /24 entry must not beat lower IP via || mutation"
+    );
     assert_eq!(select_ipv4_for_router(&[(ip_24, m24), (ip_16, m16)], Some(router)), Some(ip_24));
     assert_eq!(select_ipv4_for_router(&[], Some(router)), None);
+
+    // 2b. Global try_acquire_gateway_refresh allows initial refreshes then throttles burst.
+    let mut allowed = 0usize;
+    let mut denied = 0usize;
+    for _ in 0..16 {
+        if try_acquire_gateway_refresh() {
+            allowed += 1;
+        } else {
+            denied += 1;
+        }
+    }
+    assert!(allowed >= 1 && denied >= 1, "expected both allowed and throttled acquisitions, got {allowed}/{denied}");
+
+    // 2c. Live getifaddrs wrappers (interface_ipv4_entries / interface_ipv4s / interface_ipv4_for_router).
+    assert!(interface_ipv4_entries("").is_empty());
+    assert!(interface_ipv4s("").is_empty());
+    let mut live_sample: Option<(String, Ipv4Addr)> = None;
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } == 0 {
+        let mut cur = list;
+        while !cur.is_null() {
+            let e = unsafe { &*cur };
+            cur = e.ifa_next;
+            if e.ifa_name.is_null() || e.ifa_addr.is_null() { continue; }
+            if unsafe { (*e.ifa_addr).sa_family } as i32 != libc::AF_INET { continue; }
+            if (e.ifa_flags & libc::IFF_UP as u32) == 0 { continue; }
+            let ip = Ipv4Addr::from(u32::from_be(unsafe {
+                (*(e.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr
+            }));
+            if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() { continue; }
+            let name = unsafe { std::ffi::CStr::from_ptr(e.ifa_name) }.to_string_lossy().into_owned();
+            live_sample = Some((name, ip));
+            break;
+        }
+        unsafe { libc::freeifaddrs(list) };
+    }
+    if let Some((iface, ip)) = live_sample {
+        let entries = interface_ipv4_entries(&iface);
+        assert!(entries.iter().any(|&(addr, mask)| addr == ip && mask != 0), "missing live {iface}/{ip}: {entries:?}");
+        assert!(interface_ipv4s(&iface).contains(&ip));
+        assert!(interface_ipv4_for_router(&iface, Some(ip)).is_some());
+    }
 
     // 3. RouteRefreshBudget::cooldown: None while under budget, Some(d) when exhausted.
     let mut budget = RouteRefreshBudget::new(2, Duration::from_secs(60));
@@ -871,12 +921,27 @@ fn round2_darwin_rt_parsers_and_rtm_get_mutants_killed() {
     assert_eq!(parse_rt_addrs(DARWIN_RTA_DST, &wrong_fam), (None, None, None, None));
     assert_eq!(parse_rt_addrs(DARWIN_RTA_DST, &[16, 2, 0]), (None, None, None, None));
 
-    // 2. parse_rt_dump_with: skips !RTF_UP and RTF_IFSCOPE, masks /24, handles RTF_HOST,
-    // handles /0 default, resolves missing RTA_IFP via if_index (and caches/handles empty).
+    // 2. parse_rt_dump_with: skips !RTF_UP and RTF_IFSCOPE (with distinct IPs so mutants inserting them fail!),
+    // handles exact msglen == HEADER and exact offset + msglen == buf.len(), masks /24, handles RTF_HOST,
+    // handles /0 default, resolves missing RTA_IFP via if_index.
+    let mut skipped_down_payload = Vec::new();
+    push_sa_in(&mut skipped_down_payload, Ipv4Addr::new(198, 51, 101, 1));
+    push_sa_netmask(&mut skipped_down_payload, &[255, 255, 255]);
+    push_sa_dl(&mut skipped_down_payload, b"en0");
+    push_sa_in(&mut skipped_down_payload, IP_A);
+
+    let mut skipped_scope_payload = Vec::new();
+    push_sa_in(&mut skipped_scope_payload, Ipv4Addr::new(198, 51, 102, 1));
+    push_sa_netmask(&mut skipped_scope_payload, &[255, 255, 255]);
+    push_sa_dl(&mut skipped_scope_payload, b"en0");
+    push_sa_in(&mut skipped_scope_payload, IP_A);
+
     let mut stream = Vec::new();
-    // Skipped: not RTF_UP.
-    stream.extend_from_slice(&encode_rt_msg(0, addrs, 4, DARWIN_RTM_GET, 0, 0, 0, &payload));
-    // Skipped: RTF_IFSCOPE.
+    // Exact msglen == HEADER (empty payload) must be skipped cleanly, NOT break the loop (kills msglen < HEADER -> <=).
+    stream.extend_from_slice(&encode_rt_msg(DARWIN_RTF_UP, 0, 0, DARWIN_RTM_GET, 0, 0, 0, &[]));
+    // Skipped: not RTF_UP (distinct IP 198.51.101.0/24).
+    stream.extend_from_slice(&encode_rt_msg(0, addrs, 4, DARWIN_RTM_GET, 0, 0, 0, &skipped_down_payload));
+    // Skipped: RTF_IFSCOPE (distinct IP 198.51.102.0/24).
     stream.extend_from_slice(&encode_rt_msg(
         DARWIN_RTF_UP | DARWIN_RTF_IFSCOPE,
         addrs,
@@ -885,7 +950,7 @@ fn round2_darwin_rt_parsers_and_rtm_get_mutants_killed() {
         0,
         0,
         0,
-        &payload,
+        &skipped_scope_payload,
     ));
     // Valid /24 network route with RTA_IFP = en0 (dst 198.51.100.99 masked to .0/24).
     stream.extend_from_slice(&encode_rt_msg(DARWIN_RTF_UP, addrs, 4, DARWIN_RTM_GET, 0, 0, 0, &payload));
@@ -910,13 +975,8 @@ fn round2_darwin_rt_parsers_and_rtm_get_mutants_killed() {
         0,
         &host_payload,
     ));
-    // Valid /0 default route with index 8 returning None -> iface None.
+    // Valid /0 default route AT EXACT END OF BUFFER (offset + msglen == buf.len(), kills > -> >= / ==).
     stream.extend_from_slice(&encode_rt_msg(DARWIN_RTF_UP, addrs, 8, DARWIN_RTM_GET, 0, 0, 0, &default_payload));
-    // Trailing truncated/invalid msglen stops cleanly.
-    let mut bad_len = encode_rt_msg(DARWIN_RTF_UP, 0, 0, DARWIN_RTM_GET, 0, 0, 0, &[]);
-    bad_len[0] = 4; // msglen < HEADER
-    bad_len[1] = 0;
-    stream.extend_from_slice(&bad_len);
 
     let mut lookups = 0usize;
     let snap = parse_rt_dump_with(&stream, |idx| {
@@ -928,6 +988,12 @@ fn round2_darwin_rt_parsers_and_rtm_get_mutants_killed() {
     assert_eq!(snap.get(&(Ipv4Addr::new(203, 0, 113, 5), 32)), Some(&(Some("en7".into()), IP_B)));
     assert_eq!(snap.get(&(Ipv4Addr::new(0, 0, 0, 0), 0)), Some(&(None, IP_B)));
     assert_eq!(snap.len(), 3);
+
+    // Separate stream with invalid msglen < HEADER stops cleanly.
+    let mut bad_len = encode_rt_msg(DARWIN_RTF_UP, 0, 0, DARWIN_RTM_GET, 0, 0, 0, &[]);
+    bad_len[0] = 4;
+    bad_len[1] = 0;
+    assert!(parse_rt_dump_with(&bad_len, |_| None).is_empty());
 
     // 3. build_rtm_get_request & parse_rtm_get_reply.
     let dst = Ipv4Addr::new(198, 51, 100, 42);
