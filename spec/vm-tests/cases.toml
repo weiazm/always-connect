@@ -7399,6 +7399,28 @@ refs = ["DESIGN §一百四十五"]
 notes = "使用统一替身 kill_before / kill_after 注入点驱动真实 SIGKILL，随后在同一隔离目录启动新进程执行 adoptAtStart 与 DirectRoutes.undoAtStart(noRoutes: false) 核验。"
 
 [[case]]
+id = "FLT-03"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test network_guard::tests"
+timeout_sec = 120
+title = "NetworkGuard 原子先落盘、先失效再释放、三态未确认不误报与令牌保真"
+run = ["cd core && cargo test network_guard::tests"]
+expect = [
+  "装载前原子写盘 guard.json（写失败时仍装载 PF 并展示提示），释放前先删除 guard.json 再清 PF 规则（强杀保持放开、活进程失败重落盘）",
+  "落盘后未装规则或换服/改网段重装中途被杀，重启接管均全量装载最新拦截规则并受宽限期约束；半截文件启动即清除放开",
+  "pfctl -s info 读不到状态时快照不报已拦住、保留令牌并按指数退避重试；pfctl -X 失败保留令牌并在下次启用直接复用不重复 -E",
+]
+refs = ["DESIGN §145.3"]
+notes = "C-02/C-03 逐次注入检出的 #A/#B/#C 三处 NetworkGuard 缺陷回归（§145.3）。"
+
+[[case]]
 id = "OBS-00"
 feature = "network-incidents"
 type = "functional"

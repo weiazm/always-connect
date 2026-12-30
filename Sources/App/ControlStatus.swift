@@ -41,6 +41,9 @@ enum ControlStatus {
                 : (manager.state == .awaitingApproval && manager.ownLoginProgressText == nil ? "phone" : nil))
         let installed = manager.helperAvailable || HelperInstaller.isInstalled
         let helperMatches = HelperInstaller.installedHelperMatchesBundle
+        let holding = manager.networkHeld || manager.rejectedLoginHeld
+        var dropProtection: [String: Any] = ["on": manager.protectsDrops, "holding": holding]
+        if holding && !manager.pfConfirmed { dropProtection["confirmed"] = false }
         return [
             "version": version,
             "connection": [
@@ -51,7 +54,7 @@ enum ControlStatus {
                 "since": manager.showsConnected ? date(manager.connectedSince) : null,
             ],
             "waiting": waiting as Any? ?? null,
-            "drop_protection": ["on": manager.protectsDrops, "holding": manager.networkHeld || manager.rejectedLoginHeld],
+            "drop_protection": dropProtection,
             "split": split(settings, manager),
             "egress": egress(settings, manager),
             "helper": [

@@ -1571,6 +1571,34 @@ struct SessionHarness {
                 check(kill(pid, 0) == -1 && errno == ESRCH, "stuck child was force-killed and reaped")
             }
             assertReleased(scenario)
+        case "unconfirmed-pf-still-holds-and-recovers":
+            // §145.3: when PF rules are loaded while `pfctl -s info` stays
+            // unreadable (PfStatus::Unknown), getNetworkHeld / getOwnProtectionHeld
+            // MUST remain true (so the restore-direct button stays visible and
+            // `status` never says direct), getSplitStatus MUST report
+            // `"pfConfirmed":false` (so UI/CLI say "正在确认" rather than "已拦住"),
+            // and calling disconnect while `-s info` is still failing MUST recover
+            // direct within 5 s.
+            let failInfo = root.appendingPathComponent("pfctl-fail-info")
+            try? Data().write(to: failInfo)
+            defer { try? FileManager.default.removeItem(at: failInfo) }
+            check(sync { session.setDirectRuleText("full:direct.example", withReply: $0) } == true, "split rules set")
+            check(connect(session) == true, "connect accepted")
+            check(waitFor(10) {
+                let held = sync { session.getNetworkHeld(withReply: $0) } == true
+                let ownHeld = sync { session.getOwnProtectionHeld(withReply: $0) } == true
+                let splitJSON = sync { session.getSplitStatus(withReply: $0) } ?? ""
+                return held && ownHeld && splitJSON.contains("\"pfConfirmed\":false")
+            }, "unconfirmed PF hold stays visible in getNetworkHeld/getOwnProtectionHeld while pfConfirmed=false")
+            let splitJSON = sync { session.getSplitStatus(withReply: $0) } ?? ""
+            check(splitJSON.contains("断线保护状态未确认"),
+                  "split status reports unconfirmed pfError (got: \(splitJSON))")
+            let t0 = Date()
+            check(disconnect(session), "disconnect replied while pfctl -s info still failing")
+            let elapsed = Date().timeIntervalSince(t0)
+            check(elapsed < 5.0, "disconnect recovered direct within 5 s (\(String(format: "%.3f", elapsed))s)")
+            check(sync { session.getNetworkHeld(withReply: $0) } == false, "getNetworkHeld is false after disconnect")
+            assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")
             failures += 1

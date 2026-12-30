@@ -213,6 +213,7 @@ extension HelperClient {
                 var splitHits: [String]?; var splitAddresses: Int?
                 var splitRunning: Bool?; var splitWarning: String?; var pfError: String?; var dnsNotice: String?
                 var oldStateNotice: String?
+                var pfConfirmed: Bool?
                 var dnsHealth: [DNSHealth]?
                 struct Reroute: Decodable { let last: RoutingChange? }
                 var reroute: Reroute?
@@ -224,6 +225,8 @@ extension HelperClient {
             }
             let status = try? JSONDecoder().decode(Status.self, from: Data(text.utf8))
             if self.oldStateNotice != status?.oldStateNotice { self.oldStateNotice = status?.oldStateNotice }
+            let confirmed = status?.pfConfirmed ?? true
+            if self.pfConfirmed != confirmed { self.pfConfirmed = confirmed }
             let change = status?.reroute?.last
             let visibleChange = change?.notice == nil ? nil : change
             if self.routingChange != visibleChange { self.routingChange = visibleChange }

@@ -459,13 +459,14 @@ if [ "$USE_FALLBACK" = 1 ]; then
     fi
 fi
 TOKEN=$(plutil -extract token raw -o - "$SUPPORT/guard.json" 2>/dev/null || true)
+[ -n "$TOKEN" ] || TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/pf-release-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
 PROXY_TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/proxy-pf-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
 # The split proxy has its own journal (§95). Legacy loopback rows are
 # still retired during the migration.
 if [ -f "$SUPPORT/proxy-routes" ]; then
     retire_proxy_routes "$SUPPORT/proxy-routes" "$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null)" || PROXY_PENDING=1
 fi
-for f in guard.json pf-state.json route-state manual-disconnect direct-routes proxy-routes proxy-pf-token egress.sock; do
+for f in guard.json pf-release-token pf-state.json route-state manual-disconnect direct-routes proxy-routes proxy-pf-token egress.sock; do
     if [ "$f" = route-state ] && [ "$SCOPED_PENDING" = 1 ]; then
         say "scoped route cleanup unconfirmed; keep its journal for retry"
         continue

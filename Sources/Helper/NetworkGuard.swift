@@ -133,8 +133,9 @@ final class NetworkGuard {
     /// Re-allow PF loads for active own holders under the state lock (DESIGN §144.4).
     func enableDropProtection() { ac_guard_enable_drop_protection() }
 
-    /// Non-blocking snapshot for read-only status XPC only (DESIGN §141, §144).
+    /// Non-blocking snapshots for read-only status XPC only (DESIGN §141, §144, §145.3).
     var isBlockingOwnSnapshot: Bool { ac_guard_is_blocking_own_snapshot() }
+    var isConfirmedSnapshot: Bool { ac_guard_is_confirmed_snapshot() }
 
     /// Authoritative locked readers for Helper decisions (DESIGN §144).
     var isHoldingLocked: Bool { ac_guard_is_holding_locked() }
@@ -297,6 +298,7 @@ func ac_guard_apply(_ holder: UnsafePointer<CChar>, _ connected: Bool, _ inputs:
 @_silgen_name("ac_guard_enable_drop_protection") func ac_guard_enable_drop_protection()
 @_silgen_name("ac_guard_is_holding_locked") func ac_guard_is_holding_locked() -> Bool
 @_silgen_name("ac_guard_is_blocking_own_snapshot") func ac_guard_is_blocking_own_snapshot() -> Bool
+@_silgen_name("ac_guard_is_confirmed_snapshot") func ac_guard_is_confirmed_snapshot() -> Bool
 @_silgen_name("ac_guard_held_locked") func ac_guard_held_locked() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_gateway_lookup_context_locked") func ac_gateway_lookup_context_locked() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_holder_locked") func ac_guard_holder_locked() -> UnsafeMutablePointer<CChar>?

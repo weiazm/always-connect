@@ -584,7 +584,7 @@ recover)
     ;;
 status)
     launchctl print system/$LABEL 2>/dev/null | grep -E "^\s*(state|pid|last exit code) =" || echo "daemon not loaded"
-    for f in guard.json pf-state.json route-state route-ledger; do
+    for f in guard.json pf-release-token pf-state.json route-state route-ledger; do
         [ -e "$SUPPORT/$f" ] && echo "held: $SUPPORT/$f present" || true
     done
     ;;

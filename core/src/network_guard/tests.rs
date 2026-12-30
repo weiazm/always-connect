@@ -606,3 +606,521 @@ fn disable_drop_protection_and_release_suppresses_queued_loads_without_error_and
     assert!(guard.is_holding_locked());
     assert!(!guard.release(None, reason::USER));
 }
+
+#[test]
+fn transient_pfctl_info_error_preserves_token_and_guard_persists_before_load() {
+    // Regression (§145.3, found by C-02 & C-03):
+    // 1. guard.json must already exist on disk BEFORE `pfctl -f -` executes so
+    //    a crash mid-load adopts protection + token instead of flushing via startup-no-record.
+    // 2. A transient `pfctl -s info` failure must NOT drop `self.token` or erase
+    //    `record.token`, so disconnect still returns `-X <token>`.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pfctl.log");
+    let guard_path = dir.path().join("guard.json");
+    let saw_guard_before_load = dir.path().join("saw-guard");
+    let fail_info = dir.path().join("fail-info");
+    std::fs::write(&fail_info, "").unwrap();
+    let tool = write_pfctl_stub(
+        dir.path(),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$*\" in\n\
+               *\" -f -\"*) [ -f '{}' ] && echo yes > '{}' ;;\n\
+               \"-s info\") [ -f '{}' ] && exit 1 ;;\n\
+             esac\n",
+            log.display(),
+            guard_path.display(),
+            saw_guard_before_load.display(),
+            fail_info.display()
+        ),
+    );
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.0.0/16".into()],
+        ..Inputs::default()
+    };
+    // First apply fails confirm_active because `pfctl -s info` exited 1,
+    // yet guard.json was written before `-f -` AND token 10001 must be preserved.
+    assert!(guard.apply(&holder, false, &inputs).is_some());
+    assert!(saw_guard_before_load.exists(), "guard.json must be persisted before pfctl -f - runs");
+    let saved = std::fs::read_to_string(&guard_path).unwrap();
+    assert!(saved.contains("42"), "transient pfctl -s info failure must not erase saved token: {saved}");
+
+    // On release, `-X 42` MUST be invoked (no leaked kernel PF enable reference).
+    let _ = std::fs::remove_file(&fail_info);
+    assert!(!guard.release(None, reason::USER));
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("-X 42"), "release must return preserved PF token: {logged}");
+}
+
+#[test]
+fn persist_failure_still_loads_pf_rules_and_surfaces_notice() {
+    // Regression (§145.3 #B.1): if guard.json cannot be persisted (disk full /
+    // EACCES / EISDIR), PF rules MUST still be loaded and confirmed active, and
+    // a panel notice must be surfaced until a later persist or release clears it.
+    let dir = tempfile::tempdir().unwrap();
+    let tool = write_pfctl_stub(dir.path(), "");
+    let blocker = dir.path().join("guard.json.tmp");
+    std::fs::create_dir(&blocker).unwrap(); // fails write with EISDIR even as root
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.0.0/16".into()],
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, false, &inputs), None, "persist failure must not skip PF loading");
+    assert!(guard.is_holding_locked() && guard.is_blocking_own_snapshot());
+    assert!(std::fs::read_to_string(dir.path().join("rules")).unwrap().contains("block drop out quick all"));
+    assert_eq!(guard.old_state_notice().as_deref(), Some(PERSIST_NOTICE));
+
+    // Once writable again, the next persist clears the notice and writes guard.json cleanly.
+    std::fs::remove_dir(&blocker).unwrap();
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    assert_eq!(guard.old_state_notice(), None);
+    assert!(dir.path().join("guard.json").is_file());
+    assert!(!guard.release(None, reason::USER));
+}
+
+#[test]
+fn release_invalidates_record_before_unloading_pf_so_crash_stays_open() {
+    // Regression (§145.3 #B.2): release_locked must remove guard.json BEFORE
+    // running `pfctl -F rules` so a kill at any point between the two leaves
+    // the network open on restart; if live `pfctl -F rules` fails without a
+    // crash, guard.json is re-persisted so state stays truthful.
+    let dir = tempfile::tempdir().unwrap();
+    let guard_path = dir.path().join("guard.json");
+    let gone_before_flush = dir.path().join("gone-before-flush");
+    let fail_flush = dir.path().join("fail-flush");
+    let log = dir.path().join("pfctl-release.log");
+    let tool = write_pfctl_stub(
+        dir.path(),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$*\" in\n\
+               *\"-F rules\"*)\n\
+                 [ ! -f '{}' ] && echo yes > '{}'\n\
+                 [ -f '{}' ] && exit 1 ;;\n\
+             esac\n",
+            log.display(),
+            guard_path.display(),
+            gone_before_flush.display(),
+            fail_flush.display()
+        ),
+    );
+    let settings = || Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    };
+    let guard = Arc::new(Guard::new(settings()));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    assert!(guard_path.is_file());
+
+    // Live `-F rules` failure: guard.json was removed before `-F`, then re-persisted on error.
+    std::fs::write(&fail_flush, "").unwrap();
+    assert!(guard.release(Some(&holder), reason::USER), "failed flush keeps holding");
+    assert!(gone_before_flush.exists(), "guard.json must be removed before pfctl -F rules runs");
+    assert!(guard_path.is_file(), "live flush failure must re-persist guard.json");
+
+    // Simulate SIGKILL right after guard.json removal, BEFORE `pfctl -F rules` ran:
+    // rules still exist in kernel, guard.json is absent, pf-release-token holds 42 ->
+    // restart must flush open AND return token 42!
+    std::fs::remove_file(&fail_flush).unwrap();
+    let _ = std::fs::remove_file(&log);
+    std::fs::write(dir.path().join("pf-release-token"), "42").unwrap();
+    std::fs::remove_file(&guard_path).unwrap();
+    let restarted = Arc::new(Guard::new(settings()));
+    restarted.adopt_at_start();
+    assert!(!restarted.is_holding_locked());
+    assert!(!restarted.is_blocking_own_snapshot());
+    assert!(std::fs::read_to_string(dir.path().join("rules")).unwrap().is_empty(),
+        "crash between record removal and PF flush must leave network open on restart");
+    assert!(std::fs::read_to_string(&log).unwrap().contains("-X 42"),
+        "crash between record removal and PF flush must still return PF token via pf-release-token");
+    assert!(!dir.path().join("pf-release-token").exists(),
+        "pf-release-token must be cleaned up once returned");
+
+    // Normal release after re-apply: guard.json removed before flush and stays absent.
+    let _ = std::fs::remove_file(&gone_before_flush);
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    assert!(!guard.release(Some(&holder), reason::USER));
+    assert!(gone_before_flush.exists());
+    assert!(!guard_path.exists());
+}
+
+#[test]
+fn crash_after_persist_before_pf_load_adopts_blocking_and_respects_grace() {
+    // Regression (§145.3 #B.3): if the daemon is killed after guard.json is
+    // persisted and before `pfctl -f -` loads rules (even for a plain blocking
+    // hold with connected=false and direct_table=false), adopt_at_start MUST
+    // install the blocking rules AND release them once the grace period expires.
+    let dir = tempfile::tempdir().unwrap();
+    let tool = write_pfctl_stub(dir.path(), "");
+    std::fs::write(dir.path().join("rules"), "").unwrap(); // kernel anchor still empty
+    let saved = Record {
+        boot_session: "B1".into(),
+        token: Some("42".into()),
+        holder: "own:1".into(),
+        connected: false,
+        inputs: Inputs {
+            tunnel_if: "utun5".into(),
+            gateway_ips: vec!["198.51.100.7".into()],
+            physical_if: "en0".into(),
+            allow_networks: vec!["192.168.0.0/16".into()],
+            ..Inputs::default()
+        },
+        direct: None,
+    };
+    std::fs::write(dir.path().join("guard.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_millis(150),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    let g_hook = Arc::clone(&guard);
+    let e_hook = Arc::clone(&expired);
+    guard.set_on_grace_expired(Arc::new(move || {
+        g_hook.release(None, reason::APP_GONE);
+        e_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+    guard.adopt_at_start();
+
+    assert!(guard.is_holding_locked() && guard.is_blocking_own_snapshot());
+    let loaded_rules = std::fs::read_to_string(dir.path().join("rules")).unwrap();
+    assert!(loaded_rules.contains("block drop out quick all"),
+        "adopt_at_start must install blocking rules even when anchor was empty: {loaded_rules}");
+
+    // Without an attached App, the grace timer must release the hold (never stuck forever).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !expired.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "grace period did not release adopted hold");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!guard.is_holding_locked() && !guard.is_blocking_own_snapshot());
+    assert!(std::fs::read_to_string(dir.path().join("rules")).unwrap().is_empty());
+    assert!(!dir.path().join("guard.json").exists());
+}
+
+#[test]
+fn crash_after_reload_persist_before_pf_load_adopts_complete_new_rules() {
+    // Regression (§145.3 #B.4): when switching servers or allowlists writes the
+    // new guard.json and the daemon is killed before the new `pfctl -f -` runs,
+    // adopt_at_start must load the complete new rule set with zero stale old rules.
+    let dir = tempfile::tempdir().unwrap();
+    let guard_path = dir.path().join("guard.json");
+    let snap_path = dir.path().join("guard-mid-reload.json");
+    let capture_next = dir.path().join("capture-next");
+    let tool = write_pfctl_stub(
+        dir.path(),
+        &format!(
+            "case \"$*\" in\n\
+               *\" -f -\"*)\n\
+                 if [ -f '{}' ]; then\n\
+                   rm -f '{}'\n\
+                   cp '{}' '{}'\n\
+                   exit 1\n\
+                 fi ;;\n\
+             esac\n",
+            capture_next.display(),
+            capture_next.display(),
+            guard_path.display(),
+            snap_path.display(),
+        ),
+    );
+    let settings = || Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    };
+    let guard = Arc::new(Guard::new(settings()));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let server_a = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.1".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["10.10.0.0/16".into()],
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, false, &server_a), None);
+
+    // Reload to Server B + Allowlist B; capture guard.json right before `-f -`
+    // executes (leaving Server A rules in kernel), then simulate crash restart.
+    let server_b = Inputs {
+        tunnel_if: "utun6".into(),
+        gateway_ips: vec!["203.0.113.2".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["10.20.0.0/16".into()],
+        ..Inputs::default()
+    };
+    std::fs::write(&capture_next, "").unwrap();
+    let _ = guard.apply(&holder, false, &server_b);
+    assert!(snap_path.is_file(), "new guard.json must be written before pfctl -f -");
+    std::fs::copy(&snap_path, &guard_path).unwrap();
+    assert!(std::fs::read_to_string(dir.path().join("rules")).unwrap().contains("198.51.100.1"),
+        "kernel anchor still held Server A at crash instant");
+
+    let restarted = Arc::new(Guard::new(settings()));
+    restarted.adopt_at_start();
+    restarted.owner_attached();
+    let adopted = std::fs::read_to_string(dir.path().join("rules")).unwrap();
+    assert!(adopted.contains("203.0.113.2") && adopted.contains("10.20.0.0/16"),
+        "restarted guard must load complete new rules: {adopted}");
+    assert!(!adopted.contains("198.51.100.1") && !adopted.contains("10.10.0.0/16"),
+        "restarted guard must not keep stale Server A rules: {adopted}");
+    assert!(!restarted.release(None, reason::USER));
+}
+
+#[test]
+fn atomic_write_and_truncated_guard_json_recovers_cleanly() {
+    // Regression (§145.3 #B.5): writes leave no temp file behind, and a
+    // half-written/truncated guard.json is removed and flushed open at start.
+    let dir = tempfile::tempdir().unwrap();
+    let tool = write_pfctl_stub(dir.path(), "");
+    let settings = || Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    };
+    let guard = Arc::new(Guard::new(settings()));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    assert!(dir.path().join("guard.json").is_file());
+    assert!(!dir.path().join("guard.json.tmp").exists(), "atomic write must leave no .tmp file");
+
+    // Corrupt / truncate guard.json on disk while kernel still holds rules.
+    std::fs::write(dir.path().join("guard.json"), r#"{"bootSession":"B1","token":"42","ho"#).unwrap();
+    let restarted = Arc::new(Guard::new(settings()));
+    restarted.adopt_at_start();
+    assert!(!restarted.is_holding_locked());
+    assert!(!dir.path().join("guard.json").exists(), "truncated guard.json must be removed");
+    assert!(std::fs::read_to_string(dir.path().join("rules")).unwrap().is_empty(),
+        "corrupt guard.json must flush anchor via startup-no-record");
+}
+
+#[test]
+fn unknown_pf_status_reports_unconfirmed_keeps_hold_and_recovers_fast() {
+    // Regression (§145.3 #A): when rules are loaded but `pfctl -s info` stays
+    // unreadable (PfStatus::Unknown):
+    // 1. `is_holding_snapshot` and `is_blocking_own_snapshot` MUST stay true so
+    //    the panel keeps the restore-direct escape hatch and `status` / `wait`
+    //    never falsely claim direct.
+    // 2. `is_confirmed_snapshot` MUST be false so UI/CLI say "正在确认" instead
+    //    of "已拦住".
+    // 3. Engine retries back off exponentially up to 60 s (never 1/s spin).
+    // 4. Even while `pfctl -s info` is STILL failing, releasing recovers direct
+    //    cleanly well within 5 s and clears `is_holding_snapshot`.
+    let dir = tempfile::tempdir().unwrap();
+    let fail_info = dir.path().join("fail-info");
+    std::fs::write(&fail_info, "").unwrap();
+    let tool = write_pfctl_stub(
+        dir.path(),
+        &format!("case \"$*\" in \"-s info\") [ -f '{}' ] && exit 1 ;; esac\n", fail_info.display()),
+    );
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        ..Inputs::default()
+    };
+
+    assert_eq!(guard.apply(&holder, false, &inputs).as_deref(), Some(UNCONFIRMED_ERROR));
+    assert!(guard.is_holding_snapshot(), "unconfirmed hold must still report holding so restore-direct stays available");
+    assert!(guard.is_blocking_own_snapshot(), "unconfirmed hold must still report blocking so status never says direct");
+    assert!(!guard.is_confirmed_snapshot(), "unconfirmed PF status must mark confirmed=false so UI/CLI show 正在确认");
+    assert!(guard.is_holding_locked(), "locked record stays intact for release and crash recovery");
+
+    // Verify engine retry backoff is strictly increasing and capped at 60 s (never 1/s spin).
+    let pauses: Vec<u64> = (1..=8).map(|n| crate::oc_engine::Repair::pause(n).as_secs()).collect();
+    assert_eq!(pauses, vec![1, 2, 4, 8, 16, 32, 60, 60]);
+
+    // While `pfctl -s info` is STILL failing, clicking restore-direct / release
+    // must flush PF and restore direct well within 5 s.
+    let t0 = Instant::now();
+    assert!(!guard.release(Some(&holder), reason::USER));
+    assert!(t0.elapsed() < Duration::from_secs(5), "release took {:?}", t0.elapsed());
+    assert!(!guard.is_holding_snapshot() && guard.is_confirmed_snapshot());
+    assert!(std::fs::read_to_string(dir.path().join("rules")).unwrap().is_empty());
+
+    // Re-apply under failing `-s info`, then recover `-s info`: audit confirms active.
+    assert_eq!(guard.apply(&holder, false, &inputs).as_deref(), Some(UNCONFIRMED_ERROR));
+    assert!(!guard.is_confirmed_snapshot());
+    std::fs::remove_file(&fail_info).unwrap();
+    assert_eq!(guard.audit_pf(&holder), None);
+    assert!(guard.is_blocking_own_snapshot() && guard.is_holding_snapshot() && guard.is_confirmed_snapshot());
+    assert!(!guard.release(None, reason::USER));
+}
+
+#[test]
+fn rollback_after_failed_load_preserves_newly_acquired_token() {
+    // Regression (§145.3): if a reload runs `acquire_enable` (replacing a stale
+    // token after external `pfctl -d` with a fresh token) and the subsequent
+    // `pfctl -f -` fails, rolling back `guard.json` to the prior record MUST
+    // stamp the new token onto the rolled-back record rather than restoring
+    // the stale token.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pfctl.log");
+    let disabled = dir.path().join("disabled");
+    let fail_load = dir.path().join("fail-load");
+    let tool = dir.path().join("pfctl-stub");
+    std::fs::write(&tool, format!(r#"#!/bin/sh
+d=$(dirname "$0")
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+    -E)
+        n=$(( $(cat "$d/tok" 2>/dev/null || echo 0) + 1 ))
+        echo "$n" > "$d/tok"
+        rm -f '{}'
+        echo "Token : 100$n" >&2 ;;
+    '-s info')
+        if [ -f '{}' ]; then echo 'Status: Disabled'; else echo 'Status: Enabled'; fi ;;
+    '-a com.apple/300.AlwaysConnect -s rules')
+        [ -f "$d/rules" ] && cat "$d/rules" ;;
+    *" -f -")
+        [ -f '{}' ] && exit 1
+        cat > "$d/rules" ;;
+    *"-F rules") : > "$d/rules" ;;
+esac
+"#, log.display(), disabled.display(), disabled.display(), fail_load.display())).unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let inputs_a = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.1".into()],
+        physical_if: "en0".into(),
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&holder, false, &inputs_a), None);
+    assert_eq!(guard.held_record_snapshot().unwrap().token.as_deref(), Some("1001"));
+
+    // External `pfctl -d` invalidates 1001; next reload gets fresh 1002 via `-E`,
+    // then `pfctl -f -` fails -> rolled-back record + guard.json MUST carry 1002!
+    std::fs::write(&disabled, "").unwrap();
+    std::fs::write(&fail_load, "").unwrap();
+    let inputs_b = Inputs {
+        tunnel_if: "utun6".into(),
+        gateway_ips: vec!["203.0.113.2".into()],
+        physical_if: "en0".into(),
+        ..Inputs::default()
+    };
+    assert!(guard.apply(&holder, false, &inputs_b).is_some());
+    assert_eq!(guard.held_record_snapshot().unwrap().token.as_deref(), Some("1002"));
+    let saved = std::fs::read_to_string(dir.path().join("guard.json")).unwrap();
+    assert!(saved.contains("\"1002\""), "rolled-back guard.json must store fresh token 1002: {saved}");
+    assert!(!saved.contains("\"1001\""), "rolled-back guard.json must not revert to stale token 1001: {saved}");
+
+    // Release returns the fresh token 1002 cleanly.
+    std::fs::remove_file(&fail_load).unwrap();
+    assert!(!guard.release(Some(&holder), reason::USER));
+    assert!(std::fs::read_to_string(&log).unwrap().contains("-X 1002"));
+}
+
+#[test]
+fn failed_token_release_retains_and_reuses_token_without_duplicate_enable() {
+    // Regression (§145.3 #C): if `pfctl -X <token>` fails on release, `Pfctl`
+    // retains the token; the next enable MUST reuse it without running a second
+    // `pfctl -E` (which would leak the old kernel token), and a later release
+    // returns `-X <token>` cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pfctl.log");
+    let fail_x = dir.path().join("fail-x");
+    let tool = write_pfctl_stub(
+        dir.path(),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$*\" in\n\
+               \"-X \"*) [ -f '{}' ] && exit 1 ;;\n\
+             esac\n",
+            log.display(),
+            fail_x.display(),
+        ),
+    );
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        ..Inputs::default()
+    };
+
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    std::fs::write(&fail_x, "").unwrap();
+    assert!(!guard.release(Some(&holder), reason::USER));
+
+    // Next apply MUST reuse retained token 42 without calling a second `-E`.
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let enable_count = calls.lines().filter(|l| *l == "-E").count();
+    assert_eq!(enable_count, 1, "retained token must be reused without a duplicate -E: {calls}");
+    assert_eq!(guard.held_record_snapshot().unwrap().token.as_deref(), Some("42"));
+
+    // Once `-X` recovers, release returns the retained token cleanly.
+    std::fs::remove_file(&fail_x).unwrap();
+    assert!(!guard.release(Some(&holder), reason::USER));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let x_count = calls.lines().filter(|l| *l == "-X 42").count();
+    assert!(x_count >= 2, "release must retry -X 42 after earlier failure: {calls}");
+}

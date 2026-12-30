@@ -65,7 +65,9 @@ if [ "$*" = "-E" ]; then
     echo "Token : 1000$n" >&2
 fi
 case "$*" in
-    '-s info') echo 'Status: Enabled' ;;
+    '-s info')
+        [ -f "$D/pfctl-fail-info" ] && exit 1
+        echo 'Status: Enabled' ;;
     '-s rules') echo 'anchor "com.apple/300.AlwaysConnect" all' ;;
     '-a com.apple/300.AlwaysConnect -s rules') cat "$D/current.rules" 2>/dev/null || true ;;
     '-a com.apple/300.AlwaysConnect -F rules')
