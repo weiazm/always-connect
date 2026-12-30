@@ -535,3 +535,84 @@ while :; do sleep 0.05; done
     assert_eq!(h.starts(), vec!["password secret-password"]);
     h.stop_and_cleanup();
 }
+
+/// 9. Cap reached -> single fallback login asks phone ONCE and succeeds (saving
+/// SESSION2 from `> Cookie: webvpn=SESSION2`), then tunnel CONNECT hits 503
+/// again for 7+ more attempts before recovering: MUST reuse SESSION2 without
+/// asking for a second phone confirmation or sending password again.
+#[test]
+fn fallback_login_succeeds_then_tunnel_503_never_asks_phone_again() {
+    let script = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+n=$(wc -l < "$D/starts.log" | tr -d ' ')
+if [ "$fed" = "password" ]; then
+    # Simulate phone confirmation wait (enters state 3 AwaitingApproval once),
+    # then auth POST succeeds issuing SESSION2, then CSTP CONNECT gets 503.
+    printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$cred"
+    sleep 0.12
+    echo 'Got HTTP response: HTTP/1.1 200 OK'
+    echo '> CONNECT /CSCOSSLC/tunnel HTTP/1.1'
+    echo '> Cookie: webvpn=SESSION2'
+    echo '< Retry-After: 1'
+    echo 'VPN service unavailable; reason: <unknown>' >&2
+    exit 1
+fi
+if [ "$n" -le 13 ]; then
+    echo '< Retry-After: 1'
+    echo 'VPN service unavailable; reason: <unknown>' >&2
+    exit 1
+fi
+echo 'Got CONNECT response: HTTP/1.1 200 CONNECTED'
+echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+while :; do sleep 0.05; done
+"#;
+    let h = ProbeHarness::new("503-after-fallback-login", script, |c| {
+        c.approval_quiet_secs = 0.04;
+        c.test_transient_max_attempts = Some(5);
+        c.test_retry_after_cap = Some(0.05);
+    });
+    h.seed_session("SESSION1");
+    h.arm_login_hold();
+    h.engine.start();
+    assert!(
+        wait_for(WAIT, || h.details.lock().unwrap().iter().any(|(c, _)| *c == 4)),
+        "expected recovery on SESSION2 after post-login 503 burst; starts={:?} details={:?}",
+        h.starts(),
+        h.details.lock().unwrap()
+    );
+    let starts = h.starts();
+    let pw_indices: Vec<usize> = starts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.starts_with("password ").then_some(i))
+        .collect();
+    assert_eq!(
+        pw_indices,
+        vec![5],
+        "must re-login with password exactly ONCE at cap=5 and NEVER again when post-login CONNECT hits 503: {starts:?}"
+    );
+    assert!(starts[..5].iter().all(|s| s == "cookie SESSION1"), "{starts:?}");
+    assert!(starts[6..].iter().all(|s| s == "cookie SESSION2"), "{starts:?}");
+    let mut prev_code = -1;
+    let phone_episodes = h
+        .details
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(code, _)| {
+            let entered = *code == 3 && prev_code != 3;
+            prev_code = *code;
+            entered
+        })
+        .count();
+    assert_eq!(
+        phone_episodes, 1,
+        "must ask for phone confirmation at most ONCE even when post-login CONNECT hits 503 repeatedly"
+    );
+    assert!(h.saw_detail(LOGIN_SERVER_UNAVAILABLE));
+    assert_eq!(h.pf_flushes(), 0, "drop protection must never flush");
+    h.stop_and_cleanup();
+}
