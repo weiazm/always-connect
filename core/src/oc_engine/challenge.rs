@@ -341,6 +341,7 @@ fn sent_fields(line: &str) -> Vec<(&str, std::ops::Range<usize>)> {
 
 /// A login request with every value but the user name masked: a code can
 /// travel in a field of any name, case, or attribute set (review-a #4).
+#[cfg(test)]
 pub(super) fn mask_request(line: &str) -> String {
     let mut in_auth = false;
     let mut in_secret_tag = None;
