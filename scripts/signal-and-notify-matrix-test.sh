@@ -22,7 +22,8 @@ swiftc -O -parse-as-library -module-name AlwaysConnectHelper \
 T="$WORK/helper-sigint"
 mkdir -p "$T/support"
 cp "$ROOT/core/scripts/fake-openconnect.sh" "$T/openconnect"
-chmod +x "$T/openconnect"
+cp "$ROOT/core/scripts/fake-pfctl.sh" "$T/pfctl"
+chmod +x "$T/openconnect" "$T/pfctl"
 set +e
 (
     printf 'pw\n' | ALWAYSCONNECT_TEST_ROOT="$T" ALWAYSCONNECT_NO_ROUTES=1 FAKE_UP_SECONDS=60 \
@@ -35,6 +36,16 @@ set +e
         sleep 0.1
     done
     kill -INT "$PID" 2>/dev/null || true
+    for _ in $(seq 1 150); do
+        kill -0 "$PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$PID" 2>/dev/null; then
+        echo "TIMEOUT: HelperMain run-once did not exit within 15 s after SIGINT" >&2
+        kill -9 "$PID" 2>/dev/null || true
+        wait "$PID" 2>/dev/null || true
+        exit 124
+    fi
     wait "$PID"
 )
 RC=$?
