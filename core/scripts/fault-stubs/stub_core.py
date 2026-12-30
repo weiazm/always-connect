@@ -746,6 +746,16 @@ def _handle_route_helper(root: Path, args: list[str], fake_success: bool) -> int
         if saved:
             if run_cmd([route_bin, "-n", "change", "default", physgw]) != 0:
                 ok = False
+            # Read back the default route like real route_owner.rs (DESIGN §78)
+            # so a `fake_success` from `route change` never unlinks the ledger
+            # while default still points into the tunnel.
+            rt_state = _read_json(root / "fake-routes.json", {})
+            default_row = next(
+                (r for r in rt_state.get("routes", []) if r.get("dst") == "default" and not r.get("ifscope")),
+                None,
+            )
+            if not default_row or default_row.get("netif") == tun or default_row.get("gateway") != physgw:
+                ok = False
             if saved.get("gateway"):
                 run_cmd([route_bin, "-n", "delete", "-host", saved["gateway"]])
         sc_rc = run_cmd([scutil_bin], f"open\nremove State:/Network/Service/{tun}/IPv4\nremove State:/Network/Service/{tun}/DNS\nclose\n")

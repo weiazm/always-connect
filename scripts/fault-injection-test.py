@@ -286,6 +286,7 @@ def main() -> int:
 
         print(f"running {len(tasks)} fault-injection cases (mode={args.mode}, jobs={args.jobs})", flush=True)
         passed = 0
+        os_boundary = 0
         failed = 0
         t0 = time.monotonic()
 
@@ -306,11 +307,16 @@ def main() -> int:
                 ok, msg = fut.result()
                 if ok:
                     passed += 1
+                    if msg.startswith("OS_BOUNDARY "):
+                        os_boundary += 1
                 else:
                     failed += 1
                     print(f"FAIL: {msg}", flush=True)
         elapsed = time.monotonic() - t0
-        print(f"fault-injection summary: total={passed + failed} passed={passed} failed={failed} elapsed={elapsed:.1f}s")
+        print(
+            f"fault-injection summary: total={passed + failed} passed={passed} "
+            f"(os_boundary={os_boundary}) failed={failed} elapsed={elapsed:.1f}s"
+        )
         return 0 if failed == 0 else 1
     finally:
         shutil.rmtree(work, ignore_errors=True)
