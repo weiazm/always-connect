@@ -66,6 +66,7 @@ extension HelperSession {
             engine = nil
             activeParameters = nil
             stoppingEngine = nil
+            stoppingParameters = nil
             stoppingDeadline = nil
             return list
         }

@@ -8366,3 +8366,29 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 残留进程提示：后台服务始终无法结束导致暂未重新登记时，`# 6 verify` 在普通恢复、清理检查和网页仍打不开三种回执中均明确提示下一步「请重启电脑，重启后后台服务会恢复正常（本程序开机时不会封网）」。
   - 面板与防重连：`HelperClient.resettingNetwork` 改为 `@Published`（同步进设置进程快照）；恢复期间 `PanelView` 在 `!manager.helperAvailable` 分支优先显示「正在恢复网络…」，不闪出「后台服务未运行：断线时无法封网 · 安装后台服务」，`HelperClient` 跳过 `refreshStatus()` 与 `probeHelperUnavailable`，且 `helperTransportLost` 传入 `resetting: resettingNetwork` 由 Rust 状态机（`core/src/on_demand/runtime.rs`）抑制 `recover_service`，不会自动重连 VPN。
 - **验证级别**：脚本级（`scripts/reset-network-test.sh` 的 `from-app-race-harness.sh`、`interrupt-harness.sh` 与 `# 6 verify` 断言覆盖 4 种竞争、TERM/HUP/INT/异常退出中断兜底及残留进程重启提示；`scripts/helper-installer-test.sh` 覆盖面板状态与防自动重连接线；去掉修复前均确认失败）。真机/虚拟机全链路待集成后回归。
+
+## 一百五十五、第二轮用户路径对照修复：新旧升级混用、断线保护/出口连点竞态与跨重启令牌（2026-12-30）
+
+第二轮按 12 条真实用户操作路径将集成代码与 `v0.7.33` 逐行对照审查后，本批收口下列 12 处产品缺陷与回归验证（含 `0.7.33 → 0.7.36` 混用期虚拟机用例 `MIG-05`）：
+
+### 155.1 后台服务与核心引擎修复（R2-8A、R2-8B、R2-1A、R2-7B）
+- **无证书直连中途开断线保护卡死预登录封网（R2-8A）**：`Sources/Helper/HelperDaemon.swift` `connect` 去重条件由 `activeParameters == parameters` 改为 `activeParameters == parameters && preparedLogin == nil && pendingLogin == nil`，避免无证书（`relay == nil`）连接进行中打开断线保护、`startLoginHolder()` 接管并挂起预登录封网后，后续同凭据 `connect` 误早退、旧引擎被 superseded 永远无法切入连接态规则而把用户卡死在封网里。
+- **出口保护与断线保护连点交接期误清会话 Cookie（R2-8B）**：`HelperDaemon` 新增 `stoppingParameters` 记录 `startEngine` 交接中旧引擎的参数（手动断开 `releaseEverythingLocked` 与关停 `HelperDaemon+Shutdown.swift` 显式清 `nil`）。交接期间若因连点再次进入同账号 `startEngine`，按 `stoppingParameters` 判定 `sameLogin = true`，不再误判为换号而清空 `session.json`。另将底部 `@_silgen_name` 声明移至 `Sources/Helper/HelperDaemon+FFI.swift` 保持文件低于 1400 行门禁。
+- **`pf-release-token` 跨重启不误归还（R2-1A）**：`core/src/network_guard.rs` `write_release_token` 保持第 1 行纯数字令牌兼容救急/卸载脚本，并在第 2 行写入 `boot=<boot_id>`；`read_release_token_state` 区分当前开机与跨重启旧令牌，`adopt_at_start` 跨重启启动时直接清除旧开机残留令牌且不装入 `s.pf.token`。
+- **3xx 重定向不计入暂时性失败预算（R2-7B）**：`core/src/oc_engine/hand_back.rs` 将 `HTTP/1.x 300..=399` 归入 `GatewayReply::None`，避免正常网关重定向消耗暂时性重试次数或过早触发密码重登。
+
+### 155.2 App 侧混用期兼容、切换取消与超时对账（R2-10A/B/C、R2-7A、R2-5A/5B、R2-8C/D/E、低项 1/5）
+- **新 App 配旧版 `v0.7.33` 后台服务混用期（R2-10A/B/C、低项 5）**：
+  - `HelperClient.updateNetworkHeld` 在 `!HelperInstaller.installedHelperMatchesBundle` 时直接回落 `fetchNetworkHeld`（`getNetworkHeld`），不再经 `egressRPC` 返回 `nil` 导致掉线封网时界面与 CLI 谎报 `holding = false`（R2-10A）；
+  - `resumeOwnSessionIfOrphaned` 在旧版后台服务上已连接且开着断线保护时不触发孤儿重连误打断，`startStoredConnection` 因旧版后台服务早退时复位 `loginIntentActive = false`（R2-10B）；
+  - `syncProxyOnly()` 在连着旧版后台服务期间（`installedHelperOutdated && state != .disconnected`）跳过向旧服务推送退化直连名单，保留已生效的 `tunneldns` 策略（R2-10C）；
+  - `ActionConfiguration.egressSaveFailureMessage` 与 `ActionDispatcher` 在旧版后台服务导致保存出口保护失败时，明确提示「后台服务还是旧版本，请先更新后台服务后再修改出口保护。」（低项 5）。
+- **状态同步、切换与连点竞态（R2-7A、R2-5A/5B、R2-8C/D/E、低项 1）**：
+  - 面板关闭时一旦进入持锁拦截，`updateNetworkHeld` 主动触发 `refreshPfConfirmed()` 刷新 `pfConfirmed`，断开且无锁后自动复位 `pfConfirmed = true`（R2-7A）；
+  - `restartSession` 引入 `restartSessionGeneration` 代次取消令牌（被 `disconnect`/`disconnectByUser`/`switchServer`/`reconnect` 立即作废），并在重连前串联 `whenOwnEngineStopped` → `getStatus` → `fetchNetworkHeld` 确认直连（R2-5A）；`switchServer` 立即复位 `preparingEngine = false`（R2-5B），且若正处于已武装 2.5 秒冷登录准备窗口（`pendingProtectedStart != nil`），主动调用 `disconnect()` 撤销后台服务的 `pendingLogin` 定时器防止 2.5 秒后误封网，失败才保留恢复直连提示（低项 1）；
+  - `applyEgress` 发送前先 `proxyOnlyStartup.cancel()` 防止在途只开代理启动覆写新出口配置（R2-8C）；同版本后台服务下 `pushDropProtection` 3 秒超时不再锁死 `helperIgnoresDropSetting = true` 并调用 `refreshHeld()` 对账（R2-8D）；同版本后台服务下 `applyEgress` 3 秒超时（`answer == nil`）回推已持久化配置 `stored` 对齐后台服务与界面（R2-8E）。
+
+### 155.3 验证级别
+- **Rust 单测**：`hand_back::tests`（4/4，先证 301 红灯后绿）与 `network_guard::tests`（33/33，先证跨重启 `pf-release-token` 红灯后绿）。
+- **Swift 整环与单元测试**：`scripts/session-test.sh` 新增 `drop-on-mid-connect-no-relay-starts-new-engine`（R2-8A）与 `drop-off-on-with-egress-keeps-session-cookie`（R2-8B），均先证红灯后与 6 条交接/重连回归共 8/8 绿灯；`scripts/gateway-status-test.sh`（R2-10A/7A 红→绿）与新增 `scripts/round2-app-fixes-test.sh`（R2-8D/8E、低项 1/5 红→绿，及 R2-5A/5B、R2-8C、R2-10C 全绿，已接入 `scripts/local-checks.sh`）。
+- **虚拟机回归用例（已编写并登记，待虚拟机队列执行）**：`MIG-05`（`scripts/vm-tests/service_cases.py:case_mig_05` + `scripts/vm-tests/cases_service.rb:case_mig_05` + `spec/vm-tests/cases.toml`），安装 `v0.7.33` 并开启断线保护与出口保护连上隧道，保留旧后台服务替换候选版 App，依次验证混用期隧道 DNS 保留、掉线封网持锁、断开、恢复网络，再更新后台服务并确认自动重新接上。

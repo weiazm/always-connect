@@ -1775,6 +1775,84 @@ struct SessionHarness {
             check(ticket2 != 0, "cold-login armLoginDeadline succeeds again after drop-off reset (ticket=\(ticket2))")
             if ticket2 != 0 { firewall.cancelLoginDeadline(ticket2) }
             assertReleased(scenario)
+        case "drop-on-mid-connect-no-relay-starts-new-engine":
+            // Round-2 review R2-8A: without client cert (relay == nil), turning drop
+            // protection ON while an unprotected connect is in flight calls
+            // startLoginHolder() (which supersedes the old engine and arms pre-login PF).
+            // The subsequent connect() with identical server/group/user/password MUST
+            // start a new engine rather than returning early on activeParameters == parameters;
+            // otherwise the superseded old engine cannot install connected PF rules and the
+            // user stays permanently wedged behind pre-login blocking PF.
+            let server = "vpn.example.test"
+            let support = CLIOrchestrator.defaultSupportDir
+            try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
+            check(LoginGatewayCache.rememberConnected(in: support, target: GatewayAddress(server)!, peer: "198.51.100.7"),
+                  "gateway cached")
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "drop protection off initially")
+            setenv("FAKE_CONNECT_DELAY", "2", 1)
+            defer { unsetenv("FAKE_CONNECT_DELAY") }
+            check(connect(session) == true, "unprotected connect started")
+            check(waitFor(3) { let st = status(session); return st != 0 && st != 4 }, "initial engine in flight")
+            let prepOk: Bool? = sync { reply in
+                session.beginProtectedLogin(server, candidate: "198.51.100.7") { ok, _, _ in reply(ok) }
+            }
+            check(prepOk == true, "protected login superseded old engine and armed pre-login PF")
+            let loginHolder = NetworkGuard.shared.holderLocked
+            check(!lastRules().contains("utun99"), "pre-login PF blocks tunnel before new engine connects")
+            unsetenv("FAKE_CONNECT_DELAY")
+            check(connect(session) == true, "protected connect with same credentials accepted")
+            check(waitFor(10) {
+                status(session) == SessionDriverClient.State.connected.rawValue
+                    && lastRules().contains("utun99")
+                    && NetworkGuard.shared.holderLocked != loginHolder
+            }, "new engine must replace pre-login PF with connected tunnel rules (holder=\(NetworkGuard.shared.holderLocked ?? "nil"), loginHolder=\(loginHolder ?? "nil"))")
+            check(disconnect(session), "disconnect replied")
+            _ = waitFor(15) {
+                (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
+            }
+            assertReleased(scenario)
+        case "drop-off-on-with-egress-keeps-session-cookie":
+            // Round-2 review R2-8B: toggling egress / drop protection while an
+            // outgoing engine is still in stoppingEngine (engine == nil,
+            // activeParameters == nil) must NOT treat a same-login connect as a
+            // different login and wipe session.json.
+            let server = "vpn.example.test"
+            let support = CLIOrchestrator.defaultSupportDir
+            try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
+            check(LoginGatewayCache.rememberConnected(in: support, target: GatewayAddress(server)!, peer: "198.51.100.7"),
+                  "gateway cached")
+            let group = EgressProtection.Group(id: 1, name: "Fixture", enabled: true, sites: ["site.example"], expect: ["ZZ"])
+            let egressJSON = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: true, groups: [group])), as: UTF8.self)
+            setenv("FAKE_STOP_DELAY", "2", 1)
+            defer { unsetenv("FAKE_STOP_DELAY") }
+            check(sync { session.setDropProtection(true, withReply: $0) } == true, "drop protection on")
+            check(connect(session) == true, "initial connect accepted")
+            check(waitFor(10) { status(session) == SessionDriverClient.State.connected.rawValue }, "tunnel up")
+            let cookieURL = CookieStore.defaultFileURL
+            let seed = "{\"gateway\":\"\(server)\",\"cookie\":\"webvpn=KEEPME\"}\n"
+            try! seed.write(to: cookieURL, atomically: true, encoding: .utf8)
+            // Enabling egress triggers restartForEgressChange() -> moves engine to
+            // stoppingEngine (winding down for FAKE_STOP_DELAY=2s) and clears engine/activeParameters.
+            check(sync { session.setEgressProtection(egressJSON, withReply: $0) } == true, "egress on starts handover")
+            // Rapidly toggle drop protection off->on and reconnect with the SAME login
+            // while stoppingEngine is still winding down.
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "drop protection off")
+            check(sync { session.setDropProtection(true, withReply: $0) } == true, "drop protection on again")
+            let prepOk: Bool? = sync { reply in
+                session.beginProtectedLogin(server, candidate: "198.51.100.7") { ok, _, _ in reply(ok) }
+            }
+            check(prepOk == true, "protected login prepared")
+            check(connect(session) == true, "same-login reconnect accepted while stoppingEngine active")
+            let kept = (try? String(contentsOf: cookieURL, encoding: .utf8))?.contains("KEEPME") == true
+            check(kept, "session.json cookie must NOT be wiped on same-login rapid toggle")
+            check(waitFor(10) { status(session) == SessionDriverClient.State.connected.rawValue }, "reconnected after rapid toggle")
+            check(disconnect(session), "disconnect replied")
+            _ = waitFor(15) {
+                (sync { reply in session.getSessionInfo { reason, _ in reply(reason) } } ?? 0) == 1
+            }
+            assertReleased(scenario)
         default:
             print("unknown scenario \(scenario)")
             failures += 1

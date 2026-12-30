@@ -482,11 +482,18 @@ extension ActionDispatcher {
         }
     }
 
+    static func egressSaveFailureMessage(retryHint: Bool = false) -> String {
+        if HelperInstaller.installedHelperOutdated {
+            return "后台服务还是旧版本，请先更新后台服务后再修改出口保护。"
+        }
+        return retryHint ? "出口保护没有改成，请在出口保护页重试。" : "出口保护没有改成。"
+    }
+
     static func saveEgress(_ config: EgressProtection, previous: EgressProtection?,
                            finish: @escaping (Reply) -> Void) {
         HelperClient.shared.saveEgress(config, replacing: previous) { ok in
             if ok { notifyPreferencesChanged() }
-            finish(ok ? .success() : .failure("failed", "出口保护没有改成。"))
+            finish(ok ? .success() : .failure("failed", egressSaveFailureMessage()))
         }
     }
 
@@ -711,7 +718,7 @@ extension ActionDispatcher {
         }
         if writeEgressNow { complete(.success()); return }
         client.restoreEgress(next.egressProtection, replacing: beforeEgress) { ok in
-            complete(ok ? .success() : .failure("failed", "出口保护没有改成。"))
+            complete(ok ? .success() : .failure("failed", egressSaveFailureMessage()))
         }
     }
 }

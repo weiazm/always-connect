@@ -323,6 +323,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// disconnects give up.
     var relay: CertificateRelay?
     var relayGeneration = 0
+    var restartSessionGeneration: UInt64 = 0
 
     /// Unreadable stored settings warning; original data was backed up verbatim (§139, F-29).
     @Published var unreadableSettingsNotice: String?
@@ -532,20 +533,28 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             if phase == .disconnected {
                 guard let held else { return }
                 self.networkHeld = held
+                if !held && !self.pfConfirmed { self.pfConfirmed = true }
+                if held { self.refreshPfConfirmed() }
                 if held && self.loginGatewayReadiness != .idle { self.resetGatewayPreparation() }
                 // A lookup that ended as "network unknown" (a late service reply or a
                 // passing hold) starts again once the service confirms direct (DESIGN §68.4).
                 if !held && [.idle, .networkUnknown].contains(self.loginGatewayReadiness) { self.prepareGatewayWhileDirect() }
-            } else if let held, self.networkHeld != held {
-                self.networkHeld = held
+            } else if let held {
+                if self.networkHeld != held { self.networkHeld = held }
+                if held { self.refreshPfConfirmed() }
             }
         }
         if phase == .disconnected {
             fetchNetworkHeld(completion: apply)
         } else if phase == .connected {
             networkHeld = false
-        } else {
+            if !pfConfirmed { pfConfirmed = true }
+        } else if HelperInstaller.installedHelperMatchesBundle {
             egressRPC({ $0.getOwnProtectionHeld(withReply: $1) }, completion: apply)
+        } else {
+            // Outdated Helper (e.g. v0.7.33 during upgrade): fall back to getNetworkHeld
+            // so drop protection holds stay truthfully reported in UI and CLI (R2-10A).
+            fetchNetworkHeld(completion: apply)
         }
     }
 
