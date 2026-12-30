@@ -838,6 +838,14 @@ impl Shared {
         }
         if c.tunnel_if.is_some() {
             let _ = self.settle_tunnel_stability(c);
+            c.cookie_fallback_used = false;
+            c.force_password_once = false;
+            c.transient_password_in_flight = false;
+            c.captured_cookie_in_attempt = false;
+            c.transient_password_attempted_at = None;
+            c.silent_since = None;
+            c.transient_since = None;
+            c.transient_attempts = 0;
             c.tunnel_connected_at_ms = Some(self.now_ms());
             c.server_disconnected = false;
             c.server_disconnect_reason = None;

@@ -487,6 +487,13 @@ fn script_tun_reconnect_settles_stability_refreshes_connected_time_and_reroutes(
         clock.store(1_100_000, Ordering::SeqCst);
         c.server_disconnected = true;
         c.server_disconnect_reason = Some("stale".into());
+        c.transient_attempts = 3;
+        c.transient_since = Some(Instant::now());
+        c.cookie_fallback_used = true;
+        c.force_password_once = true;
+        c.transient_password_in_flight = true;
+        c.transient_password_attempted_at = Some(Instant::now());
+        c.silent_since = Some(Instant::now());
         c.reroute_log.lock().unwrap().clear();
         engine.shared.finish_script_tun_reconnect(&mut c);
         assert_eq!(c.tunnel_if.as_deref(), Some("lo0"));
@@ -494,6 +501,12 @@ fn script_tun_reconnect_settles_stability_refreshes_connected_time_and_reroutes(
             "finish_script_tun_reconnect must refresh tunnel_connected_at_ms to the reconnect timestamp");
         assert!(!c.server_disconnected && c.server_disconnect_reason.is_none(),
             "finish_script_tun_reconnect must clear stale server_disconnected flags");
+        assert_eq!(c.transient_attempts, 0,
+            "finish_script_tun_reconnect must reset transient_attempts");
+        assert!(c.transient_since.is_none() && !c.cookie_fallback_used
+            && !c.force_password_once && !c.transient_password_in_flight
+            && c.transient_password_attempted_at.is_none() && c.silent_since.is_none(),
+            "finish_script_tun_reconnect must reset transient gateway fallback state like handle_hook(connect)");
         assert!(c.reroute_log.lock().unwrap().contains(&crate::reroute::CONNECTION),
             "finish_script_tun_reconnect must request reroute::CONNECTION so apps reconnect on the new tunnel");
 
