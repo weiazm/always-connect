@@ -602,7 +602,8 @@ fn parse_https_redirect_and_preparation_guards_reject_unsafe_redirects_and_stale
     assert_eq!(prep.take_for_intent(Some(&cur8443), t0 + Duration::from_millis(200)), None);
     assert_eq!(prep.status(&cur443, t0 + Duration::from_millis(200)), PreparationStatus::Idle);
 
-    // Non-usable failure statuses map accurately.
+    // Non-usable failure statuses map accurately (re-arm after take_for_intent suspended state).
+    prep.confirm_direct();
     for (res, expected) in [
         (Some(PreparedGateway::CertificateRejected), PreparationStatus::CertificateRejected),
         (Some(PreparedGateway::DnsFailed), PreparationStatus::DnsFailed),
