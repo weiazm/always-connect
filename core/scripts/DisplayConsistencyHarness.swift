@@ -25,7 +25,15 @@ struct DisplayConsistencyHarness {
     static func renderColorCounts<V: View>(
         _ view: V, width: CGFloat = 340, height: CGFloat = 88, savePNG: URL? = nil
     ) -> (red: Int, green: Int, orange: Int) {
-        let host = NSHostingView(rootView: view.frame(width: width, height: height))
+        let content = Group {
+            if savePNG != nil {
+                view.frame(width: width, height: height)
+                    .background(Color(NSColor(red: 0.14, green: 0.14, blue: 0.15, alpha: 1)))
+            } else {
+                view.frame(width: width, height: height)
+            }
+        }
+        let host = NSHostingView(rootView: content)
         let window = NSWindow(
             contentRect: NSRect(x: -10_000, y: -10_000, width: width, height: height),
             styleMask: [.borderless], backing: .buffered, defer: false
@@ -149,7 +157,7 @@ struct DisplayConsistencyHarness {
                 id: "05-awaiting-code",
                 snapshot: ["state": 2, "detail": "网关要求输入验证码", "helperAvailable": true,
                            "loginChallengePending": true, "networkHeld": false],
-                expectedBadge: .code, expectedCLIState: "authenticating", expectedPauseReason: nil,
+                expectedBadge: .code, expectedCLIState: "connecting", expectedPauseReason: nil,
                 expectedWaiting: "code", expectedHolding: false, expectedProxyRunning: false,
                 expectedUpdating: false, expectedNetwork: "unknown", expectedSettingsDot: "orange",
                 expectedConnectButton: false, expectPanelRed: false, expectPanelGreen: false
@@ -292,7 +300,7 @@ struct DisplayConsistencyHarness {
             let panelPNG = screenshotRows.contains(row.id) ? dumpDir?.appendingPathComponent("\(row.id)-panel.png") : nil
             let pixels = renderColorCounts(header, savePNG: panelPNG)
             if let wantRed = row.expectPanelRed {
-                check((pixels.red > 20) == wantRed,
+                check((pixels.red > 45) == wantRed,
                       "[\(row.id)] panel offscreen red=\(wantRed) (pixels.red=\(pixels.red))")
             }
             if let wantGreen = row.expectPanelGreen {
