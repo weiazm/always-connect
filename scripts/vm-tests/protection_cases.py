@@ -45,7 +45,7 @@ APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
 # Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb,
 # cases_chaos.rb, cases_env.rb, cases_time.rb, cases_soak.rb).
-CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|30)|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-0[1-8]|TIME-0[1-4]|SOAK-0[12])\z/
+CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|30)|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|10)|TIME-0[1-4]|SOAK-0[12])\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -581,6 +581,7 @@ at_exit { put_app_back }
 observer_limit = case case_id
                  when 'SOAK-02' then 3600
                  when 'SOAK-01' then 600
+                 when 'ENV-10' then 490
                  when 'CHAOS-01' then 490
                  else 300
                  end
@@ -787,7 +788,7 @@ def _panel_caption(rows, holding):
 @contextmanager
 def root_observer(guest, output, case_id):
     """Run the case's guest-root half: firewall reads, the en0 capture and the kills."""
-    observer_timeout = 510 if case_id == "CHAOS-01" else 310
+    observer_timeout = {"SOAK-02": 3620, "SOAK-01": 620, "CHAOS-01": 510, "ENV-10": 510}.get(case_id, 310)
     with ThreadPoolExecutor(max_workers=1) as worker:
         observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", _OBSERVER, case_id, timeout=observer_timeout)
         try:
