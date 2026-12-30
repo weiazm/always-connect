@@ -17,11 +17,13 @@ import chaos_cases  # noqa: E402
 import protection_cases  # noqa: E402
 
 
-def _ruby_plan(seed, *, count=14, max_steps=None, skip_steps=()):
+def _ruby_plan(seed, *, count=14, max_steps=None, skip_steps=(), overlap=False, overlap_rate=0.5):
     skip_ruby = "[" + ", ".join(str(n) for n in skip_steps) + "]"
+    overlap_ruby = "true" if overlap else "false"
     code = (
         f"require 'json'; load {(RUNNER / 'cases_chaos.rb').as_posix()!r}; "
-        f"puts JSON.generate(chaos_plan({seed}, count: {count}, max_steps: {max_steps or 'nil'}, skip_steps: {skip_ruby}))"
+        f"puts JSON.generate(chaos_plan({seed}, count: {count}, max_steps: {max_steps or 'nil'}, "
+        f"skip_steps: {skip_ruby}, overlap: {overlap_ruby}, overlap_rate: {overlap_rate}))"
     )
     out = subprocess.run(["/usr/bin/ruby", "-e", code], check=True, capture_output=True, text=True).stdout
     return json.loads(out)
@@ -202,14 +204,35 @@ puts JSON.generate([r1, r2, r3])
             "total_steps": chaos_cases.DEFAULT_TOTAL_STEPS,
             "max_steps": None,
             "skip_steps": [],
+            "overlap": False,
+            "overlap_rate": 0.0,
         })
         self.assertEqual(
             chaos_cases.chaos_parameters({
                 "ALWAYSCONNECT_CHAOS_SEED": "77",
                 "ALWAYSCONNECT_CHAOS_STEPS": "5",
                 "ALWAYSCONNECT_CHAOS_SKIP": "5, 3, 3",
+                "ALWAYSCONNECT_CHAOS_OVERLAP": "1",
             }),
-            {"seed": 77, "total_steps": chaos_cases.DEFAULT_TOTAL_STEPS, "max_steps": 5, "skip_steps": [3, 5]},
+            {
+                "seed": 77,
+                "total_steps": chaos_cases.DEFAULT_TOTAL_STEPS,
+                "max_steps": 5,
+                "skip_steps": [3, 5],
+                "overlap": True,
+                "overlap_rate": chaos_cases.DEFAULT_OVERLAP_RATE,
+            },
+        )
+        self.assertEqual(
+            chaos_cases.chaos_parameters({"ALWAYSCONNECT_CHAOS_OVERLAP_RATE": "0.75"}),
+            {
+                "seed": chaos_cases.DEFAULT_SEED,
+                "total_steps": chaos_cases.DEFAULT_TOTAL_STEPS,
+                "max_steps": None,
+                "skip_steps": [],
+                "overlap": True,
+                "overlap_rate": 0.75,
+            },
         )
         with self.assertRaises(ValueError):
             chaos_cases.chaos_parameters({"ALWAYSCONNECT_CHAOS_SEED": "not-an-int"})
@@ -219,6 +242,12 @@ puts JSON.generate([r1, r2, r3])
             chaos_cases.chaos_parameters({"ALWAYSCONNECT_CHAOS_SKIP": "0,2"})
         with self.assertRaises(ValueError):
             chaos_cases.chaos_parameters({"ALWAYSCONNECT_CHAOS_SKIP": "3,abc"})
+        with self.assertRaises(ValueError):
+            chaos_cases.chaos_parameters({"ALWAYSCONNECT_CHAOS_OVERLAP": "maybe"})
+        with self.assertRaises(ValueError):
+            chaos_cases.chaos_parameters({"ALWAYSCONNECT_CHAOS_OVERLAP_RATE": "0"})
+        with self.assertRaises(ValueError):
+            chaos_cases.chaos_parameters({"ALWAYSCONNECT_CHAOS_OVERLAP_RATE": "1.5"})
 
     def test_login_card_regex_accepts_unbound_and_bound_rules(self):
         match = re.search(r"rules\.scan\(\s*/(.*?)/\s*\)", protection_cases._OBSERVER, re.S)
@@ -813,6 +842,73 @@ puts JSON.generate({{ verdict: verdict, sleeps: $sleeps, status_calls: $status_c
         self.assertTrue(out["verdict"]["ok"], out)
         self.assertIn(1.5, out["sleeps"])
         self.assertEqual(out["status_calls"], 2)
+
+    def test_overlap_plan_is_deterministic_preserves_actions_and_bounds_streaks(self):
+        base = _ruby_plan(20261229, overlap=False)
+        over_a = _ruby_plan(20261229, overlap=True, overlap_rate=0.6)
+        over_b = _ruby_plan(20261229, overlap=True, overlap_rate=0.6)
+        over_other = _ruby_plan(20261230, overlap=True, overlap_rate=0.6)
+
+        self.assertEqual(over_a, over_b)
+        self.assertNotEqual(over_a, over_other)
+        # Base mode stays free of overlap annotations; overlap mode keeps the
+        # exact action sequence of the same seed while marking eligible steps.
+        self.assertTrue(all("overlap_next" not in step for step in base))
+        self.assertEqual([s["action"] for s in base], [s["action"] for s in over_a])
+        self.assertFalse(over_a[-1]["overlap_next"])
+
+        total_overlaps = 0
+        for seed in (42, 101, 777, 2026, 20261229):
+            steps = _ruby_plan(seed, overlap=True, overlap_rate=0.8)
+            streak = 0
+            for idx, step in enumerate(steps):
+                if step["overlap_next"]:
+                    total_overlaps += 1
+                    streak += 1
+                    self.assertLessEqual(streak, 2)
+                    self.assertLess(idx, len(steps) - 1)
+                    self.assertIn(step["overlap_delay_s"], [0.0, 0.15, 0.35, 0.65])
+                    nxt = steps[idx + 1]
+                    if step["action"] == "toggle_drop_protection" and step["params"].get("enabled") is True:
+                        self.assertFalse(nxt["action"] == "toggle_egress" and nxt["params"].get("enabled") is True)
+                else:
+                    streak = 0
+        self.assertGreater(total_overlaps, 0)
+
+    def test_overlap_step_invariant_detects_pf_gap_and_formats_replay_cmd(self):
+        harness = f"""
+require 'json'
+CLI = '/fake/alwaysconnect'
+load {(RUNNER / 'cases_chaos.rb').as_posix()!r}
+def safe_error(msg); msg.to_s; end
+def connected_timed_capture(*args, limit:)
+  {{ ok: true, exit: 0, seconds: 0.04, timed_out: false,
+     out: JSON.generate('connection' => {{ 'state' => 'reconnecting' }},
+                        'drop_protection' => {{ 'on' => true, 'holding' => false }}) }}
+end
+def protection_anchor(_id, _name); {{ 'block_rules' => 0 }}; end
+def protection_https(_addr, seconds: 2); 0; end
+def protection_curl_is_blocked(code); code == 28; end
+
+Session = Struct.new(:address, :directory, keyword_init: true)
+seq = 0
+gap = chaos_check_overlap_step(Session.new(address: '203.0.113.1', directory: '/tmp'),
+                               'CHAOS-01', {{ connected: true, drop_protection: true }},
+                               -> {{ seq += 1 }}, action: 'switch_router')
+cmd_default = chaos_replay_command(42, steps: 5, overlap: true)
+cmd_custom = chaos_replay_command(42, steps: 5, skip_steps: [2], overlap: true, overlap_rate: 0.75)
+puts JSON.generate({{ gap: gap, cmd_default: cmd_default, cmd_custom: cmd_custom }})
+"""
+        proc = subprocess.run(["/usr/bin/ruby", "-e", harness], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        out = json.loads(proc.stdout)
+        self.assertFalse(out["gap"]["ok"])
+        self.assertEqual(out["gap"]["invariant"], "traffic_policy")
+        self.assertIn("Fail-closed gap during overlapped switch_router", out["gap"]["reason"])
+        self.assertIn("--chaos-overlap", out["cmd_default"])
+        self.assertNotIn("--chaos-overlap-rate", out["cmd_default"])
+        self.assertIn("--chaos-overlap --chaos-overlap-rate 0.75", out["cmd_custom"])
+        self.assertIn("--chaos-skip 2", out["cmd_custom"])
 
 
 if __name__ == "__main__":

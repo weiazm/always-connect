@@ -2950,10 +2950,16 @@ def main():
                         help="CHAOS-01: replay only the first N steps of the given seed")
     parser.add_argument("--chaos-skip", default=None,
                         help="CHAOS-01: comma-separated 1-based step numbers to skip (e.g. 3,5)")
+    parser.add_argument("--chaos-overlap", action="store_true",
+                        help="CHAOS-01: issue selected follow-up actions before the prior step finishes converging")
+    parser.add_argument("--chaos-overlap-rate", type=float, default=None,
+                        help="CHAOS-01: fraction (0, 1] of eligible steps overlapped with the next step (implies --chaos-overlap)")
     parser.add_argument("--legacy", choices=("clone-acceptance", *CLONE_CASES))
     args = parser.parse_args()
     if args.chaos_steps is not None and args.chaos_steps < 1:
         parser.error("--chaos-steps must be a positive integer")
+    if args.chaos_overlap_rate is not None and not (0.0 < args.chaos_overlap_rate <= 1.0):
+        parser.error("--chaos-overlap-rate must be in (0.0, 1.0]")
     if args.chaos_skip is not None:
         try:
             skip_list = chaos_cases.parse_skip_steps(args.chaos_skip)
@@ -2964,6 +2970,10 @@ def main():
         os.environ["ALWAYSCONNECT_CHAOS_SEED"] = str(args.chaos_seed)
     if args.chaos_steps is not None:
         os.environ["ALWAYSCONNECT_CHAOS_STEPS"] = str(args.chaos_steps)
+    if args.chaos_overlap or args.chaos_overlap_rate is not None:
+        os.environ["ALWAYSCONNECT_CHAOS_OVERLAP"] = "1"
+    if args.chaos_overlap_rate is not None:
+        os.environ["ALWAYSCONNECT_CHAOS_OVERLAP_RATE"] = str(args.chaos_overlap_rate)
     if args.reuse_app and args.action != "stage":
         parser.error("--reuse-app only applies to stage")
     regression_cli.validate(parser, args)
