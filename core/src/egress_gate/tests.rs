@@ -939,3 +939,433 @@ fn evidence_clock_dns_policies_blocked_flows_and_verdict_age_boundary() {
     assert_eq!(ps_exc.group_for_addresses("bypass.example", std::iter::once(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))), None);
     assert_eq!(ps_exc.group_for_addresses("other.example", std::iter::once(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))), Some(1));
 }
+
+#[test]
+fn round2_egress_gate_remaining_mutants_killed() {
+    // 1. BlockedFlows::record 292:30: non-ASCII short host & >253-byte ASCII host are omitted; 253-byte ASCII host is kept.
+    let mut bf = BlockedFlows::default();
+    let base_key = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 51000, dst: IpAddr::V4(SITE.into()), dport: 443 };
+    bf.record(base_key, 1, 1, "中文.example");
+    assert!(bf.groups[&1].hosts.is_empty() && bf.groups[&1].last_host.is_none());
+    let over = "a".repeat(254);
+    bf.record(FlowKey { sport: 51001, ..base_key }, 2, 1, &over);
+    assert!(bf.groups[&1].hosts.is_empty() && bf.groups[&1].last_host.is_none());
+    let exact = "b".repeat(253);
+    bf.record(FlowKey { sport: 51002, ..base_key }, 3, 1, &exact);
+    assert_eq!(bf.groups[&1].hosts.len(), 1);
+    assert_eq!(bf.groups[&1].last_host.as_deref(), Some(exact.as_str()));
+
+    // 2. Gate::cache 468:32: caps at exact MAX_CACHED_PER_GROUP (128), rejects 129th new target.
+    let now = Instant::now();
+    let mut g_cache = gate();
+    for i in 0..=MAX_CACHED_PER_GROUP {
+        let tgt = CheckTarget {
+            host: format!("h{i}.protected.example"),
+            destination: SocketAddr::new(IpAddr::V4(SITE.into()), 443),
+        };
+        g_cache.cache(1, &tgt, Cached::Blocked, now);
+    }
+    assert_eq!(g_cache.groups[&1].recent.len(), MAX_CACHED_PER_GROUP);
+
+    // 3. Gate::retry_check 506-515: coalesces matching retried+started, blocks mismatched started, enforces MAX_PENDING_PER_GROUP.
+    let mut g_retry = gate();
+    CLOCK.set(Some(20_000));
+    let k_a = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 51100, dst: IpAddr::V4(SITE.into()), dport: 443 };
+    let k_b = FlowKey { sport: 51101, ..k_a };
+    let k_c = FlowKey { sport: 51102, ..k_a };
+    let k_d = FlowKey { sport: 51103, ..k_a };
+    for k in [k_a, k_b, k_c, k_d] {
+        g_retry.flows.insert(k, Flow {
+            state: State::Holding(Box::new(Held {
+                packets: vec![], bytes: 0, stream: vec![], next: 1, since: now, checking: true,
+                client_isn: 0, last: ClientSeg { seq: 1, ack: 1, has_ack: true, syn: false, len: 0 },
+            })),
+            last_seen: now,
+        });
+    }
+    let target = CheckTarget { host: "protected.example".into(), destination: SocketAddr::new(IpAddr::V4(SITE.into()), 443) };
+    let check_a = PendingCheck { id: RequestId::new(1).unwrap(), target: target.clone(), started: now, retried: false, waiting: vec![k_a] };
+    g_retry.retry_check(1, check_a, now);
+    assert_eq!(g_retry.drain().len(), 1, "first retry emits Out::Check");
+    // Second retry with identical started coalesces into existing retried pending check without blocking.
+    let check_b = PendingCheck { id: RequestId::new(2).unwrap(), target: target.clone(), started: now, retried: false, waiting: vec![k_b] };
+    g_retry.retry_check(1, check_b, now);
+    assert!(g_retry.drain().is_empty());
+    assert_eq!(g_retry.groups[&1].pending[0].waiting, vec![k_a, k_b]);
+    // Different started timestamp must NOT coalesce -> blocks k_c immediately.
+    let check_c = PendingCheck { id: RequestId::new(3).unwrap(), target: target.clone(), started: now + Duration::from_millis(1), retried: false, waiting: vec![k_c] };
+    g_retry.retry_check(1, check_c, now + Duration::from_millis(1));
+    assert!(matches!(g_retry.flows[&k_c].state, State::Blocked));
+    assert!(!g_retry.drain().is_empty());
+    // Fill pending to MAX_PENDING_PER_GROUP -> next retry for new target is blocked (kills 515:46 < -> <=).
+    while g_retry.groups[&1].pending.len() < MAX_PENDING_PER_GROUP {
+        let idx = g_retry.groups[&1].pending.len();
+        g_retry.groups.get_mut(&1).unwrap().pending.push(PendingCheck {
+            id: RequestId::new((100 + idx) as u64).unwrap(),
+            target: CheckTarget { host: format!("fill{idx}.example"), destination: target.destination },
+            started: now, retried: true, waiting: vec![],
+        });
+    }
+    let check_d = PendingCheck {
+        id: RequestId::new(200).unwrap(),
+        target: CheckTarget { host: "overflow.example".into(), destination: target.destination },
+        started: now, retried: false, waiting: vec![k_d],
+    };
+    g_retry.retry_check(1, check_d, now);
+    assert!(matches!(g_retry.flows[&k_d].state, State::Blocked));
+
+    // 4. Gate::tick 582-594: reuse boundary (< reuse kept, == reuse dropped), pending-only & recent-only groups retained,
+    // empty group dropped, holding flow retained past idle, pass flow kept at idle-1ms and evicted at idle.
+    let mut g_tick = gate();
+    CLOCK.set(Some(30_000));
+    connect_and_send(&mut g_tick, 51200, SITE, &hello(Some("protected.example"), &[], false, 0), now);
+    let r_tick = request_for(&g_tick.drain(), 1);
+    // Group 1 has ONLY pending (no recent) -> tick before check_timeout keeps group 1.
+    g_tick.tick(now + Duration::from_millis(10));
+    assert!(g_tick.groups.contains_key(&1));
+    // Group 2 has ONLY recent -> tick at reuse - 1ms keeps group 2, tick at exact reuse drops group 2.
+    let tgt2 = CheckTarget { host: "a.second.example".into(), destination: SocketAddr::new(IpAddr::V4(SITE.into()), 443) };
+    g_tick.cache(2, &tgt2, Cached::Blocked, now);
+    g_tick.tick(now + g_tick.cfg.reuse - Duration::from_millis(1));
+    assert!(g_tick.groups.contains_key(&2) && g_tick.groups[&2].recent.contains_key(&tgt2));
+    g_tick.tick(now + g_tick.cfg.reuse);
+    assert!(!g_tick.groups.contains_key(&2), "group with neither pending nor recent must be removed");
+    // Pass flow retained at idle - 1ms and evicted at exact idle; holding flow (without expiring pending check) retained even past idle.
+    let k_pass = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 51201, dst: IpAddr::V4(OTHER.into()), dport: 443 };
+    g_tick.flows.insert(k_pass, Flow { state: State::Pass, last_seen: now });
+    let k_hold_idle = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 51202, dst: IpAddr::V4(SITE.into()), dport: 443 };
+    g_tick.flows.insert(k_hold_idle, Flow {
+        state: State::Holding(Box::new(Held {
+            packets: vec![], bytes: 0, stream: vec![], next: 1, since: now, checking: true,
+            client_isn: 0, last: ClientSeg { seq: 1, ack: 1, has_ack: true, syn: false, len: 0 },
+        })),
+        last_seen: now,
+    });
+    g_tick.verdict(1, r_tick, Verdict::Allow { evidence_at_ms: 30_000 }, now);
+    g_tick.tick(now + g_tick.cfg.idle - Duration::from_millis(1));
+    assert!(g_tick.flows.contains_key(&k_pass), "pass flow below idle must stay");
+    g_tick.tick(now + g_tick.cfg.idle);
+    assert!(!g_tick.flows.contains_key(&k_pass), "pass flow at exact idle must be evicted");
+    assert!(g_tick.flows.contains_key(&k_hold_idle), "holding flow must not be evicted by idle timeout");
+
+    // 5. Gate::outbound_tcp 600-654 & after_hold 682:34:
+    // (a) SYN without ACK on full table -> RST has seq=0, ack=isn+1 (kills 600:72 & -> |/^).
+    let mut g_full = gate_with(GateConfig { max_flows: 1, ..GateConfig::default() });
+    let k_hold_full = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 51300, dst: IpAddr::V4(SITE.into()), dport: 443 };
+    g_full.flows.insert(k_hold_full, Flow {
+        state: State::Holding(Box::new(Held {
+            packets: vec![], bytes: 0, stream: vec![], next: 1, since: now, checking: true,
+            client_isn: 0, last: ClientSeg { seq: 1, ack: 1, has_ack: true, syn: false, len: 0 },
+        })),
+        last_seen: now,
+    });
+    let syn_pkt = tcp4(MAC, 51301, SITE, 443, 7000, 9999, SYN, &[]);
+    assert_eq!(g_full.outbound(&syn_pkt, now), Step::Consumed);
+    let drained_full = g_full.drain();
+    let [Out::ToHost(rst_bytes)] = drained_full.as_slice() else { panic!("expected RST") };
+    let L4::Tcp(rst_tcp) = parse_ip(rst_bytes).unwrap().l4 else { panic!("expected TCP RST") };
+    assert_eq!(rst_tcp.seq, 0, "SYN without ACK must produce RST with seq=0");
+    assert_eq!(rst_tcp.ack, 7001);
+
+    // (b) Exact max_held_bytes on first & second packet, pure ACK accounting, partial overlap vs full retransmit, and full-buffer incomplete sniff.
+    let partial_tls = [0x16u8, 0x03, 0x01, 0x00, 0x40, 0x01, 0x00, 0x00, 0x3c]; // incomplete ClientHello (9 bytes)
+    let first_pkt = tcp4(MAC, 51310, OTHER, 443, 1001, 5001, PA, &partial_tls);
+    let mut g_lim = gate_with(GateConfig { max_held_bytes: first_pkt.len(), ..GateConfig::default() });
+    assert_eq!(g_lim.outbound(&tcp4(MAC, 51310, OTHER, 443, 1000, 0, SYN, &[]), now), Step::Forward);
+    // Exact pkt.len() == max_held_bytes is NOT rejected as oversize; and because full==true with Incomplete sniff,
+    // after_hold classifies immediately and passes non-protected OTHER (kills 627:30 AND 682:34!).
+    assert_eq!(g_lim.outbound(&first_pkt, now), Step::Forward);
+
+    // Second packet exact max_held_bytes + pure ACK + partial overlap vs retransmit.
+    let ack_pkt = tcp4(MAC, 51311, OTHER, 443, 1010, 5001, ACK, &[]);
+    let next_pkt = tcp4(MAC, 51311, OTHER, 443, 1010, 5001, PA, &[0u8; 4]);
+    let mut g_hold2 = gate_with(GateConfig { max_held_bytes: first_pkt.len() + ack_pkt.len() + next_pkt.len(), ..GateConfig::default() });
+    assert_eq!(g_hold2.outbound(&tcp4(MAC, 51311, OTHER, 443, 1000, 0, SYN, &[]), now), Step::Forward);
+    assert_eq!(g_hold2.outbound(&tcp4(MAC, 51311, OTHER, 443, 1001, 5001, PA, &partial_tls), now), Step::Consumed);
+    let k_51311 = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 51311, dst: IpAddr::V4(OTHER.into()), dport: 443 };
+    let bytes_after_1 = match &g_hold2.flows[&k_51311].state { State::Holding(h) => h.bytes, _ => panic!() };
+    // Pure ACK increments h.bytes by ack_pkt.len() (not *=) and appends packet.
+    assert_eq!(g_hold2.outbound(&ack_pkt, now), Step::Consumed);
+    let (pkts_after_ack, bytes_after_ack) = match &g_hold2.flows[&k_51311].state {
+        State::Holding(h) => (h.packets.len(), h.bytes),
+        _ => panic!(),
+    };
+    assert_eq!(pkts_after_ack, 2);
+    assert_eq!(bytes_after_ack, bytes_after_1 + ack_pkt.len());
+    // Pure retransmit (data_start < next && data_start+len <= next) is dropped.
+    let retransmit = tcp4(MAC, 51311, OTHER, 443, 1001, 5001, PA, &partial_tls[..4]);
+    assert_eq!(g_hold2.outbound(&retransmit, now), Step::Consumed);
+    assert_eq!(match &g_hold2.flows[&k_51311].state { State::Holding(h) => h.packets.len(), _ => panic!() }, 2);
+    // Partial overlap (data_start < next && data_start+len > next) is NOT treated as pure retransmit -> reaches exact max_held_bytes & releases!
+    let overlap = tcp4(MAC, 51311, OTHER, 443, 1008, 5001, PA, &[0u8; 4]);
+    assert_eq!(g_hold2.outbound(&overlap, now), Step::Consumed);
+    assert!(matches!(g_hold2.flows[&k_51311].state, State::Pass), "hitting exact max_held_bytes via partial overlap must classify & release");
+    assert_eq!(g_hold2.drain().len(), 3, "all 3 held packets (data1 + ack + overlap) released");
+
+    // 6. Gate::wait_for_check 719:39, 721:56, 721:112: reuse exact boundary + EVIDENCE_AGE_MS exact boundary on cached Allow.
+    let mut g_wc = gate();
+    let wc_reuse = g_wc.cfg.reuse;
+    CLOCK.set(Some(50_000));
+    let tgt_wc = CheckTarget { host: "protected.example".into(), destination: SocketAddr::new(IpAddr::V4(SITE.into()), 443) };
+    g_wc.cache(1, &tgt_wc, Cached::Allowed(50_000), now);
+    // At reuse - 1ms and evidence_age == EVIDENCE_AGE_MS - 1 -> SendChecked (cache hit).
+    CLOCK.set(Some(50_000 + EVIDENCE_AGE_MS - 1));
+    connect_and_send(&mut g_wc, 51400, SITE, &hello(Some("protected.example"), &[], false, 0), now + wc_reuse - Duration::from_millis(1));
+    assert!(g_wc.drain().iter().any(|o| matches!(o, Out::SendChecked(_))));
+    // At reuse - 1ms and evidence_age == EVIDENCE_AGE_MS -> cache stale, emits fresh Check (kills 721:56 & 721:112!).
+    CLOCK.set(Some(50_000 + EVIDENCE_AGE_MS));
+    connect_and_send(&mut g_wc, 51401, SITE, &hello(Some("protected.example"), &[], false, 0), now + wc_reuse - Duration::from_millis(1));
+    assert!(g_wc.drain().iter().any(|o| matches!(o, Out::Check { .. })));
+    // Fresh evidence_age but at exact now + reuse -> cache expired, emits fresh Check (kills 719:39!).
+    let mut g_wc2 = gate();
+    let wc2_reuse = g_wc2.cfg.reuse;
+    CLOCK.set(Some(50_000));
+    g_wc2.cache(1, &tgt_wc, Cached::Allowed(50_000), now);
+    connect_and_send(&mut g_wc2, 51402, SITE, &hello(Some("protected.example"), &[], false, 0), now + wc2_reuse);
+    assert!(g_wc2.drain().iter().any(|o| matches!(o, Out::Check { .. })));
+
+    // 7. Gate::evict 809:37: max_flows=16 evicts exactly 16/8 = 2 flows (not 1 and not 16).
+    let mut g_ev = gate_with(GateConfig { max_flows: 16, ..GateConfig::default() });
+    for i in 0..16u16 {
+        let k = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 52000 + i, dst: IpAddr::V4(OTHER.into()), dport: 443 };
+        g_ev.flows.insert(k, Flow { state: State::Pass, last_seen: now + Duration::from_millis(i as u64) });
+    }
+    let k_new = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 52100, dst: IpAddr::V4(OTHER.into()), dport: 443 };
+    assert!(g_ev.insert(k_new, State::Pass, now + Duration::from_secs(1)));
+    assert_eq!(g_ev.flows.len(), 15, "evicting 16/8=2 then inserting 1 must leave 15 flows");
+
+    // 8. be32, seq_lt, seq_le, sum16, fold, build_rst (849, 930-957).
+    assert_eq!(be32(&[0, 1, 2, 3, 4, 5], 1), 0x0102_0304);
+    assert_eq!(be32(&[0, 1, 2, 3, 4, 5], 2), 0x0203_0405);
+    assert!(seq_lt(10, 20) && !seq_lt(10, 10) && !seq_lt(20, 10) && seq_lt(u32::MAX, 1));
+    assert!(seq_le(10, 10) && seq_le(10, 20) && !seq_le(20, 10));
+    assert_eq!(sum16(&[0x12, 0x34, 0x56], 0), 0x6834);
+    assert_eq!(sum16(&[0x01, 0x02, 0x03, 0x04], 0), 0x0406);
+    assert_eq!(fold(0x0001_0001), !0x0002u16);
+    assert_eq!(fold(0x0001_FFFF), !0x0001u16);
+    // build_rst: has_ack=true && syn=true must take else branch (seq=0, ack=seq+1+len).
+    let rst_syn_ack = build_rst(
+        &base_key,
+        ClientSeg { seq: 100, ack: 555, has_ack: true, syn: true, len: 5 },
+    ).unwrap();
+    let L4::Tcp(t_sa) = parse_ip(&rst_syn_ack).unwrap().l4 else { panic!() };
+    assert_eq!(t_sa.seq, 0);
+    assert_eq!(t_sa.ack, 106);
+    assert_eq!(fold(sum16(&rst_syn_ack[..20], 0)), 0, "IPv4 header checksum must be valid");
+
+    // 9. parse_ip IPv4, IPv6 extension headers (0/43/60/44), TCP & UDP boundaries (859-920).
+    assert!(parse_ip(&[0x45; 19]).is_none());
+    let mut v4_min = [0u8; 20];
+    v4_min[0] = 0x45; v4_min[3] = 20; v4_min[9] = 1; // ICMP
+    assert!(matches!(parse_ip(&v4_min).unwrap().l4, L4::Other));
+    let mut v4_bad_ihl = v4_min; v4_bad_ihl[0] = 0x44;
+    assert!(parse_ip(&v4_bad_ihl).is_none());
+    let mut v4_bad_tot_lo = v4_min; v4_bad_tot_lo[3] = 19;
+    assert!(parse_ip(&v4_bad_tot_lo).is_none());
+    let mut v4_bad_tot_hi = v4_min; v4_bad_tot_hi[3] = 21;
+    assert!(parse_ip(&v4_bad_tot_hi).is_none());
+
+    assert!(parse_ip(&[0x60; 39]).is_none());
+    let mut v6_min = [0u8; 40];
+    v6_min[0] = 0x60; v6_min[6] = 59; // No Next Header
+    assert!(matches!(parse_ip(&v6_min).unwrap().l4, L4::Other));
+    let mut v6_over = v6_min; v6_over[5] = 1;
+    assert!(parse_ip(&v6_over).is_none());
+
+    // IPv6 with Hop-by-Hop (0, ext_len=1 => 16 bytes) -> Routing (43, ext_len=0 => 8 bytes) -> DestOpt (60, ext_len=0 => 8 bytes) -> TCP (6).
+    // Set non-zero last byte of IPv6 dst (v6_ext[39] = 7) so pkt[at - 1] cannot accidentally equal hdr_ext_len (kills 896:39).
+    let mut v6_ext = vec![0u8; 40 + 16 + 8 + 8 + 20 + 4];
+    v6_ext[0] = 0x60;
+    v6_ext[4..6].copy_from_slice(&(16u16 + 8 + 8 + 20 + 4).to_be_bytes());
+    v6_ext[6] = 0; // Hop-by-Hop
+    v6_ext[39] = 7;
+    v6_ext[40] = 43; v6_ext[41] = 1; // Routing next, 16 bytes
+    v6_ext[56] = 60; v6_ext[57] = 0; // DestOpt next, 8 bytes
+    v6_ext[64] = 6;  v6_ext[65] = 0; // TCP next, 8 bytes
+    let tcp_off = 40 + 16 + 8 + 8;
+    v6_ext[tcp_off..tcp_off + 2].copy_from_slice(&12345u16.to_be_bytes());
+    v6_ext[tcp_off + 2..tcp_off + 4].copy_from_slice(&443u16.to_be_bytes());
+    v6_ext[tcp_off + 12] = 5 << 4;
+    v6_ext[tcp_off + 20..tcp_off + 24].copy_from_slice(b"PING");
+    let parsed_v6 = parse_ip(&v6_ext).expect("IPv6 with 3 ext headers must parse");
+    assert_eq!(parsed_v6.payload, b"PING");
+    // Truncated extension header (total == 40 + 7 < 40 + 8) -> None; exact 8-byte ext header -> Ok.
+    let mut v6_trunc = vec![0u8; 47];
+    v6_trunc[0] = 0x60; v6_trunc[5] = 7; v6_trunc[6] = 0;
+    assert!(parse_ip(&v6_trunc).is_none());
+    let mut v6_exact_ext = vec![0u8; 48];
+    v6_exact_ext[0] = 0x60; v6_exact_ext[5] = 8; v6_exact_ext[6] = 0; v6_exact_ext[40] = 59; v6_exact_ext[41] = 0;
+    assert!(matches!(parse_ip(&v6_exact_ext).unwrap().l4, L4::Other));
+    // IPv6 Fragment header (44) -> L4::Other.
+    let mut v6_frag = vec![0u8; 48];
+    v6_frag[0] = 0x60; v6_frag[5] = 8; v6_frag[6] = 44;
+    assert!(matches!(parse_ip(&v6_frag).unwrap().l4, L4::Other));
+
+    // TCP & UDP minimum lengths and bad TCP data offset.
+    let mut v4_tcp19 = vec![0u8; 39]; v4_tcp19[0] = 0x45; v4_tcp19[3] = 39; v4_tcp19[9] = 6;
+    assert!(parse_ip(&v4_tcp19).is_none());
+    let mut v4_tcp_bad_off = vec![0u8; 40]; v4_tcp_bad_off[0] = 0x45; v4_tcp_bad_off[3] = 40; v4_tcp_bad_off[9] = 6;
+    v4_tcp_bad_off[32] = 4 << 4; // off = 16 < 20
+    assert!(parse_ip(&v4_tcp_bad_off).is_none());
+    v4_tcp_bad_off[32] = 6 << 4; // off = 24 > 20
+    assert!(parse_ip(&v4_tcp_bad_off).is_none());
+    let mut v4_udp7 = vec![0u8; 27]; v4_udp7[0] = 0x45; v4_udp7[3] = 27; v4_udp7[9] = 17;
+    assert!(parse_ip(&v4_udp7).is_none());
+    let mut v4_udp8 = vec![0u8; 28]; v4_udp8[0] = 0x45; v4_udp8[3] = 28; v4_udp8[9] = 17;
+    v4_udp8[22..24].copy_from_slice(&53u16.to_be_bytes());
+    assert!(matches!(parse_ip(&v4_udp8).unwrap().l4, L4::Udp { dport: 53 }));
+
+    // 10. client_hello & parse_hello_body boundaries (1060-1129).
+    // Record len == 0 -> Other; len == MAX_HELLO + 256 -> Incomplete; len == MAX_HELLO + 257 -> Other.
+    assert_eq!(client_hello(&[0x16, 0x03, 0x01, 0x00, 0x00]), Hello::Other);
+    let max_rec = (MAX_HELLO + 256) as u16;
+    assert_eq!(client_hello(&[0x16, 0x03, 0x01, (max_rec >> 8) as u8, max_rec as u8]), Hello::Incomplete);
+    let over_rec = (MAX_HELLO + 257) as u16;
+    assert_eq!(client_hello(&[0x16, 0x03, 0x01, (over_rec >> 8) as u8, over_rec as u8]), Hello::Other);
+    // Split ClientHello across two TLS records (kills at += 5 + len).
+    let full_hello = hello(Some("protected.example"), &[&b"h2"[..], &b"http/1.1"[..]], false, 0);
+    let body = &full_hello[5..];
+    let split_at = 10;
+    let mut two_rec = Vec::new();
+    two_rec.extend_from_slice(&[0x16, 0x03, 0x01, 0, split_at as u8]);
+    two_rec.extend_from_slice(&body[..split_at]);
+    let rem = body.len() - split_at;
+    two_rec.extend_from_slice(&[0x16, 0x03, 0x01, (rem >> 8) as u8, rem as u8]);
+    two_rec.extend_from_slice(&body[split_at..]);
+    assert_eq!(
+        client_hello(&two_rec),
+        Hello::Found { sni: Some("protected.example".into()), alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()] }
+    );
+    // Handshake length > MAX_HELLO (hs[1]=1 => 65536 + 4 > MAX_HELLO) and exact MAX_HELLO boundary.
+    let mut over_hs = vec![0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x01, 0x00, 0x00];
+    assert_eq!(client_hello(&over_hs), Hello::Other);
+    let need_exact = (MAX_HELLO - 4) as u32;
+    over_hs[6] = ((need_exact >> 16) & 0xff) as u8;
+    over_hs[7] = ((need_exact >> 8) & 0xff) as u8;
+    over_hs[8] = (need_exact & 0xff) as u8;
+    assert_eq!(client_hello(&over_hs), Hello::Incomplete, "exact need == MAX_HELLO must not be rejected");
+    let need_over = (MAX_HELLO - 3) as u32;
+    over_hs[6] = ((need_over >> 16) & 0xff) as u8;
+    over_hs[7] = ((need_over >> 8) & 0xff) as u8;
+    over_hs[8] = (need_over & 0xff) as u8;
+    assert_eq!(client_hello(&over_hs), Hello::Other, "need == MAX_HELLO + 1 must be rejected");
+    // Multi-record accumulation hitting at >= MAX_HELLO + 5 while incomplete -> Other.
+    let mut at_limit = Vec::new();
+    for i in 0..5 {
+        let sz: u16 = if i < 4 { 4090 } else { 20 };
+        at_limit.extend_from_slice(&[0x16, 0x03, 0x01, (sz >> 8) as u8, sz as u8]);
+        let mut payload = vec![0u8; sz as usize];
+        if i == 0 {
+            payload[0] = 0x01;
+            payload[1] = ((need_exact >> 16) & 0xff) as u8;
+            payload[2] = ((need_exact >> 8) & 0xff) as u8;
+            payload[3] = (need_exact & 0xff) as u8;
+        }
+        at_limit.extend_from_slice(&payload);
+    }
+    assert_eq!(client_hello(&at_limit), Hello::Other);
+
+    // parse_hello_body exact truncation boundaries and malformed SNI/ALPN extensions.
+    assert_eq!(parse_hello_body(&[0u8; 34]), Hello::Other);
+    assert_eq!(parse_hello_body(&[0u8; 35]), Hello::Other); // sid_len=0, missing cipher_suites len
+    let mut hb = vec![0u8; 37]; // version(2)+random(32)+sid(1)+cs_len(2)
+    assert_eq!(parse_hello_body(&hb), Hello::Other); // missing compression len
+    hb.push(0); // comp_len=0 => total 38, no extensions field -> Found empty
+    assert_eq!(parse_hello_body(&hb), Hello::Found { sni: None, alpn: vec![] });
+    // Non-zero sid(1), cs(2), comp(1) => p moves via += 1+h[p], += 2+be16, += 1+h[p]
+    let mut hb2 = vec![0u8; 34];
+    hb2.push(1); hb2.push(0xAA); // sid_len=1
+    hb2.extend_from_slice(&[0, 2, 0x13, 0x01]); // cs_len=2
+    hb2.push(1); hb2.push(0x00); // comp_len=1
+    assert_eq!(parse_hello_body(&hb2), Hello::Found { sni: None, alpn: vec![] });
+    // Extensions header with ext_len=0 (exact) vs ext_len=1 (truncated).
+    let mut hb_ext0 = hb2.clone(); hb_ext0.extend_from_slice(&[0, 0]);
+    assert_eq!(parse_hello_body(&hb_ext0), Hello::Found { sni: None, alpn: vec![] });
+    let mut hb_ext_bad = hb2.clone(); hb_ext_bad.extend_from_slice(&[0, 1]);
+    assert_eq!(parse_hello_body(&hb_ext_bad), Hello::Other);
+    // Extension type 0 with len=4 (short) + type 0 with e[2]=1 (non-hostname) + type 16 with len=1 (short) -> no panic, empty sni/alpn.
+    let mut hb_ext_guard = hb2.clone();
+    let exts: Vec<u8> = [
+        &[0u8, 0, 0, 4, 0, 2, 0, 0][..],      // ty=0, len=4 (< 5)
+        &[0u8, 0, 0, 5, 0, 3, 1, 0, 0][..],   // ty=0, len=5, e[2]=1 (!= 0)
+        &[0u8, 16, 0, 1, 0][..],              // ty=16, len=1 (< 2)
+    ].concat();
+    hb_ext_guard.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    hb_ext_guard.extend_from_slice(&exts);
+    assert_eq!(parse_hello_body(&hb_ext_guard), Hello::Found { sni: None, alpn: vec![] });
+
+    // 11. http_host 1160 & 1164 boundaries.
+    let mut req_8191 = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+    req_8191.resize(8191, b'a');
+    assert_eq!(http_host(&req_8191), HttpHost::Incomplete);
+    req_8191.push(b'a');
+    assert_eq!(req_8191.len(), 8192);
+    assert_eq!(http_host(&req_8191), HttpHost::Host(None));
+    assert_eq!(http_host(b"GET / HTTP/1.1\r\nHost:\r\n\r\n"), HttpHost::Host(None));
+    assert_eq!(http_host(b"GET / HTTP/1.1\r\nHost:a\r\n\r\n"), HttpHost::Host(Some("a".into())));
+    assert_eq!(http_host(b"GET / HTTP/1.1\r\nX-Other: foo.example\r\n\r\n"), HttpHost::Host(None));
+    // Bare "Host:" (len == 5) followed by real "Host: real.example" must find "real.example" (kills 1164:23 > -> >=).
+    assert_eq!(
+        http_host(b"GET / HTTP/1.1\r\nHost:\r\nHost: real.example\r\n\r\n"),
+        HttpHost::Host(Some("real.example".into()))
+    );
+
+    // 12. Remaining killable egress_gate edge mutants:
+    // (a) BlockedFlows::record 284:56: at MAX_REPORTED_GROUPS, existing group still increments count.
+    let mut bf_cap = BlockedFlows::default();
+    for gid in 1..=(MAX_REPORTED_GROUPS as u32) {
+        bf_cap.record(FlowKey { sport: 53000 + gid as u16, ..base_key }, gid, gid, "a.example");
+    }
+    bf_cap.record(FlowKey { sport: 54000, ..base_key }, 999, 1, "a.example");
+    assert_eq!(bf_cap.groups[&1].count, 2, "existing group must still record when groups.len() == MAX_REPORTED_GROUPS");
+    // (b) outbound_tcp 600:72: blocked flow receiving non-SYN non-ACK (flags=0) payload gets RST with seq=0 (has_ack=false).
+    let mut g_noack = gate();
+    let k_blk = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 54001, dst: IpAddr::V4(SITE.into()), dport: 443 };
+    g_noack.flows.insert(k_blk, Flow { state: State::Blocked, last_seen: now });
+    assert_eq!(g_noack.outbound(&tcp4(MAC, 54001, SITE, 443, 3000, 8888, 0, b"hi"), now), Step::Consumed);
+    let dr_na = g_noack.drain();
+    let [Out::ToHost(rst_na)] = dr_na.as_slice() else { panic!("expected RST") };
+    let L4::Tcp(t_na) = parse_ip(rst_na).unwrap().l4 else { panic!() };
+    assert_eq!(t_na.seq, 0, "flags=0 has_ack must be false -> seq=0");
+    // (c) outbound_tcp 648:44: SYN retransmit with empty payload while Holding must NOT be treated as pure ACK.
+    let mut g_syn = gate();
+    assert_eq!(g_syn.outbound(&tcp4(MAC, 54002, OTHER, 443, 1000, 0, SYN, &[]), now), Step::Forward);
+    assert_eq!(g_syn.outbound(&tcp4(MAC, 54002, OTHER, 443, 1001, 5001, PA, &partial_tls), now), Step::Consumed);
+    let k_syn = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 54002, dst: IpAddr::V4(OTHER.into()), dport: 443 };
+    assert_eq!(g_syn.outbound(&tcp4(MAC, 54002, OTHER, 443, 1000, 0, SYN, &[]), now), Step::Consumed);
+    assert_eq!(match &g_syn.flows[&k_syn].state { State::Holding(h) => h.packets.len(), _ => panic!() }, 1,
+        "SYN retransmit while holding must be dropped as retransmit, not pushed as pure ACK");
+    // (d) parse_ip 864:49 & 880:22: valid IPv4 & IPv6 packets with trailing Ethernet padding (total < pkt.len()).
+    let mut v4_pad = vec![0u8; 24];
+    v4_pad[0] = 0x45; v4_pad[3] = 20; v4_pad[9] = 1;
+    assert!(parse_ip(&v4_pad).is_some(), "padded IPv4 (total < pkt.len()) must parse");
+    let mut v6_pad = vec![0u8; 44];
+    v6_pad[0] = 0x60; v6_pad[6] = 59;
+    assert!(parse_ip(&v6_pad).is_some(), "padded IPv6 (total < pkt.len()) must parse");
+    // (e) client_hello 1073:46: hs[1]=1 with valid 38-byte hello body must be rejected as >MAX_HELLO (not shifted right to 0).
+    let mut hs_big = vec![0x16, 0x03, 0x01, 0x00, 42, 0x01, 0x01, 0x00, 38];
+    hs_big.extend_from_slice(&[0u8; 38]);
+    assert_eq!(client_hello(&hs_big), Hello::Other);
+    // (f) client_hello 1081:28: total bytes exactly MAX_HELLO (16384 < MAX_HELLO + 5) while incomplete -> Incomplete (not Other).
+    let mut rec_under = Vec::new();
+    for i in 0..4 {
+        let sz: u16 = 4091; // 4 * (5 + 4091) = 16384 == MAX_HELLO < MAX_HELLO + 5
+        rec_under.extend_from_slice(&[0x16, 0x03, 0x01, (sz >> 8) as u8, sz as u8]);
+        let mut pl = vec![0u8; sz as usize];
+        if i == 0 {
+            pl[0] = 0x01;
+            pl[1] = ((need_exact >> 16) & 0xff) as u8;
+            pl[2] = ((need_exact >> 8) & 0xff) as u8;
+            pl[3] = (need_exact & 0xff) as u8;
+        }
+        rec_under.extend_from_slice(&pl);
+    }
+    assert_eq!(rec_under.len(), MAX_HELLO);
+    assert_eq!(client_hello(&rec_under), Hello::Incomplete);
+    // (g) parse_hello_body 1129:26/30: truncated ALPN entry (q + 1 + n > e.len()) breaks cleanly with empty alpn.
+    let mut hb_alpn_trunc = hb2.clone();
+    let alpn_ext = [0u8, 16, 0, 5, 0, 3, 4, b'h', b'2']; // e.len()=5, q=2, n=4 => 2+1+4=7 > 5
+    hb_alpn_trunc.extend_from_slice(&(alpn_ext.len() as u16).to_be_bytes());
+    hb_alpn_trunc.extend_from_slice(&alpn_ext);
+    assert_eq!(parse_hello_body(&hb_alpn_trunc), Hello::Found { sni: None, alpn: vec![] });
+}

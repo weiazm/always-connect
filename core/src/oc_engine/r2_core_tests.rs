@@ -1,0 +1,443 @@
+use super::*;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::process::{Command, Stdio};
+
+fn make_engine(dir: &Path, net_avail: Arc<AtomicBool>) -> Engine {
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: dir.to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(60),
+        pfctl: None,
+    }));
+    Engine::new(
+        Config {
+            no_routes: true,
+            test_active: true,
+            support_dir: dir.to_string_lossy().into_owned(),
+            boot_session: "B1".into(),
+            script_path: "/usr/bin/true".into(),
+            ..Config::default()
+        },
+        Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(move || net_avail.load(Ordering::SeqCst)),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+        guard,
+    )
+}
+
+#[test]
+fn round2_oc_engine_and_hand_back_mutants_killed() {
+    // 1. private_file_under (kills oc_engine.rs 435..441) & should_kill_process_group (1140:16).
+    let dir = tempfile::tempdir().unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let root = dir.path().join("trusted");
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let exe = bin_dir.join("openconnect");
+    std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(private_file_under(&exe, &root, uid, false));
+    assert!(!private_file_under(Path::new("relative/openconnect"), &root, uid, false));
+    assert!(!private_file_under(&dir.path().join("outside"), &root, uid, false));
+    assert!(!private_file_under(&bin_dir, &root, uid, false), "leaf dir must fail");
+    assert!(!private_file_under(&exe, &root, uid.wrapping_add(1), false), "wrong uid must fail");
+    let link = bin_dir.join("link");
+    symlink(&exe, &link).unwrap();
+    assert!(!private_file_under(&link, &root, uid, false), "symlink leaf must fail");
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o720)).unwrap();
+    assert!(!private_file_under(&exe, &root, uid, false), "group-writable leaf must fail");
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o702)).unwrap();
+    assert!(!private_file_under(&exe, &root, uid, false), "world-writable leaf must fail");
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o720)).unwrap();
+    assert!(!private_file_under(&exe, &root, uid, false), "group-writable parent dir must fail");
+    std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(!Engine::should_kill_process_group(1));
+    assert!(!Engine::should_kill_process_group(0));
+    assert!(Engine::should_kill_process_group(2));
+
+    // 2. Engine public API guards: set_egress_probe, recheck_egress, allow_egress_country,
+    // reject_gateway_certificate, kill_child.
+    let net_avail = Arc::new(AtomicBool::new(true));
+    let engine = make_engine(dir.path(), net_avail.clone());
+    engine.set_egress_probe(Arc::new(|_, _| None));
+    assert!(engine.shared.egress_probe.lock().unwrap().is_some());
+
+    // recheck_egress & allow_egress_country require BOTH tunnel_ready AND child_alive.
+    let cfg = crate::egress_control::EgressConfig::default();
+    let obs = crate::egress_control::Observation::default();
+    {
+        let mut info = engine.shared.info.lock().unwrap();
+        info.tunnel_ready = false;
+        info.child_alive = true;
+    }
+    assert!(!engine.recheck_egress(1));
+    assert!(engine.allow_egress_country(&cfg, 1, 0.0, "US", &obs).is_none());
+    {
+        let mut info = engine.shared.info.lock().unwrap();
+        info.tunnel_ready = true;
+        info.child_alive = false;
+    }
+    assert!(!engine.recheck_egress(1));
+    assert!(engine.allow_egress_country(&cfg, 1, 0.0, "US", &obs).is_none());
+
+    // reject_gateway_certificate returns false when no active login/cert incident is pending.
+    assert!(!engine.reject_gateway_certificate());
+
+    // kill_child: dead child is no-op; live child receives SIGHUP and terminates cleanly.
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut sleeper = crate::child_io::spawn(&mut cmd).unwrap();
+    let pid = sleeper.id() as i32;
+    let alive = Arc::new(AtomicBool::new(false));
+    *engine.shared.child_pid.lock().unwrap() = Some(LiveChild {
+        pid,
+        generation: 1,
+        alive: alive.clone(),
+        has_tunnel: false,
+        stop_signaled: false,
+    });
+    engine.kill_child();
+    assert!(sleeper.try_wait().unwrap().is_none(), "alive=false must not signal child");
+
+    alive.store(true, Ordering::SeqCst);
+    let alive_waiter = alive.clone();
+    let waiter = std::thread::spawn(move || {
+        let status = sleeper.wait().unwrap();
+        alive_waiter.store(false, Ordering::SeqCst);
+        status
+    });
+    engine.kill_child();
+    let _ = waiter.join().unwrap();
+    assert!(!alive.load(Ordering::SeqCst), "kill_child must terminate live child");
+    *engine.shared.child_pid.lock().unwrap() = None;
+
+    // 3. hand_back.rs: still_signing_in, evaluate_cookie_failure, hand_back, lost_routes_in_login.
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        let alive_flag = Arc::new(AtomicBool::new(true));
+        c.child = Some(Child { pid: 999_999, generation: 1, alive: alive_flag.clone() });
+        c.hook_fired = false;
+        c.tunnel_retrying = false;
+        c.cstp_dns = cstp_dns::CstpDns::default();
+        assert!(c.still_signing_in());
+        alive_flag.store(false, Ordering::SeqCst);
+        assert!(!c.still_signing_in());
+        alive_flag.store(true, Ordering::SeqCst);
+        c.hook_fired = true;
+        assert!(!c.still_signing_in());
+        c.hook_fired = false;
+        c.tunnel_retrying = true;
+        assert!(!c.still_signing_in());
+        c.tunnel_retrying = false;
+        c.cstp_dns.observe(cstp_dns::CONNECT_REQUEST);
+        c.cstp_dns.observe("Got CONNECT response: HTTP/1.1 200 CONNECTED");
+        assert!(!c.still_signing_in());
+        c.cstp_dns = cstp_dns::CstpDns::default();
+
+        // evaluate_cookie_failure: key_permission_waiting, SessionRejected, Transient cap & one-shot, None silent timeout.
+        c.key_permission_waiting.store(true, Ordering::SeqCst);
+        c.gateway_reply = hand_back::GatewayReply::SessionRejected;
+        assert_eq!(c.evaluate_cookie_failure(), hand_back::CookieOutcome::KeepSilent);
+        c.key_permission_waiting.store(false, Ordering::SeqCst);
+        assert_eq!(
+            c.evaluate_cookie_failure(),
+            hand_back::CookieOutcome::DropForRelogin { server_unavailable: false }
+        );
+        c.gateway_reply = hand_back::GatewayReply::Transient;
+        c.config.test_transient_max_attempts = Some(2);
+        c.cookie_fallback_used = false;
+        assert_eq!(c.evaluate_cookie_failure(), hand_back::CookieOutcome::KeepTransient);
+        assert_eq!(
+            c.evaluate_cookie_failure(),
+            hand_back::CookieOutcome::DropForRelogin { server_unavailable: true }
+        );
+        c.cookie_fallback_used = true;
+        assert_eq!(c.evaluate_cookie_failure(), hand_back::CookieOutcome::KeepTransient);
+        assert_eq!(c.evaluate_cookie_failure(), hand_back::CookieOutcome::KeepTransient);
+        c.gateway_reply = hand_back::GatewayReply::None;
+        c.silent_since = Some(Instant::now());
+        assert_eq!(c.evaluate_cookie_failure(), hand_back::CookieOutcome::KeepSilent);
+        c.silent_since = Some(Instant::now() - Duration::from_secs(301));
+        assert_eq!(
+            c.evaluate_cookie_failure(),
+            hand_back::CookieOutcome::DropForRelogin { server_unavailable: false }
+        );
+
+        // hand_back guards in isolation (when network_available=false, reaching body re-arms Timer::HandBack).
+        net_avail.store(false, Ordering::SeqCst);
+        c.config.drop_protection = false;
+        c.tunnel_retrying = true;
+        c.stop_requested = false;
+        c.resume_after_exit = false;
+        c.gate_lost = false;
+        c.tokens[Timer::HandBack as usize] = 0;
+
+        c.config.drop_protection = true;
+        engine.shared.hand_back(&mut c);
+        assert_eq!(c.tokens[Timer::HandBack as usize], 0, "drop_protection=true must skip hand_back");
+        c.config.drop_protection = false;
+
+        c.tunnel_retrying = false;
+        engine.shared.hand_back(&mut c);
+        assert_eq!(c.tokens[Timer::HandBack as usize], 0, "tunnel_retrying=false must skip hand_back");
+        c.tunnel_retrying = true;
+
+        c.stop_requested = true;
+        engine.shared.hand_back(&mut c);
+        assert_eq!(c.tokens[Timer::HandBack as usize], 0, "stop_requested=true must skip hand_back");
+        c.stop_requested = false;
+
+        c.gate_lost = true;
+        engine.shared.hand_back(&mut c);
+        assert_eq!(c.tokens[Timer::HandBack as usize], 0, "recovery_suspended must skip hand_back");
+        c.gate_lost = false;
+
+        // All guards clear + network unavailable => re-arms Timer::HandBack!
+        engine.shared.hand_back(&mut c);
+        assert_ne!(c.tokens[Timer::HandBack as usize], 0, "hand_back with network unavailable must re-arm");
+
+        // lost_routes_in_login guards in isolation + positive path killing real sleeper.
+        c.gave_back_in_login = false;
+        c.config.no_routes = false;
+        c.config.test_active = false;
+        assert!(!engine.shared.lost_routes_in_login(&mut c));
+
+        c.gave_back_in_login = true;
+        c.config.no_routes = true;
+        assert!(!engine.shared.lost_routes_in_login(&mut c));
+        c.config.no_routes = false;
+
+        c.gave_back_in_login = true;
+        c.config.test_active = true;
+        assert!(!engine.shared.lost_routes_in_login(&mut c));
+        c.config.test_active = false;
+
+        // route_owner::held returns true when route-state exists -> must return false.
+        std::fs::write(dir.path().join("route-state"), "AC_BOOT=B1\n").unwrap();
+        c.gave_back_in_login = true;
+        assert!(!engine.shared.lost_routes_in_login(&mut c));
+        std::fs::remove_file(dir.path().join("route-state")).unwrap();
+
+        let mut cmd2 = Command::new("/bin/sleep");
+        cmd2.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut sleeper2 = crate::child_io::spawn(&mut cmd2).unwrap();
+        c.child = Some(Child { pid: sleeper2.id() as i32, generation: 2, alive: Arc::new(AtomicBool::new(true)) });
+        c.gave_back_in_login = true;
+        c.resume_after_exit = false;
+        assert!(engine.shared.lost_routes_in_login(&mut c));
+        assert!(c.resume_after_exit);
+        let _ = sleeper2.wait();
+        c.child = None;
+    }
+    engine.stop(false, false);
+}
+
+#[test]
+fn round2_lifecycle_mutants_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let net_avail = Arc::new(AtomicBool::new(true));
+    let engine = make_engine(dir.path(), net_avail);
+    let clock_ms = Arc::new(std::sync::atomic::AtomicU64::new(100_000));
+    let awake_ms = Arc::new(std::sync::atomic::AtomicU64::new(100_000));
+    let cm = clock_ms.clone();
+    let am = awake_ms.clone();
+    engine.set_test_clock(Arc::new(move || cm.load(Ordering::SeqCst)));
+    engine.set_test_awake_clock(Arc::new(move || am.load(Ordering::SeqCst)));
+
+    let flow = crate::relay::DatagramFlow {
+        listener: 45020,
+        source: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 54325),
+        peer: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 443),
+        interface: "en0".into(),
+    };
+
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        // 1. manual_flag_path (24:9) & approval_unanswered_after_sleep_secs (32:9, 32:60).
+        assert_eq!(c.manual_flag_path(), dir.path().join("manual-disconnect"));
+        c.config.approval_unanswered_secs = None;
+        assert_eq!(c.approval_unanswered_after_sleep_secs(), APPROVAL_UNANSWERED_AFTER_SLEEP_SECS);
+        c.config.approval_unanswered_secs = Some(0.0);
+        assert_eq!(c.approval_unanswered_after_sleep_secs(), APPROVAL_UNANSWERED_AFTER_SLEEP_SECS);
+        c.config.approval_unanswered_secs = Some(-5.0);
+        assert_eq!(c.approval_unanswered_after_sleep_secs(), APPROVAL_UNANSWERED_AFTER_SLEEP_SECS);
+        c.config.approval_unanswered_secs = Some(42.0);
+        assert_eq!(c.approval_unanswered_after_sleep_secs(), 42.0);
+
+        // 2. timer (150:67): first token must be 1 (non-zero, not 0 * 1 = 0).
+        engine.shared.timer(&mut c, Timer::HandBack, 30.0);
+        assert_eq!(c.tokens[Timer::HandBack as usize], 1);
+        Shared::cancel(&mut c, Timer::HandBack);
+
+        // 3. publish verified_incident (132:93): drop_protection=false & pf_needs_load=true still publishes verified_incident.
+        let alive = Arc::new(AtomicBool::new(true));
+        c.child = Some(Child { pid: 999_998, generation: 1, alive: alive.clone() });
+        c.tunnel_if = Some("utun5".into());
+        c.hook_fired = true;
+        c.finished = false;
+        c.direct_certificate_error = None;
+        c.driver.state = SessionStatus::Connected;
+        c.config.drop_protection = false;
+        c.pf_needs_load = true;
+        c.certificate_incident = 77;
+        engine.shared.publish(&c);
+        assert_eq!(engine.info().verified_incident, Some(77));
+
+        // 4. handle Event::NetWatch (221:39 |= -> &=) & Event::Datagram guards (247..248).
+        c.route_audit_pending = false;
+        c.watching = false;
+        engine.shared.handle(&mut c, Event::NetWatch { gateway_routes: true });
+        assert!(c.route_audit_pending, "NetWatch gateway_routes=true must set route_audit_pending");
+
+        // Event::Datagram guards in isolation.
+        c.datagram = None;
+        c.datagram_started = false;
+        c.stop_requested = false;
+        c.gate_lost = false;
+        c.hook_fired = true;
+        engine.shared.handle(&mut c, Event::Datagram(flow.clone()));
+        assert!(c.datagram.is_none(), "hook_fired must ignore Datagram");
+        c.hook_fired = false;
+
+        alive.store(false, Ordering::SeqCst);
+        engine.shared.handle(&mut c, Event::Datagram(flow.clone()));
+        assert!(c.datagram.is_none(), "dead child must ignore Datagram");
+        alive.store(true, Ordering::SeqCst);
+
+        c.stop_requested = true;
+        engine.shared.handle(&mut c, Event::Datagram(flow.clone()));
+        assert!(c.datagram.is_none(), "stop_requested must ignore Datagram");
+        c.stop_requested = false;
+
+        c.gate_lost = true;
+        engine.shared.handle(&mut c, Event::Datagram(flow.clone()));
+        assert!(c.datagram.is_none(), "recovery_suspended must ignore Datagram");
+        c.gate_lost = false;
+
+        c.datagram_started = true;
+        engine.shared.handle(&mut c, Event::Datagram(flow.clone()));
+        assert!(c.datagram.is_none(), "datagram_started=true must ignore Datagram");
+        c.datagram_started = false;
+
+        // With all guards clear, Datagram is recorded.
+        engine.shared.handle(&mut c, Event::Datagram(flow.clone()));
+        assert_eq!(c.datagram.as_ref(), Some(&flow));
+
+        // 5. fire(Timer::ApprovalProbe) guards in isolation (660:54, 660:75).
+        c.driver.state = SessionStatus::Connecting;
+        c.credential_sent_at_ms = None;
+        engine.shared.fire(&mut c, Timer::ApprovalProbe);
+        assert_eq!(c.driver.state, SessionStatus::Connecting);
+        c.credential_sent_at_ms = Some(90_000);
+        c.stop_requested = true;
+        engine.shared.fire(&mut c, Timer::ApprovalProbe);
+        assert_eq!(c.driver.state, SessionStatus::Connecting);
+        c.stop_requested = false;
+        alive.store(false, Ordering::SeqCst);
+        engine.shared.fire(&mut c, Timer::ApprovalProbe);
+        assert_eq!(c.driver.state, SessionStatus::Connecting);
+        alive.store(true, Ordering::SeqCst);
+
+        // 6. check_approval_unanswered (687, 702) & expire_unanswered_approval (708).
+        c.approval_unanswered_armed = true;
+        c.approval_unanswered_expired = false;
+        c.credential_sent_at_ms = Some(100_000);
+        c.credential_sent_awake_ms = Some(100_000);
+        c.tokens[Timer::ApprovalUnanswered as usize] = 0;
+        // rearm=false leaves timer token 0; rearm=true arms timer token != 0.
+        engine.shared.check_approval_unanswered(&mut c, false);
+        assert_eq!(c.tokens[Timer::ApprovalUnanswered as usize], 0);
+        engine.shared.check_approval_unanswered(&mut c, true);
+        assert_ne!(c.tokens[Timer::ApprovalUnanswered as usize], 0);
+        // Guard checks when armed/stop/alive/expired fail.
+        c.tokens[Timer::ApprovalUnanswered as usize] = 0;
+        c.approval_unanswered_armed = false;
+        engine.shared.check_approval_unanswered(&mut c, true);
+        assert_eq!(c.tokens[Timer::ApprovalUnanswered as usize], 0);
+        c.approval_unanswered_armed = true;
+        c.stop_requested = true;
+        engine.shared.check_approval_unanswered(&mut c, true);
+        assert_eq!(c.tokens[Timer::ApprovalUnanswered as usize], 0);
+        c.stop_requested = false;
+        alive.store(false, Ordering::SeqCst);
+        engine.shared.check_approval_unanswered(&mut c, true);
+        assert_eq!(c.tokens[Timer::ApprovalUnanswered as usize], 0);
+        alive.store(true, Ordering::SeqCst);
+
+        // expire_unanswered_approval guards in isolation.
+        c.credential_sent_at_ms = None;
+        engine.shared.expire_unanswered_approval(&mut c);
+        assert!(!c.approval_unanswered_expired);
+        c.credential_sent_at_ms = Some(100_000);
+        c.stop_requested = true;
+        engine.shared.expire_unanswered_approval(&mut c);
+        assert!(!c.approval_unanswered_expired);
+        c.stop_requested = false;
+        alive.store(false, Ordering::SeqCst);
+        engine.shared.expire_unanswered_approval(&mut c);
+        assert!(!c.approval_unanswered_expired);
+        alive.store(true, Ordering::SeqCst);
+
+        // 7. connect_hook_timed_out guards in isolation (738) & 1st vs 2nd detail (745:49 >= -> <).
+        c.connect_hook_timed_out = false;
+        c.connect_hook_timeouts = 0;
+        c.hook_fired = true;
+        engine.shared.connect_hook_timed_out(&mut c);
+        assert_eq!(c.connect_hook_timeouts, 0);
+        c.hook_fired = false;
+
+        c.stop_requested = true;
+        engine.shared.connect_hook_timed_out(&mut c);
+        assert_eq!(c.connect_hook_timeouts, 0);
+        c.stop_requested = false;
+
+        c.gate_lost = true;
+        engine.shared.connect_hook_timed_out(&mut c);
+        assert_eq!(c.connect_hook_timeouts, 0);
+        c.gate_lost = false;
+
+        alive.store(false, Ordering::SeqCst);
+        engine.shared.connect_hook_timed_out(&mut c);
+        assert_eq!(c.connect_hook_timeouts, 0);
+        alive.store(true, Ordering::SeqCst);
+
+        // Real sleeper child for 1st timeout (LOGIN_CONFIG_TIMEOUT) & 2nd timeout (LOGIN_CONFIG_REPEATED).
+        for (expected_count, expected_detail) in [
+            (1u32, LOGIN_CONFIG_TIMEOUT),
+            (2u32, LOGIN_CONFIG_REPEATED),
+        ] {
+            let mut cmd_s = Command::new("/bin/sleep");
+            cmd_s.arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut s = crate::child_io::spawn(&mut cmd_s).unwrap();
+            c.child = Some(Child { pid: s.id() as i32, generation: expected_count as u64, alive: Arc::new(AtomicBool::new(true)) });
+            c.connect_hook_timed_out = false;
+            engine.shared.connect_hook_timed_out(&mut c);
+            assert_eq!(c.connect_hook_timeouts, expected_count);
+            assert_eq!(c.last_error.as_deref(), Some(expected_detail));
+            let _ = s.wait();
+        }
+        c.child = None;
+    }
+    engine.stop(false, false);
+}

@@ -707,3 +707,57 @@ fn direct_routes_add_via_borrow_conflict_falls_back_to_delete_add_when_change_ke
         "expected delete fallback in {recorded:?}"
     );
 }
+
+#[test]
+fn round2_local_addr_cross_platform_mutants_killed() {
+    // 1. entry_prefix (all 10 mutants): host IP, /24 masked, /32, /0, /33 invalid.
+    assert_eq!(entry_prefix("198.51.100.77"), Some((Ipv4Addr::new(198, 51, 100, 77), 32)));
+    assert_eq!(entry_prefix("198.51.100.77/24"), Some((Ipv4Addr::new(198, 51, 100, 0), 24)));
+    assert_eq!(entry_prefix("198.51.100.77/32"), Some((Ipv4Addr::new(198, 51, 100, 77), 32)));
+    assert_eq!(entry_prefix("198.51.100.77/0"), Some((Ipv4Addr::new(0, 0, 0, 0), 0)));
+    assert_eq!(entry_prefix("198.51.100.77/33"), None);
+
+    // 2. select_ipv4_for_router: ignores mask==0 entry for subnet match; prefers more specific /24 over /16.
+    let router = Ipv4Addr::new(192, 168, 127, 1);
+    let ip_zero_mask = Ipv4Addr::new(10, 0, 0, 1);
+    let ip_16 = Ipv4Addr::new(192, 168, 1, 5);
+    let ip_24 = Ipv4Addr::new(192, 168, 127, 50);
+    let m16 = u32::from(Ipv4Addr::new(255, 255, 0, 0));
+    let m24 = u32::from(Ipv4Addr::new(255, 255, 255, 0));
+    assert_eq!(
+        select_ipv4_for_router(&[(ip_zero_mask, 0), (ip_16, m16), (ip_24, m24)], Some(router)),
+        Some(ip_24),
+        "must ignore mask==0 and prefer more specific /24 over /16"
+    );
+    assert_eq!(select_ipv4_for_router(&[(ip_24, m24), (ip_16, m16)], Some(router)), Some(ip_24));
+    assert_eq!(select_ipv4_for_router(&[], Some(router)), None);
+
+    // 3. RouteRefreshBudget::cooldown: None while under budget, Some(d) when exhausted.
+    let mut budget = RouteRefreshBudget::new(2, Duration::from_secs(60));
+    let t0 = Instant::now();
+    assert_eq!(budget.cooldown(t0), None);
+    assert!(budget.try_acquire(t0));
+    assert_eq!(budget.cooldown(t0 + Duration::from_secs(1)), None);
+    assert!(budget.try_acquire(t0 + Duration::from_secs(2)));
+    assert_eq!(budget.cooldown(t0 + Duration::from_secs(10)), Some(Duration::from_secs(50)));
+
+    // 4. interface_ipv4_entries_from: filters empty iface, down, wrong card, loopback/link-local/unspecified, dedups & sorts.
+    let raw = vec![
+        ("en0".into(), true, Ipv4Addr::new(192, 168, 1, 20), m24),
+        ("en0".into(), true, Ipv4Addr::new(192, 168, 1, 10), m24),
+        ("en0".into(), true, Ipv4Addr::new(192, 168, 1, 10), m16), // duplicate IP skipped
+        ("en0".into(), false, Ipv4Addr::new(192, 168, 1, 30), m24), // down
+        ("en1".into(), true, Ipv4Addr::new(192, 168, 1, 40), m24), // other card
+        ("en0".into(), true, Ipv4Addr::new(127, 0, 0, 1), m24), // loopback
+        ("en0".into(), true, Ipv4Addr::new(169, 254, 1, 2), m16), // link-local
+        ("en0".into(), true, Ipv4Addr::new(0, 0, 0, 0), 0), // unspecified
+    ];
+    assert!(interface_ipv4_entries_from("", &raw).is_empty());
+    assert_eq!(
+        interface_ipv4_entries_from("en0", &raw),
+        vec![
+            (Ipv4Addr::new(192, 168, 1, 10), m24),
+            (Ipv4Addr::new(192, 168, 1, 20), m24),
+        ]
+    );
+}

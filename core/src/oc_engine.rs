@@ -441,19 +441,26 @@ pub fn bundled_is_trusted(file: &str) -> bool {
     bundled_private_file(Path::new(file)) && is_executable(file)
 }
 
-fn bundled_private_file(path: &Path) -> bool {
+fn private_file_under(path: &Path, root: &Path, expected_uid: u32, check_above_root: bool) -> bool {
     use std::os::unix::fs::MetadataExt;
-    if !path.is_absolute() || !path.starts_with(BUNDLED_DIR) {
+    if !path.is_absolute() || !path.starts_with(root) {
         return false;
     }
     for (index, cursor) in path.ancestors().enumerate() {
         let Ok(meta) = std::fs::symlink_metadata(cursor) else { return false };
         let expected_type = if index == 0 { meta.is_file() } else { meta.is_dir() };
-        if !expected_type || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        if !expected_type || meta.uid() != expected_uid || meta.mode() & 0o022 != 0 {
             return false;
+        }
+        if !check_above_root && cursor == root {
+            break;
         }
     }
     true
+}
+
+fn bundled_private_file(path: &Path) -> bool {
+    private_file_under(path, Path::new(BUNDLED_DIR), 0, true)
 }
 
 fn verify_openconnect_bundle(verify: &BundledCodeVerifier) -> bool {
@@ -1155,8 +1162,12 @@ impl Engine {
         }
     }
 
+    pub(super) fn should_kill_process_group(pid: i32) -> bool {
+        pid > 1
+    }
+
     pub(super) fn kill_child_group(pid: i32) {
-        if pid > 1 {
+        if Self::should_kill_process_group(pid) {
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
         unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -1238,3 +1249,5 @@ mod state_matrix_rest_tests;
 mod transient_gateway_tests;
 #[cfg(test)]
 mod local_ip_tests;
+#[cfg(test)]
+mod r2_core_tests;

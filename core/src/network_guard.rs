@@ -438,7 +438,11 @@ impl Guard {
     /// The App's allowlist, pushed on every change of the switch or of the
     /// network: the login set follows 本地局域网直连 like the tunnel's sets.
     pub(crate) fn note_allow_networks(self: &Arc<Self>, networks: &[String]) -> Option<String> {
-        self.close_lan(lan_left_out(networks, &own_lan_addresses())?)
+        self.note_allow_networks_with_own(networks, &own_lan_addresses())
+    }
+
+    fn note_allow_networks_with_own(self: &Arc<Self>, networks: &[String], own: &[u32]) -> Option<String> {
+        self.close_lan(lan_left_out(networks, own)?)
     }
 
     fn close_lan(self: &Arc<Self>, closed: bool) -> Option<String> {
@@ -1200,15 +1204,19 @@ impl Guard {
             self.write_release(why);
         }
         crate::network_snapshot::guard_released();
-        let detail = match why {
+        let detail = Self::release_detail(why);
+        crate::event_history::record(crate::event_history::Code::GuardRelease, Some(detail), None);
+        log(&format!("guard: released ({why})"));
+    }
+
+    fn release_detail(why: &str) -> crate::event_history::Detail {
+        match why {
             reason::USER => crate::event_history::Detail::User,
             reason::APP_GONE => crate::event_history::Detail::AppGone,
             reason::REBOOT => crate::event_history::Detail::Reboot,
             reason::UPGRADE => crate::event_history::Detail::Upgrade,
             _ => crate::event_history::Detail::Other,
-        };
-        crate::event_history::record(crate::event_history::Code::GuardRelease, Some(detail), None);
-        log(&format!("guard: released ({why})"));
+        }
     }
 
     fn start_grace(self: &Arc<Self>, s: &mut State) {

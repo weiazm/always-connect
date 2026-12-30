@@ -402,4 +402,40 @@ mod tests {
         let after = silent_since.get_or_insert_with(Instant::now).elapsed() < SILENT_GATEWAY;
         assert!(after, "silent clock restarts fresh after user responds to key prompt");
     }
+
+    #[test]
+    fn round2_hand_back_parser_and_date_mutants_killed() {
+        use super::{days_from_civil, parse_http_status};
+
+        // parse_http_status 64:37 (+ -> *): space != 1 (HTTP/1.1 -> space=3) vs space == 1 (HTTP/2).
+        assert_eq!(parse_http_status("HTTP/1.1 503 Service Unavailable"), Some(503));
+        assert_eq!(parse_http_status("HTTP/2 401 Unauthorized"), Some(401));
+        assert_eq!(parse_http_status("HTTP/1.1 5031 Too Long"), None);
+
+        // classify_gateway_line 96:13 & 97:13 (unauthorized / forbidden X-Reason).
+        assert_eq!(
+            classify_gateway_line("VPN service unavailable; reason: unauthorized"),
+            GatewayReply::SessionRejected
+        );
+        assert_eq!(
+            classify_gateway_line("VPN service unavailable; reason: forbidden"),
+            GatewayReply::SessionRejected
+        );
+        assert_eq!(
+            classify_gateway_line("VPN service unavailable; reason: invalid session"),
+            GatewayReply::SessionRejected
+        );
+
+        // days_from_civil 122..131: invalid months/days, Jan/Feb (month <= 2) vs Mar..Dec, leap year & century.
+        assert_eq!(days_from_civil(2026, 0, 1), None);
+        assert_eq!(days_from_civil(2026, 13, 1), None);
+        assert_eq!(days_from_civil(2026, 1, 0), None);
+        assert_eq!(days_from_civil(2026, 1, 32), None);
+        assert_eq!(days_from_civil(1970, 1, 1), Some(0));
+        assert_eq!(days_from_civil(1970, 2, 28), Some(58));
+        assert_eq!(days_from_civil(1970, 3, 1), Some(59));
+        assert_eq!(days_from_civil(2000, 2, 29), Some(11016));
+        assert_eq!(days_from_civil(2026, 1, 15), Some(20468));
+        assert_eq!(days_from_civil(2026, 12, 30), Some(20817));
+    }
 }

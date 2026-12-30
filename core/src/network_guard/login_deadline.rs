@@ -53,7 +53,7 @@ enum Blocked {
 
 // DispatchTime.uptimeNanoseconds uses Mach absolute time on macOS, the
 // same uptime clock as CLOCK_UPTIME_RAW. Neither advances through sleep.
-fn uptime_ns() -> Option<u64> {
+pub(super) fn uptime_ns() -> Option<u64> {
     #[cfg(target_os = "macos")]
     let clock = libc::CLOCK_UPTIME_RAW;
     #[cfg(not(target_os = "macos"))]
