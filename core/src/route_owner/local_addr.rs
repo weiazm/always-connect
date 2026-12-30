@@ -149,6 +149,27 @@ pub(crate) fn probe_target_ip(entry: &str) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(target))
 }
 
+/// Pure filter/dedup/sort for live IPv4 `(address, netmask)` entries on `interface`.
+pub(crate) fn interface_ipv4_entries_from(
+    interface: &str,
+    raw: &[(String, bool, Ipv4Addr, u32)],
+) -> Vec<(Ipv4Addr, u32)> {
+    if interface.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(Ipv4Addr, u32)> = Vec::new();
+    for (name, is_up, ip, mask) in raw {
+        if !*is_up || name != interface || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
+            continue;
+        }
+        if !out.iter().any(|(existing, _)| *existing == *ip) {
+            out.push((*ip, *mask));
+        }
+    }
+    out.sort_unstable_by_key(|&(ip, mask)| (u32::from(ip), mask));
+    out
+}
+
 /// All live, non-loopback, non-link-local IPv4 `(address, netmask)` pairs on
 /// `interface` (`IFF_UP`), sorted deterministically by `(address, netmask)` so
 /// kernel enumeration order changes cannot trigger spurious route rewrites.
@@ -156,48 +177,37 @@ pub(crate) fn interface_ipv4_entries(interface: &str) -> Vec<(Ipv4Addr, u32)> {
     if interface.is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<(Ipv4Addr, u32)> = Vec::new();
+    let mut raw: Vec<(String, bool, Ipv4Addr, u32)> = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return out;
+        return Vec::new();
     }
     let mut cursor = list;
     while !cursor.is_null() {
         let entry = unsafe { &*cursor };
         cursor = entry.ifa_next;
-        if entry.ifa_name.is_null()
-            || entry.ifa_addr.is_null()
-            || (entry.ifa_flags & libc::IFF_UP as u32) == 0
-        {
-            continue;
-        }
-        let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
-        if name != interface {
+        if entry.ifa_name.is_null() || entry.ifa_addr.is_null() {
             continue;
         }
         if unsafe { (*entry.ifa_addr).sa_family } as i32 != libc::AF_INET {
             continue;
         }
-        let raw = unsafe { (*(entry.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr };
-        let ip = Ipv4Addr::from(u32::from_be(raw));
-        if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
-            continue;
-        }
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy().into_owned();
+        let is_up = (entry.ifa_flags & libc::IFF_UP as u32) != 0;
+        let ip = Ipv4Addr::from(u32::from_be(unsafe {
+            (*(entry.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr
+        }));
         let mask = if !entry.ifa_netmask.is_null()
             && unsafe { (*entry.ifa_netmask).sa_family } as i32 == libc::AF_INET
         {
-            let m = unsafe { (*(entry.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr };
-            u32::from_be(m)
+            u32::from_be(unsafe { (*(entry.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr })
         } else {
             0
         };
-        if !out.iter().any(|(existing, _)| *existing == ip) {
-            out.push((ip, mask));
-        }
+        raw.push((name, is_up, ip, mask));
     }
     unsafe { libc::freeifaddrs(list) };
-    out.sort_unstable_by_key(|&(ip, mask)| (u32::from(ip), mask));
-    out
+    interface_ipv4_entries_from(interface, &raw)
 }
 
 /// All live, non-loopback, non-link-local IPv4 addresses currently assigned to

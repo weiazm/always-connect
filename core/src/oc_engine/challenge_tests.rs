@@ -511,7 +511,19 @@ impl Core {
 fn round2_challenge_remaining_mutants_killed() {
     use std::process::{Command, Stdio};
 
-    // 1. decode_entities (279..282) & form_text identical error/message (213:41) & read_form multi-input after sent (198:39).
+    // 1. decode_entities (279..282) & form_text identical error/message (213:41) & read_form multi-input after sent (198:39)
+    // plus reply_end (112:33) & sent_fields (313..332).
+    assert_eq!(reply_end("<auth>hi</auth>"), Some("<auth>hi</auth>".len()));
+    assert_eq!(reply_end("<config-auth><auth/></config-auth>"), Some("<config-auth><auth/></config-auth>".len()));
+    assert!(sent_fields("</auth><auth>").is_empty());
+    assert!(sent_fields("<auth></auth>").is_empty());
+    let parsed_fields = sent_fields("<auth><></x><self/><aa>11</aa><bb>22</bb></auth>");
+    assert_eq!(parsed_fields.len(), 2);
+    assert_eq!(parsed_fields[0].0, "aa");
+    assert_eq!(&"<auth><></x><self/><aa>11</aa><bb>22</bb></auth>"[parsed_fields[0].1.clone()], "11");
+    assert_eq!(parsed_fields[1].0, "bb");
+    assert_eq!(&"<auth><></x><self/><aa>11</aa><bb>22</bb></auth>"[parsed_fields[1].1.clone()], "22");
+
     assert_eq!(decode_entities("&lt;&gt;&quot;&apos;&amp;"), "<>\"'&");
     assert_eq!(
         form_text("<auth><error>Same notice</error><message>Same notice</message></auth>").as_deref(),

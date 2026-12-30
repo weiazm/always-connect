@@ -797,3 +797,148 @@ fn high_risk_route_owner_guards_prevent_leaks_and_orphan_defaults() {
     assert_eq!(restore_at_start(&dir5.0, Some("B1"), true), "dropped");
     assert!(!dir5.0.join(LEDGER).exists());
 }
+
+#[test]
+fn round2_route_owner_check_paths_and_high_risk_mutants_killed() {
+    use crate::route_health::Role;
+    use std::sync::{Arc, Mutex};
+
+    // 1. direct_gateway checks interface & router match.
+    let p = Physical::parse("en0", "192.0.2.1").unwrap();
+    let s = Session::new(
+        Tunnel { name: "utun7".into(), index: 7, address: "198.51.100.44".parse().unwrap() },
+        p.clone(),
+        "203.0.113.5".parse().unwrap(),
+        vec![p],
+    );
+    let rows = vec![
+        "boot B1".into(),
+        format!("{TUNNEL_ROW}{}", serde_json::to_string(&s).unwrap()),
+    ];
+    assert_eq!(direct_gateway(&rows, "192.0.2.1", Some("en0")).unwrap(), Some("203.0.113.5".parse().unwrap()));
+    assert!(direct_gateway(&rows, "192.0.2.2", Some("en0")).is_err());
+    assert!(direct_gateway(&rows, "192.0.2.1", Some("en1")).is_err());
+
+    // 2. reconcile Connect: retires old gateway when gateway changes; rejects when live old tunnel differs.
+    let dir = Fixture::new();
+    let fake = Fake::new(&dir);
+    let t1 = fake.tunnel("utun7", 107, "198.51.100.44");
+    fake.connect(&dir, t1).unwrap();
+    let t2 = fake.tunnel("utun8", 108, "198.51.100.45");
+    // While utun7 is still live, connecting utun8 must fail!
+    assert!(dir.owner(&fake).reconcile(Desired::Connect {
+        tunnel: t2.clone(),
+        gateway: "203.0.113.99".parse().unwrap(),
+    }).is_err());
+    // Once utun7 is gone, connecting to a DIFFERENT gateway retires old gateway 203.0.113.5.
+    fake.state.borrow_mut().identities.remove("utun7");
+    fake.state.borrow_mut().rows.retain(|_, row| row.2 != "utun7");
+    dir.owner(&fake).reconcile(Desired::Connect {
+        tunnel: t2,
+        gateway: "203.0.113.99".parse().unwrap(),
+    }).unwrap();
+    assert!(fake.row("203.0.113.5", None).is_none(), "old gateway must be retired on gateway change");
+    assert!(fake.row("203.0.113.99", None).is_some());
+
+    // 3. follow & restore_tunnel guards.
+    let dir_empty = Fixture::new();
+    assert!(!follow(&dir_empty.0, "", "en0", "192.0.2.1", false));
+    assert!(follow(&dir_empty.0, "B1", "en0", "192.0.2.1", false));
+    assert!(!follow(&dir_empty.0, "B1", "en0", "192.0.2.1", true));
+    assert!(restore_tunnel(&dir_empty.0, "B1", false));
+    assert!(restore_tunnel(&dir_empty.0, "", true));
+    fs::write(dir_empty.0.join("route-state"), "AC_BOOT=B1\n").unwrap();
+    assert!(!restore_tunnel(&dir_empty.0, "", false));
+    assert!(!follow(&dir_empty.0, "B1", "utun0", "192.0.2.1", false));
+    assert_eq!(restore_at_start(&dir_empty.0, Some("B1"), true), "restored");
+
+    // 4. legacy_session edge cases & sanitized_summary corrupt tunnel row.
+    assert!(legacy_session("AC_BOOT=B1\n", "").is_none());
+    let bad_idx = legacy_session("AC_BOOT=B1\nAC_SCOPED_TUN=utun5\nAC_SCOPED_INDEX=0\nAC_SCOPED_ADDR=10.0.0.2\n", "B1").unwrap();
+    assert!(bad_idx.tunnel.is_none(), "AC_SCOPED_INDEX=0 must be ignored");
+    let dir_bad = Fixture::new();
+    fs::write(dir_bad.0.join(LEDGER), format!("boot B1\n{TUNNEL_ROW}{{not-json\n")).unwrap();
+    let bad_sum = sanitized_summary(&dir_bad.0, "B1");
+    assert!(bad_sum.ledger_present && !bad_sum.boot_matched && bad_sum.pending_cleanup == 1);
+
+    // 5. check_paths: exercises Fix::Change(default & host), Fix::Refresh(delete+add fallback), Fix::Delete, Fix::Ours, and exact PathCheckOutcome counts.
+    let dir_cp = Fixture::new();
+    let direct = direct_routes::DirectRoutes::new(dir_cp.0.join("direct-routes"), "B1".into(), false);
+    let cmds = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let fixed_dns = Arc::new(Mutex::new(false));
+    let fixed_def = Arc::new(Mutex::new(false));
+    let fixed_direct = Arc::new(Mutex::new(false));
+    let fixed_proxy = Arc::new(Mutex::new(false));
+
+    direct.test_local_ip_hook(Box::new(|_| Some("198.51.100.10".parse().unwrap())));
+    let fd_h = fixed_dns.clone();
+    direct.test_ifa_health_hook(Box::new(move |ip, _, _| {
+        if ip == Ipv4Addr::new(192, 0, 2, 53) && !*fd_h.lock().unwrap() {
+            local_addr::RouteIfaHealth::StaleIfa { observed: Ipv4Addr::new(198, 51, 100, 2) }
+        } else {
+            local_addr::RouteIfaHealth::Healthy
+        }
+    }));
+    let cmds_w = cmds.clone();
+    let fd_w = fixed_dns.clone();
+    let fdef_w = fixed_def.clone();
+    let fdir_w = fixed_direct.clone();
+    let fpx_w = fixed_proxy.clone();
+    let fdef_r = fixed_def.clone();
+    let fdir_r = fixed_direct.clone();
+    let fpx_r = fixed_proxy.clone();
+    direct.test_route_table(
+        Box::new(move |args| {
+            cmds_w.lock().unwrap().push(args.iter().map(|s| (*s).to_owned()).collect());
+            match args {
+                ["-n", "change", "default", "198.51.100.1"] => { *fdef_w.lock().unwrap() = true; 0 }
+                // Refresh fallback: `change` keeps stale IFA, `add` after `delete` fixes it!
+                ["-n", "add", "-host", "192.0.2.53", ..] => { *fd_w.lock().unwrap() = true; 0 }
+                ["-n", "change", "-host", "203.0.113.77", "198.51.100.1", ..] => { *fdir_w.lock().unwrap() = true; 0 }
+                ["-n", "change", "-host", "203.0.113.88", "198.51.100.1", ..]
+                | ["-n", "delete", "-host", "203.0.113.88"] => { *fpx_w.lock().unwrap() = true; 0 }
+                _ => 0,
+            }
+        }),
+        Box::new(move || {
+            let def_gw = if *fdef_r.lock().unwrap() { "198.51.100.1" } else { "192.0.2.1" };
+            let dir_gw = if *fdir_r.lock().unwrap() { "198.51.100.1" } else { "192.0.2.1" };
+            let px_gw = if *fpx_r.lock().unwrap() { "198.51.100.1" } else { "192.0.2.1" };
+            let text = format!(
+                "Destination Gateway Flags Netif Expire\n\
+                 default {def_gw} UGScg en0\n\
+                 192.0.2.53 198.51.100.1 UGHS en0\n\
+                 203.0.113.77 {dir_gw} UGHS en0\n\
+                 203.0.113.88 {px_gw} UGHS en0\n"
+            );
+            crate::network_check::Output { ok: true, text }
+        }),
+    );
+    direct.test_attached_networks(vec![(0xC633_6400, 0xC633_64FF)]); // 198.51.100.0/24
+    // Track 203.0.113.77 as ours so check_paths produces Fix::Ours for it!
+    assert!(direct.add(&["203.0.113.77".into()], "192.0.2.1"));
+    cmds.lock().unwrap().clear();
+
+    let out = check_paths(
+        &direct,
+        &dir_cp.0,
+        "B1",
+        &[
+            (Role::Dns, Ipv4Addr::new(192, 0, 2, 53)),
+            (Role::Proxy, Ipv4Addr::new(203, 0, 113, 88)),
+        ],
+        Some("198.51.100.1"),
+        "en0",
+        "换网",
+        true,
+    );
+    assert!(out.healthy, "all fixes succeeded: {out:?}");
+    assert!(out.repaired >= 3, "expected default + dns refresh + direct/proxy repairs, got {out:?}");
+    assert_eq!(out.failed, 0);
+    let recorded = cmds.lock().unwrap();
+    assert!(recorded.iter().any(|c| c == &vec!["-n", "change", "default", "198.51.100.1"]), "must repair default route: {recorded:?}");
+    assert!(recorded.iter().any(|c| c.starts_with(&["-n".into(), "delete".into(), "-host".into(), "192.0.2.53".into()])),
+        "stale refresh must fall back to delete+add: {recorded:?}");
+    assert!(recorded.iter().any(|c| c.starts_with(&["-n".into(), "add".into(), "-host".into(), "192.0.2.53".into()])),
+        "stale refresh fallback must re-add: {recorded:?}");
+}

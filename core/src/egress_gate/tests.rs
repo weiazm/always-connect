@@ -1173,10 +1173,12 @@ fn round2_egress_gate_remaining_mutants_killed() {
     assert!(parse_ip(&v6_over).is_none());
 
     // IPv6 with Hop-by-Hop (0, ext_len=1 => 16 bytes) -> Routing (43, ext_len=0 => 8 bytes) -> DestOpt (60, ext_len=0 => 8 bytes) -> TCP (6).
+    // Set non-zero last byte of IPv6 dst (v6_ext[39] = 7) so pkt[at - 1] cannot accidentally equal hdr_ext_len (kills 896:39).
     let mut v6_ext = vec![0u8; 40 + 16 + 8 + 8 + 20 + 4];
     v6_ext[0] = 0x60;
     v6_ext[4..6].copy_from_slice(&(16u16 + 8 + 8 + 20 + 4).to_be_bytes());
     v6_ext[6] = 0; // Hop-by-Hop
+    v6_ext[39] = 7;
     v6_ext[40] = 43; v6_ext[41] = 1; // Routing next, 16 bytes
     v6_ext[56] = 60; v6_ext[57] = 0; // DestOpt next, 8 bytes
     v6_ext[64] = 6;  v6_ext[65] = 0; // TCP next, 8 bytes
@@ -1302,4 +1304,68 @@ fn round2_egress_gate_remaining_mutants_killed() {
     assert_eq!(http_host(b"GET / HTTP/1.1\r\nHost:\r\n\r\n"), HttpHost::Host(None));
     assert_eq!(http_host(b"GET / HTTP/1.1\r\nHost:a\r\n\r\n"), HttpHost::Host(Some("a".into())));
     assert_eq!(http_host(b"GET / HTTP/1.1\r\nX-Other: foo.example\r\n\r\n"), HttpHost::Host(None));
+    // Bare "Host:" (len == 5) followed by real "Host: real.example" must find "real.example" (kills 1164:23 > -> >=).
+    assert_eq!(
+        http_host(b"GET / HTTP/1.1\r\nHost:\r\nHost: real.example\r\n\r\n"),
+        HttpHost::Host(Some("real.example".into()))
+    );
+
+    // 12. Remaining killable egress_gate edge mutants:
+    // (a) BlockedFlows::record 284:56: at MAX_REPORTED_GROUPS, existing group still increments count.
+    let mut bf_cap = BlockedFlows::default();
+    for gid in 1..=(MAX_REPORTED_GROUPS as u32) {
+        bf_cap.record(FlowKey { sport: 53000 + gid as u16, ..base_key }, gid, gid, "a.example");
+    }
+    bf_cap.record(FlowKey { sport: 54000, ..base_key }, 999, 1, "a.example");
+    assert_eq!(bf_cap.groups[&1].count, 2, "existing group must still record when groups.len() == MAX_REPORTED_GROUPS");
+    // (b) outbound_tcp 600:72: blocked flow receiving non-SYN non-ACK (flags=0) payload gets RST with seq=0 (has_ack=false).
+    let mut g_noack = gate();
+    let k_blk = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 54001, dst: IpAddr::V4(SITE.into()), dport: 443 };
+    g_noack.flows.insert(k_blk, Flow { state: State::Blocked, last_seen: now });
+    assert_eq!(g_noack.outbound(&tcp4(MAC, 54001, SITE, 443, 3000, 8888, 0, b"hi"), now), Step::Consumed);
+    let dr_na = g_noack.drain();
+    let [Out::ToHost(rst_na)] = dr_na.as_slice() else { panic!("expected RST") };
+    let L4::Tcp(t_na) = parse_ip(rst_na).unwrap().l4 else { panic!() };
+    assert_eq!(t_na.seq, 0, "flags=0 has_ack must be false -> seq=0");
+    // (c) outbound_tcp 648:44: SYN retransmit with empty payload while Holding must NOT be treated as pure ACK.
+    let mut g_syn = gate();
+    assert_eq!(g_syn.outbound(&tcp4(MAC, 54002, OTHER, 443, 1000, 0, SYN, &[]), now), Step::Forward);
+    assert_eq!(g_syn.outbound(&tcp4(MAC, 54002, OTHER, 443, 1001, 5001, PA, &partial_tls), now), Step::Consumed);
+    let k_syn = FlowKey { proto: 6, src: IpAddr::V4(MAC.into()), sport: 54002, dst: IpAddr::V4(OTHER.into()), dport: 443 };
+    assert_eq!(g_syn.outbound(&tcp4(MAC, 54002, OTHER, 443, 1000, 0, SYN, &[]), now), Step::Consumed);
+    assert_eq!(match &g_syn.flows[&k_syn].state { State::Holding(h) => h.packets.len(), _ => panic!() }, 1,
+        "SYN retransmit while holding must be dropped as retransmit, not pushed as pure ACK");
+    // (d) parse_ip 864:49 & 880:22: valid IPv4 & IPv6 packets with trailing Ethernet padding (total < pkt.len()).
+    let mut v4_pad = vec![0u8; 24];
+    v4_pad[0] = 0x45; v4_pad[3] = 20; v4_pad[9] = 1;
+    assert!(parse_ip(&v4_pad).is_some(), "padded IPv4 (total < pkt.len()) must parse");
+    let mut v6_pad = vec![0u8; 44];
+    v6_pad[0] = 0x60; v6_pad[6] = 59;
+    assert!(parse_ip(&v6_pad).is_some(), "padded IPv6 (total < pkt.len()) must parse");
+    // (e) client_hello 1073:46: hs[1]=1 with valid 38-byte hello body must be rejected as >MAX_HELLO (not shifted right to 0).
+    let mut hs_big = vec![0x16, 0x03, 0x01, 0x00, 42, 0x01, 0x01, 0x00, 38];
+    hs_big.extend_from_slice(&[0u8; 38]);
+    assert_eq!(client_hello(&hs_big), Hello::Other);
+    // (f) client_hello 1081:28: total bytes exactly MAX_HELLO (16384 < MAX_HELLO + 5) while incomplete -> Incomplete (not Other).
+    let mut rec_under = Vec::new();
+    for i in 0..4 {
+        let sz: u16 = 4091; // 4 * (5 + 4091) = 16384 == MAX_HELLO < MAX_HELLO + 5
+        rec_under.extend_from_slice(&[0x16, 0x03, 0x01, (sz >> 8) as u8, sz as u8]);
+        let mut pl = vec![0u8; sz as usize];
+        if i == 0 {
+            pl[0] = 0x01;
+            pl[1] = ((need_exact >> 16) & 0xff) as u8;
+            pl[2] = ((need_exact >> 8) & 0xff) as u8;
+            pl[3] = (need_exact & 0xff) as u8;
+        }
+        rec_under.extend_from_slice(&pl);
+    }
+    assert_eq!(rec_under.len(), MAX_HELLO);
+    assert_eq!(client_hello(&rec_under), Hello::Incomplete);
+    // (g) parse_hello_body 1129:26/30: truncated ALPN entry (q + 1 + n > e.len()) breaks cleanly with empty alpn.
+    let mut hb_alpn_trunc = hb2.clone();
+    let alpn_ext = [0u8, 16, 0, 5, 0, 3, 4, b'h', b'2']; // e.len()=5, q=2, n=4 => 2+1+4=7 > 5
+    hb_alpn_trunc.extend_from_slice(&(alpn_ext.len() as u16).to_be_bytes());
+    hb_alpn_trunc.extend_from_slice(&alpn_ext);
+    assert_eq!(parse_hello_body(&hb_alpn_trunc), Hello::Found { sni: None, alpn: vec![] });
 }

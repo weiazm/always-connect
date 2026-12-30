@@ -96,3 +96,73 @@ fn direct_routes_high_risk_conflict_and_drift_edge_cases() {
     routes.test_local_ip_hook(Box::new(|_| Some("198.51.100.11".parse().unwrap())));
     assert_eq!(routes.drift("198.51.100.1", "en0").unwrap(), vec!["203.0.113.9"]);
 }
+
+#[test]
+fn round2_direct_routes_high_risk_mutants_killed() {
+    // 1. table.rs: default_route, exact_route, Hop::is_default (kills all 7 table.rs mutants).
+    let tbl = Table::parse(
+        "Destination Gateway Flags Netif Expire\n\
+         default 192.0.2.1 UGScg en0\n\
+         default link#7 UScI utun4\n\
+         203.0.113.9 192.0.2.1 UGHS en0\n",
+    )
+    .unwrap();
+    let global_def = tbl.default_route(None).unwrap().unwrap();
+    assert_eq!(global_def.gateway, "192.0.2.1");
+    assert_eq!(global_def.interface, "en0");
+    let scoped_def = tbl.default_route(Some("utun4")).unwrap().unwrap();
+    assert_eq!(scoped_def.interface, "utun4");
+    assert_eq!(tbl.default_route(Some("utun9")), Some(None));
+    let exact = tbl.exact_route("203.0.113.9").unwrap().unwrap();
+    assert_eq!(exact.gateway, "192.0.2.1");
+    assert_eq!(tbl.exact_route("203.0.113.10"), Some(None));
+
+    // 2. gateway_entry 62: /32 pointing to own assigned IP rejected; /32 for external IP accepted.
+    let own = HashSet::from([Ipv4Addr::new(203, 0, 113, 8)]);
+    assert!(!gateway_entry("203.0.113.8/32", &own), "own /32 must be rejected");
+    assert!(gateway_entry("203.0.113.9/32", &own), "non-own /32 must be accepted");
+
+    // 3. add_via 607-608: on shared route-ledger, skips VPN gateway host AND /32, but STILL adds wider /24 containing it.
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join(crate::route_owner::LEDGER);
+    fs::write(
+        &ledger,
+        "boot B1\ntunnel {\"tunnel\":{\"name\":\"utun4\",\"index\":4,\"address\":\"198.18.0.2\"},\"physical\":{\"interface\":\"en0\",\"router\":\"192.0.2.1\"},\"gateway\":\"203.0.113.5\",\"gateway_owners\":[],\"dns_tunnels\":[]}\n",
+    )
+    .unwrap();
+    let shared = DirectRoutes::new(ledger.clone(), "B1".into(), true);
+    assert!(shared.add_via(
+        &["203.0.113.5".into(), "203.0.113.5/32".into(), "203.0.113.0/24".into()],
+        "192.0.2.1",
+        Some("en0")
+    ));
+    assert_eq!(shared.addresses(), vec!["203.0.113.0/24"]);
+    // forget_empty on shared ledger with tunnel row must NOT delete the ledger file!
+    assert!(shared.remove_all());
+    assert!(ledger.exists(), "shared ledger with tunnel row must remain after direct remove_all");
+
+    // 4. repoint_via 698: with no_routes=true and Some("en0"), still repoints tracked entries (not skipped via drift()).
+    let dir2 = tempfile::tempdir().unwrap();
+    let r_noroutes = DirectRoutes::new(dir2.path().join("direct-routes"), "B1".into(), true);
+    assert!(r_noroutes.add_via(&["203.0.113.9".into()], "192.0.2.1", Some("en0")));
+    assert!(r_noroutes.repoint_via("192.0.2.2", Some("en0")));
+    assert!(fs::read_to_string(dir2.path().join("direct-routes")).unwrap().contains("203.0.113.9 192.0.2.2"));
+
+    // 5. add_via 654-655: Conflict::Borrow with stale IFA attempts `change` and returns false when `change` fails.
+    let dir3 = tempfile::tempdir().unwrap();
+    let r_borrow = DirectRoutes::new(dir3.path().join("direct-routes"), "B1".into(), false);
+    r_borrow.test_local_ip_hook(Box::new(|_| Some("198.51.100.10".parse().unwrap())));
+    r_borrow.test_ifa_health_hook(Box::new(|_, _, _| {
+        crate::route_owner::local_addr::RouteIfaHealth::StaleIfa {
+            observed: "198.51.100.2".parse().unwrap(),
+        }
+    }));
+    r_borrow.test_commands(
+        Box::new(|_| 1), // both add (conflict) and change (stale IFA refresh) fail
+        crate::network_check::Output {
+            ok: true,
+            text: "Destination Gateway Flags Netif Expire\n203.0.113.9 198.51.100.1 UGHS en0\n".into(),
+        },
+    );
+    assert!(!r_borrow.add_via(&["203.0.113.9".into()], "198.51.100.1", Some("en0")));
+}

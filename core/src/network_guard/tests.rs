@@ -1870,12 +1870,12 @@ esac
     assert!(!guard.release(Some(&h3), reason::USER));
     assert!(!guard.has_pending_login_deadline_snapshot(), "holder releasing its own armed deadline must clear it");
 
-    // 15. load_and_persist 742:12: unattached guard starts grace on apply and fires hook.
+    // 15. load_and_persist 742:12 & start_grace 1232:54: unattached guard starts grace and waits full grace before firing.
     let unattached_dir = dir.path().join("unattached");
     let unattached = Arc::new(Guard::new(Settings {
         support_dir: unattached_dir.clone(),
         boot: Some("B1".into()),
-        grace: Duration::from_millis(30),
+        grace: Duration::from_millis(80),
         pfctl: Some(tool.to_string_lossy().into_owned()),
     }));
     let grace_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1884,12 +1884,18 @@ esac
         gh_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }));
     let hu = unattached.new_own_holder();
+    let grace_started = Instant::now();
     assert_eq!(unattached.apply(&hu, false, &direct_only), None);
     let wait_until = Instant::now() + Duration::from_secs(2);
     while grace_hits.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < wait_until {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(grace_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "unattached apply must start grace");
+    assert!(
+        grace_started.elapsed() >= Duration::from_millis(40),
+        "start_grace must wait grace duration (not Instant::now() - grace), elapsed={:?}",
+        grace_started.elapsed()
+    );
     unattached.owner_attached();
     assert!(!unattached.release(None, reason::USER));
 
