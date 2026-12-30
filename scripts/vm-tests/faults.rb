@@ -631,11 +631,17 @@ module VMFaults
 
     def prepare
       case @name
-      when 'slow'
-        verify(@parameters.length == 2, 'slow requires delay milliseconds and packet loss')
+      when 'slow', 'block-tcp'
+        verify(@parameters.length == 2, "#{@name} requires two arguments")
+      when 'block-udp'
+        verify(@parameters.empty? || @parameters.length == 2, 'block-udp requires either 0 or 2 arguments')
       when 'dns-servers', 'search-domain', 'clock-jump', 'first-router-dead', 'system-proxy',
            'mtu-cap', 'system-pac', 'timezone'
         verify(@parameters.length == 1, "#{@name} requires one argument")
+      when 'disk-full'
+        verify(@parameters.length <= 1, 'disk-full accepts at most one size argument')
+      when 'sleep-wake'
+        verify(@parameters.length <= 3, 'sleep-wake accepts at most mode, cycles and step_seconds')
       when 'second-interface'
         verify(@parameters.length <= 3, 'second-interface accepts at most mode, dns and rank')
       else

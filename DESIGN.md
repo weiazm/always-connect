@@ -8204,15 +8204,22 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 ### 149.4 实测验证级别与记录
 - **Linux CI 对照实测（`SIM-01`）**：GitHub `rust-linux` 实测通过（14/14 协议项一致，已知差异 1 项：`bogus_cookie_status` `ocserv=None` vs `mock=401`）。
-- **GitHub 机器实测（`HWR-01`～`03`）**：`macos-15-e2e` 在实机上捕获并证实修复 `dev-helper.sh` 真缺陷；全套 `macos-15-e2e` / `macos-15-intel-e2e` / `macos-26-e2e` 随集成线程合入主干统一运行验证。
-- **模拟整环与本机构建（`SIM-01`～`06`）**、**虚拟机实测**：见本批最终实测汇总（待本轮执行完成后回填实测数据）。
+- **GitHub 机器实测（`HWR-01`～`03`）**：`macos-15-e2e` 在实机上捕获并证实修复 `dev-helper.sh` 非法 codesign 语法缺陷；含 ad-hoc 反例与手动 `sudo` 正例的完整 `macos-15-e2e` / `macos-15-intel-e2e` / `macos-26-e2e` 三平台闭环随集成线程推集成分支在 GitHub Actions 统一跑通。
+- **模拟整环与本机断言（已实跑）**：
+  - `scripts/build-local.sh`（签名 `AlwaysConnect Local Dev`）：通过；
+  - `SIM-01`（macOS `ocserv-parity-test.py --mode mock-only` + `mock-cstp-gateway-test.py` 13/13）：通过（同时修复 macOS `--script-tun` 子进程管道继承挂起）；
+  - `SIM-02`（`scripts/gateway-profiles-test.sh`）：26/26 项全部通过（含 10 个已实测与未知变体档案，0 凭据泄漏）；
+  - `SIM-03`（`network_guard::login_deadline` 11/11 + `oc_engine::tests::session_and_policy_tests` 34/34）：45/45 通过；
+  - `SIM-04`（`DropHistoryTest` 10 次暗唤醒折叠与时钟回拨 + `network-fallback-test.sh` 7/7 静态 `codesign -R` 经真实 `/usr/bin/csreq` 核对）：通过；
+  - 静态与回归元测试：`test-cases-check.py`（`real = 0`、`vm-approx = 0`）、`test-cases-check-test.py`、`feature-coverage-check-test.sh`（30/30）、`arch-guard-check.py` & `test`、`release-ci-test.py`（20/20）、`ci-scope-test.py`（19/19）、`test_sleep_fixture.py`、`test_no_real_mac_registry.py`、`host.py regress --plan-only` 全部通过。
+- **尚未实跑（待集成线程 CI / 轮到 `vm.lock` 时补齐）**：`SIM-04` 中 Rust `oc_engine::login_resilience_tests`、`SIM-05`、`SIM-06`、`OWN-05`（`relay-test.sh`）、`SGP-01`（`proxy-engine-interop-test.sh`），以及 29 条新增/升级来宾虚拟机用例（`HY-05`、`EGR-14`、24 条由 `real` 升级的 `vm` 用例、`SYS-01`、`SYS-02`、`PERF-01`）。
 
 ## 一百五十、正式 App 测试环境变量隔离与更新脚本环境白名单（2026-12-30）
 
-### 149.1 风险与边界
+### 150.1 风险与边界
 - 非 root 正式 App 若响应测试用环境变量，普通进程或启动环境即可篡改清单源、更新源、清单目录、中继日志路径甚至执行指定代理程序；同时 `UpdateChecker.scriptEnvironment` 此前直接拷贝整个 `ProcessInfo.processInfo.environment` 传给内置 `install.sh`，会把 `ALWAYSCONNECT_RELEASE_SIGNER`、`ALWAYSCONNECT_DOWNLOAD_PREFIX` 等测试变量透传进去，削弱正式发布包的签名校验和下载源限制。
 
-### 149.2 隔离机制
+### 150.2 隔离机制
 - **编译期彻底移除（不进正式产物）**：
   - `ALWAYSCONNECT_TEST_PROXY_ENGINE`（`core/src/split_proxy/managed/process.rs` 与 `Sources/Helper/HelperDaemon.swift`）与 `ALWAYSCONNECT_RELAY_LOG`（`core/src/relay_log.rs`）分别门控在 Rust `#[cfg(any(test, feature = "test-stubs"))]` 与 Swift `#if ALWAYSCONNECT_TEST_ENV` 下；正式 App、Helper、CLI 均不开启这两项开关。
   - `scripts/relay-test.sh` 使用独立目录 `core/target-test-stubs` 编译 `--features test-stubs`，不污染 `core/target/release`。
@@ -8230,7 +8237,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - `scripts/arch-guard-check.py` 强制禁止 `Sources/App/` 直接读 `ProcessInfo.processInfo.environment`，强制登记 `Sources/App/`、`Sources/Shared/`、`core/src/` 中所有 `ALWAYSCONNECT_*` 字面量及用途，并禁止 `project.yml`、`scripts/build-local.sh`、`scripts/package-release.sh` 开启 `test-stubs` 或 `ALWAYSCONNECT_TEST_ENV`。
   - `scripts/package-release.sh` 静态扫描正式打包的 App、Helper、CLI 二进制，禁止出现 `ALWAYSCONNECT_TEST_PROXY_ENGINE` 与 `ALWAYSCONNECT_RELAY_LOG`。
 
-### 149.3 验证级别
+### 150.3 验证级别
 - Rust 单测（`core/src/test_env.rs`）：覆盖常规文件 `0644`/`0444`、缺失、目录、符号链接、父目录符号链接、组/他可写权限、错属主/属组、错内容与正式路径默认关闭。
 - 脚本与编译验证：`scripts/env-isolation-test.sh`（无测试开关正式编译产物 + `-D ALWAYSCONNECT_TEST_ENV` 对照）、`scripts/arch-guard-check-test.py`、`scripts/uninstall-test.sh`、`scripts/geo-update-test.sh`、`scripts/update-check-test.sh`、`scripts/install-test.sh`、`scripts/list-rules-test.sh`、`scripts/config-share-test.sh`、`scripts/relay-test.sh`。
 - 签名虚拟机双向端到端用例（待集成后虚拟机实测）：无标记 `SEC-09` 验证正式签名包零请求/零落盘/零执行；同产物挂标记运行 `GEO-01`、`GEO-02`、`UPD-01`、`UPD-07`。

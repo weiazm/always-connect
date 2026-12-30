@@ -85,7 +85,7 @@ host_connectivity_probe = host_connectivity.default_probe
 FIXTURE_CERTIFICATE_NAME = "AlwaysConnect VM fixture"
 SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain"
 FALLBACK_PROBE_HOST = "www.apple.com"
-HYSTERIA_VAULT_CASES = ("HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "UNI-02", "TUN-08", "SVC-07", "PRX-25", "PRX-27", "CFG-13")
+HYSTERIA_VAULT_CASES = ("HY-02", "HY-03", "HY-04", "HY-05", "HY-06", "TRJ-03", "UNI-02", "TUN-08", "SVC-07", "PRX-25", "PRX-27", "CFG-13")
 OWN_TUN_CASES = {"OWN-TUN-01", "OWN-TUN-02"}
 CSTP_KEY_CASES = (OWN_TUN_CASES | connected_cases.CASES | chaos_cases.CASES | env_time_soak_cases.CSTP_CASES
                   | no_real_mac_cases.TUNNEL_CASES
@@ -478,7 +478,7 @@ class Guest:
             backup = log.with_name(f"{log.stem}-before-power-cut{log.suffix}")
             backup.write_text(log.read_text(errors="replace"))
         cmd = [
-            *(arg for arg in self.vm_launch_spec["cmd"] if not arg.startswith("--net-fd=")),
+            *(arg for arg in self.vm_launch_spec["cmd"] if not str(arg).startswith("--net-fd=")),
             *network.tart_arguments(),
         ]
         with log.open("w") as stream:

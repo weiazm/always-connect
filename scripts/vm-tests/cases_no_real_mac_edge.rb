@@ -43,14 +43,12 @@ def case_trj_03(scratch)
   observed = {}
   vm_with_hysteria_fixture(scratch) do |fixture, address, log|
     port = fixture.fetch('tls')
-    server_ip = fixture.fetch('server_ip') || '127.0.0.1'
-    udp_port = fixture.fetch('udp_port') || port
     before = vm_hysteria_running(scratch, address, port)
     observed[:before] = before
 
-    # Use an isolated RFC5737 target if fixture listens on loopback so PF never blocks SSH.
-    udp_target = server_ip == '127.0.0.1' ? '198.51.100.44' : server_ip
-    observed[:udp_block] = VMFaults.with_fault('block-udp', seconds: 20, parameters: [udp_target, udp_port.to_s]) do |fault|
+    # Use an isolated RFC5737 target so PF never blocks host SSH forwarding.
+    udp_target = '198.51.100.44'
+    observed[:udp_block] = VMFaults.with_fault('block-udp', seconds: 20, parameters: [udp_target, port.to_s]) do |fault|
       { applied: fault.applied, restored: fault.restore }
     end
     observed[:tcp_block] = VMFaults.with_fault('block-tcp', seconds: 20, parameters: [udp_target, port.to_s]) do |fault|
