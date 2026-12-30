@@ -378,6 +378,16 @@ impl Guard {
         Self::is_stale(&self.state.lock().unwrap(), holder)
     }
 
+    /// True when a different engine or login preparation now owns the guard, so
+    /// a late wind-down from a wedged superseded engine must not touch shared
+    /// routes, PF, reroute, or manual-disconnect markers.
+    pub(crate) fn has_other_active_owner_locked(&self, holder: &str) -> bool {
+        let s = self.state.lock().unwrap();
+        s.active_own.as_deref().is_some_and(|h| h != holder)
+            || s.record.as_ref().is_some_and(|r| r.holder != holder)
+            || s.login_deadline.as_ref().is_some_and(|t| t.holder != holder)
+    }
+
     /// Atomically suppress PF loads for all current own holders and release any
     /// active hold under the same state lock (DESIGN §144.4). Prevents queued
     /// engine events from reloading PF after drop protection is turned off.
@@ -733,7 +743,15 @@ impl Guard {
                 self.publish_snapshot(s);
             } else {
                 let _ = std::fs::remove_file(self.record_path());
-                s.pf.release_enable_timeout(PFCTL_UNLOAD_LIMIT);
+                self.clear_persist_notice();
+                if s.pf.unload("load-failed").is_err() {
+                    s.pf.release_enable_timeout(PFCTL_UNLOAD_LIMIT);
+                }
+                if s.pf.token.is_none() {
+                    let _ = std::fs::remove_file(self.release_token_path());
+                } else if let Some(token) = s.pf.token.as_deref() {
+                    let _ = self.atomic_write(&self.release_token_path(), token.as_bytes(), Some(0o600));
+                }
             }
             return result;
         }
@@ -1102,6 +1120,7 @@ impl Guard {
             // pf, its references and our routes did not survive the
             // reboot; only the file did.
             let _ = std::fs::remove_file(self.record_path());
+            let _ = std::fs::remove_file(self.release_token_path());
             let _ = s.pf.unload(reason::REBOOT);
             self.write_release(reason::REBOOT);
             log("guard: record from an earlier boot dropped; network direct");
@@ -1179,8 +1198,11 @@ impl Guard {
         if s.pf.unload(why).is_err() {
             // Still alive and PF flush failed: re-persist so disk and memory
             // stay truthful ("still holding") and the grace clock retries.
-            let _ = self.persist(s);
-            let _ = std::fs::remove_file(self.release_token_path());
+            // Keep `pf-release-token` if re-persisting guard.json also fails
+            // (e.g. disk full) so a subsequent crash can still return the token.
+            if self.persist(s).is_ok() {
+                let _ = std::fs::remove_file(self.release_token_path());
+            }
             log("guard: pf unload failed, still holding");
             if !s.owner_present {
                 self.start_grace(s);
