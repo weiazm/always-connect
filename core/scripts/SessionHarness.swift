@@ -1622,7 +1622,11 @@ struct SessionHarness {
             cookieStore.clear()
             check(cookieStore.load() == nil, "CookieStore clear removes session.json")
 
-            // Start an active session with a valid base64 SHA-256 relay pin so relay-gated XPC methods run end-to-end.
+            // Start a protected login + relay pin so login_port is set and relay-gated XPC methods run end-to-end.
+            let preparedLogin: Bool? = sync { reply in
+                session.beginProtectedLogin("vpn.example.test", candidate: "198.51.100.7") { ok, _, _ in reply(ok) }
+            }
+            check(preparedLogin == true, "beginProtectedLogin prepared login_port for relay rejection check")
             let relayPin = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
             let relayCert = sync { reply in
                 session.prepareRelay(gatewayIp: "198.51.100.7", serverPin: relayPin, withReply: reply)
