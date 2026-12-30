@@ -220,6 +220,11 @@ def case_rcv_02(guest, output):
                          capture_output=True, timeout=8).stdout.strip()
     cfg_snap = f"{cfg_dir}/settings.json"
     guest.call(guest.cli, "config", "export", cfg_snap, "--snapshot", timeout=12)
+    prev_user = guest.graphical_call(
+        "/bin/sh", "-c",
+        '/usr/bin/defaults read group.com.alwaysconnect.app username 2>/dev/null || printf "__UNSET__"',
+        timeout=8,
+    ).stdout.strip()
 
     def scutil(script):
         return subprocess.run(guest.root_args("/usr/sbin/scutil"), input=host.password() + "\n" + script,
@@ -270,10 +275,19 @@ def case_rcv_02(guest, output):
             panel = _open_panel(guest)
             host.await_condition(10, "The panel did not report an inactive connection after the reset",
                                  lambda: any("未连接" in "".join(row["text"].split()) for row in panel()))
-            # Restore baseline settings (turns off fixture proxy/egress left saved before reset).
+            # Restore baseline settings (turns off fixture proxy/egress left saved before reset)
+            # and restore group username modified by release_prepare_hold so reuse_gate sees clean private config.
             guest.call(guest.cli, "egress", "set", "off", timeout=12)
             guest.call(guest.cli, "split", "proxy", "off", timeout=12)
             guest.call(guest.cli, "config", "import", cfg_snap, "--snapshot", timeout=12)
+            if prev_user == "__UNSET__":
+                guest.graphical_call(
+                    "/bin/sh", "-c",
+                    '/usr/bin/defaults delete group.com.alwaysconnect.app username >/dev/null 2>&1 || true',
+                )
+            else:
+                guest.graphical_call("/usr/bin/defaults", "write", "group.com.alwaysconnect.app",
+                                     "username", "-string", prev_user)
             host.await_condition(10, "RCV-02 cleanup did not restore idle proxy/egress state",
                                  lambda: (st := _status(guest)) and not st["split"]["proxy_running"] and not st["egress"]["active"])
             # Disarm the synthetic 125s fallback lease that cases_release_recovery.rb armed

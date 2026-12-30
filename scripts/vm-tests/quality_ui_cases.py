@@ -377,8 +377,9 @@ def case_drop_13(guest, output):
         return {"cli_holding": holding, "blocking_rules": blocks, "pf_enabled": pf_enabled}
 
     def caption(holding):
+        ui.panel()
         caption = ui.expect("The panel did not report the verified packet filter hold",
-                            lambda rows: _panel_caption(rows, holding), read=ui.panel())
+                            lambda rows: _panel_caption(rows, holding), read=ui.panel_rows)
         ui.expect("The panel said the same thing twice",
                   lambda rows: rows and _repeated_sentence(rows) is None, seconds=6, read=ui.panel_rows)
         return caption

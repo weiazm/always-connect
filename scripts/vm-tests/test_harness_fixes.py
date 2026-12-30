@@ -337,6 +337,28 @@ puts JSON.generate(res)
         self.assertEqual(len(clicks), 1)
         self.assertEqual(ocr_calls, [])
 
+    def test_drop13_reads_hold_caption_from_cropped_panel_rows(self):
+        import quality_ui_cases
+        src = (Path(__file__).parent / "quality_ui_cases.py").read_text()
+        start = src.index("def case_drop_13(")
+        end = src.index("def case_prx_16(")
+        body = src[start:end]
+        self.assertNotIn("read=ui.panel()", body)
+        self.assertIn("read=ui.panel_rows", body)
+        # Full-screen Vision OCR can misread red small-print '网络已拦截' as '网给已拦截',
+        # while cropped panel OCR reads '网络已拦截'. Verify _panel_caption matches cropped text.
+        self.assertIsNone(quality_ui_cases._panel_caption([{"text": "希起时。网给已拦截，请伙复宜…"}], True))
+        self.assertEqual(quality_ui_cases._panel_caption([{"text": "器超时。网络已拦截，请恢复直…"}], True), "网络已拦截")
+
+    def test_rcv02_saves_and_restores_group_username(self):
+        src = (Path(__file__).parent / "release_recovery_cases.py").read_text()
+        start = src.index("def case_rcv_02(")
+        end = src.index("def case_flt_05(")
+        body = src[start:end]
+        self.assertIn("defaults read group.com.alwaysconnect.app username", body)
+        self.assertIn("defaults delete group.com.alwaysconnect.app username", body)
+        self.assertIn('"username", "-string", prev_user', body)
+
 
 if __name__ == "__main__":
     unittest.main()

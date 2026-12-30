@@ -1004,8 +1004,10 @@ def _run(guest, output, case_id):
             if case_id == "DROP-09":
                 _await_file(output, "panel-ready", 115)
                 read_panel = _open_panel(guest)
+                from quality_ui_cases import GuestUI
+                ui = GuestUI(guest)
                 caption = host.await_condition(10, "The panel did not show the hold the new service took over",
-                                               lambda: _panel_caption(read_panel(), holding=True))
+                                               lambda: _panel_caption(ui.panel_rows() or read_panel(), holding=True))
                 panel = {"panel_caption": caption}
                 (output / "panel-verified").touch()
             try:
