@@ -96,13 +96,12 @@ fn round2_oc_engine_and_hand_back_mutants_killed() {
     assert!(!engine.reject_gateway_certificate());
 
     // kill_child: dead child is no-op; live child receives SIGHUP and terminates cleanly.
-    let mut sleeper = Command::new("/bin/sleep")
-        .arg("30")
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("30")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    let mut sleeper = crate::child_io::spawn(&mut cmd).unwrap();
     let pid = sleeper.id() as i32;
     let alive = Arc::new(AtomicBool::new(false));
     *engine.shared.child_pid.lock().unwrap() = Some(LiveChild {
@@ -234,13 +233,12 @@ fn round2_oc_engine_and_hand_back_mutants_killed() {
         assert!(!engine.shared.lost_routes_in_login(&mut c));
         std::fs::remove_file(dir.path().join("route-state")).unwrap();
 
-        let mut sleeper2 = Command::new("/bin/sleep")
-            .arg("30")
+        let mut cmd2 = Command::new("/bin/sleep");
+        cmd2.arg("30")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        let mut sleeper2 = crate::child_io::spawn(&mut cmd2).unwrap();
         c.child = Some(Child { pid: sleeper2.id() as i32, generation: 2, alive: Arc::new(AtomicBool::new(true)) });
         c.gave_back_in_login = true;
         c.resume_after_exit = false;
@@ -426,13 +424,12 @@ fn round2_lifecycle_mutants_killed() {
             (1u32, LOGIN_CONFIG_TIMEOUT),
             (2u32, LOGIN_CONFIG_REPEATED),
         ] {
-            let mut s = Command::new("/bin/sleep")
-                .arg("30")
+            let mut cmd_s = Command::new("/bin/sleep");
+            cmd_s.arg("30")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
+                .stderr(Stdio::null());
+            let mut s = crate::child_io::spawn(&mut cmd_s).unwrap();
             c.child = Some(Child { pid: s.id() as i32, generation: expected_count as u64, alive: Arc::new(AtomicBool::new(true)) });
             c.connect_hook_timed_out = false;
             engine.shared.connect_hook_timed_out(&mut c);

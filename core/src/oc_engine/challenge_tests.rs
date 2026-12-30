@@ -565,12 +565,11 @@ fn round2_challenge_remaining_mutants_killed() {
     );
 
     let spawn_cat = || {
-        let mut child = Command::new("/bin/cat")
-            .stdin(Stdio::piped())
+        let mut cmd = Command::new("/bin/cat");
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        let mut child = crate::child_io::spawn(&mut cmd).unwrap();
         let stdin = child.stdin.take().unwrap();
         (child, stdin)
     };
