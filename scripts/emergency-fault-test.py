@@ -309,6 +309,102 @@ def check_uninstall_pf_blocked_guard(work: Path) -> list[tuple[bool, str]]:
     return results
 
 
+def check_disk_full_and_surviving_daemon(work: Path) -> list[tuple[bool, str]]:
+    """Verify two edge scenarios requested in §145.4 review:
+    1) Disk full (make_private_tmp fails -> RESET_TMP='') + hung scutil / hung pfctl -s rules:
+       still bounded <= 15s, PF cleared, default route restored, user TMPDIR untouched.
+    2) Surviving background daemon reloads PF rules after Step 2:
+       final safety pass reports surviving process PID and re-flushes PF anchor clean.
+    """
+    results: list[tuple[bool, str]] = []
+
+    # 1. Disk full + hung scutil (and hostile TMPDIR remains untouched)
+    sb = _install_emergency_sandbox(work / "diskfull_hang")
+    rn = sb["scripts_dir"] / "reset-network.sh"
+    rn.write_text(
+        rn.read_text(encoding="utf-8").replace(
+            "RESET_TMP=$(make_private_tmp || true)",
+            'RESET_TMP=""',
+        ),
+        encoding="utf-8",
+    )
+    evil_tmp = work / "evil_user_tmpdir"
+    evil_tmp.mkdir(parents=True, exist_ok=True)
+    driver.set_faults(
+        sb["stub_root"],
+        [{"id": "diskfull-scutil-hang", "tool": "scutil", "call": 1, "mode": "hang", "delay_sec": 26.0}],
+    )
+    env = dict(os.environ)
+    env["PATH"] = f"{sb['stub_root']}:{env.get('PATH', '/usr/bin:/bin')}"
+    env["ALWAYSCONNECT_TEST_ROOT"] = str(sb["stub_root"])
+    env["ALWAYSCONNECT_RESET_CMD_TIMEOUT"] = "2"
+    env["TMPDIR"] = str(evil_tmp)
+    t0 = time.monotonic()
+    try:
+        res = subprocess.run(
+            ["/bin/bash", str(rn)],
+            text=True, errors="replace", capture_output=True, env=env, timeout=18.0,
+        )
+        elapsed = time.monotonic() - t0
+        ok_rec, errs = _check_post_recovery("reset-network-desktop", sb, None, res)
+        tmpdir_clean = not any(evil_tmp.iterdir())
+        if elapsed <= 15.0 and ok_rec and tmpdir_clean and "以下步骤未能完成或已超时" in res.stdout:
+            results.append((True, f"PASS disk-full + hung scutil ({elapsed:.1f}s): PF/route restored, TMPDIR untouched"))
+        else:
+            results.append((
+                False,
+                f"FAIL disk-full + hung scutil ({elapsed:.1f}s, ok={ok_rec}, errs={errs}, tmpdir_clean={tmpdir_clean})\n{res.stdout}\n{res.stderr}",
+            ))
+    except subprocess.TimeoutExpired:
+        results.append((False, "HANG (>18s) in disk-full + hung scutil"))
+
+    # 2. Surviving daemon reloads PF rules after Step 2 -> final re-check re-flushes & reports PID
+    sb2 = _install_emergency_sandbox(work / "surviving_daemon_reload")
+    # Wrap pgrep stub to report a surviving daemon PID 99999 AND simulate daemon reloading PF
+    # during DNS flush (`dscacheutil`) after Step 2 already cleared it!
+    pgrep_w = sb2["stub_root"] / "pgrep"
+    pgrep_orig = pgrep_w.read_text(encoding="utf-8")
+    pgrep_w.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in *AlwaysConnectHelper*) echo 99999; exit 0;; esac\n'
+        + pgrep_orig.split("\n", 1)[1],
+        encoding="utf-8",
+    )
+    pgrep_w.chmod(0o755)
+    dsc_w = sb2["stub_root"] / "dscacheutil"
+    dsc_orig = dsc_w.read_text(encoding="utf-8")
+    dsc_w.write_text(
+        "#!/bin/sh\n"
+        f"printf 'block drop out quick all\\n' > '{sb2['stub_root']}/current.rules'\n"
+        + dsc_orig.split("\n", 1)[1],
+        encoding="utf-8",
+    )
+    dsc_w.chmod(0o755)
+    # Speed up wait_for_stop's 10 x 0.2s loop in sandbox so surviving-daemon test finishes quickly.
+    rn2 = sb2["scripts_dir"] / "reset-network.sh"
+    rn2.write_text(rn2.read_text(encoding="utf-8").replace("sleep 0.2", "sleep 0.02"), encoding="utf-8")
+    t0 = time.monotonic()
+    try:
+        res2 = _run_emergency("reset-network-desktop", sb2, timeout=18.0)
+        elapsed2 = time.monotonic() - t0
+        pf_final = (sb2["stub_root"] / "current.rules").read_text(encoding="utf-8").strip()
+        out2 = res2.stdout + res2.stderr
+        ok2 = (
+            pf_final == ""
+            and "以下进程未能停止" in out2
+            and "99999" in out2
+            and "结束前检测到防火墙规则被重新装回，已再次清空" in out2
+        )
+        if ok2:
+            results.append((True, f"PASS surviving-daemon PF reload re-flush ({elapsed2:.1f}s): PID reported & PF re-cleared"))
+        else:
+            results.append((False, f"FAIL surviving-daemon PF reload (pf='{pf_final}')\n{out2}"))
+    except subprocess.TimeoutExpired:
+        results.append((False, "HANG (>18s) in surviving-daemon PF reload"))
+
+    return results
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--record-only", action="store_true")
@@ -352,6 +448,14 @@ def main() -> int:
                     print(f"FAIL: {msg}", flush=True)
         if args.script is None or args.script.startswith("uninstall-"):
             for ok, msg in check_uninstall_pf_blocked_guard(work):
+                if ok:
+                    passed += 1
+                    print(msg, flush=True)
+                else:
+                    failed += 1
+                    print(f"FAIL: {msg}", flush=True)
+        if args.script is None or args.script.startswith("reset-network"):
+            for ok, msg in check_disk_full_and_surviving_daemon(work):
                 if ok:
                     passed += 1
                     print(msg, flush=True)

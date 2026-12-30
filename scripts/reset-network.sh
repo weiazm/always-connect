@@ -56,15 +56,37 @@ ANCHOR=com.apple/300.AlwaysConnect
 PROXY_ANCHOR=com.apple/301.AlwaysConnectProxy
 say() { echo "• $*"; }
 # Per-command wall-clock ceiling (seconds), implemented with shell built-ins
-# only (no perl/python). A timed-out child is sent TERM then KILL and NEVER
-# awaited with `wait`, so a process stuck in uninterruptible kernel sleep
-# cannot block emergency recovery (DESIGN §145.4).
-CMD_TIMEOUT=${ALWAYSCONNECT_RESET_CMD_TIMEOUT:-4}
+# only (no perl/python). Root never reads an untrusted timeout env var;
+# non-root tests only accept plain digits 1..30 (never raw arithmetic expansion).
+# A timed-out child is sent TERM then KILL and NEVER awaited with `wait`, so a
+# process stuck in uninterruptible kernel sleep cannot block recovery (§145.4).
+CMD_TIMEOUT=4
+if [ "$(id -u)" != 0 ]; then
+    case "${ALWAYSCONNECT_RESET_CMD_TIMEOUT:-}" in
+        [1-9]|[12][0-9]|30) CMD_TIMEOUT=$ALWAYSCONNECT_RESET_CMD_TIMEOUT ;;
+    esac
+fi
 FAILED_STEPS=""
+CAP_OUT=""
+make_private_tmp() {
+    local base=/private/tmp dir="" want_uid
+    want_uid=$(id -u)
+    [ "$want_uid" = 0 ] && base=/private/var/root
+    [ -d "$base" ] && [ ! -L "$base" ] || return 1
+    dir=$(/usr/bin/mktemp -d "$base/alwaysconnect-reset.XXXXXX" 2>/dev/null) || return 1
+    /bin/chmod 700 "$dir" 2>/dev/null || { /bin/rm -rf "$dir" 2>/dev/null || true; return 1; }
+    if [ ! -d "$dir" ] || [ -L "$dir" ] ||
+       [ "$(/usr/bin/stat -f '%u' "$dir" 2>/dev/null)" != "$want_uid" ] ||
+       [ "$(/usr/bin/stat -f '%Lp' "$dir" 2>/dev/null)" != "700" ]; then
+        /bin/rm -rf "$dir" 2>/dev/null || true
+        return 1
+    fi
+    printf '%s\n' "$dir"
+}
 RESET_TMP=""
 if [ "$DRY" = 0 ]; then
-    RESET_TMP=$(mktemp -d "${TMPDIR:-/private/tmp}/alwaysconnect-reset.XXXXXX" 2>/dev/null || true)
-    [ -n "$RESET_TMP" ] && trap 'rm -rf "$RESET_TMP"' EXIT
+    RESET_TMP=$(make_private_tmp || true)
+    [ -n "$RESET_TMP" ] && trap '/bin/rm -rf "$RESET_TMP"' EXIT
 fi
 note_failed() {
     case "、${FAILED_STEPS}、" in
@@ -102,73 +124,179 @@ run_bounded() {
     wait "$pid" 2>/dev/null || rc=$?
     return "$rc"
 }
-capture_bounded() {
-    local limit=$1 out_file=$2 stdin_file=$3; shift 3
-    local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
-    : > "$out_file"
-    if [ -n "$stdin_file" ]; then
-        "$@" < "$stdin_file" > "$out_file" 2>/dev/null &
-    else
-        "$@" </dev/null > "$out_file" 2>/dev/null &
-    fi
-    pid=$!
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$fast" -lt 5 ]; then
-            sleep 0.02
-            fast=$((fast + 1))
-            [ "$fast" -eq 5 ] && waited=$((waited + 1))
-            continue
-        fi
-        if [ "$waited" -ge "$max_ticks" ]; then
-            kill -TERM "$pid" 2>/dev/null || true
-            sleep 0.1
-            kill -KILL "$pid" 2>/dev/null || true
+# Diskless bounded capture via an anonymous kernel pipe (< <(...)) + read -t 1.
+# Used whenever RESET_TMP cannot be created (e.g. disk full) so recovery stays
+# strictly bounded and never blocks on wait or an open pipe from a hung child.
+capture_pipe_read() {
+    local limit=$1 line="" cpid="" out="" rc=124 got_rc=0 start=$SECONDS
+    while :; do
+        if [ $(( SECONDS - start )) -ge "$limit" ]; then
+            if [ -n "$cpid" ]; then
+                kill -TERM "$cpid" 2>/dev/null || true
+                sleep 0.1
+                kill -KILL "$cpid" 2>/dev/null || true
+            fi
+            exec 3<&-
+            CAP_OUT=$out
             return 124
         fi
-        sleep 0.1
-        waited=$((waited + 1))
+        if IFS= read -r -t 1 line <&3; then
+            case "$line" in
+                __AC_PID__=*) cpid=${line#__AC_PID__=} ;;
+                __AC_RC__=*) rc=${line#__AC_RC__=}; got_rc=1; break ;;
+                *)
+                    if [ -n "$line" ]; then
+                        if [ -n "$out" ]; then out="${out}
+${line}"; else out=$line; fi
+                    fi
+                    ;;
+            esac
+        else
+            # In macOS bash 3.2, `read -t 1` returns 1 for both timeout and EOF.
+            # Keep waiting until `__AC_RC__` arrives, the child exits, or limit expires.
+            [ "$got_rc" = 1 ] && break
+            if [ $(( SECONDS - start )) -ge "$limit" ]; then
+                if [ -n "$cpid" ]; then
+                    kill -TERM "$cpid" 2>/dev/null || true
+                    sleep 0.1
+                    kill -KILL "$cpid" 2>/dev/null || true
+                fi
+                exec 3<&-
+                CAP_OUT=$out
+                return 124
+            fi
+            if [ -n "$cpid" ] && ! kill -0 "$cpid" 2>/dev/null; then
+                # Child exited; drain one final short read for __AC_RC__ then stop.
+                while IFS= read -r -t 1 line <&3; do
+                    case "$line" in
+                        __AC_RC__=*) rc=${line#__AC_RC__=}; got_rc=1; break ;;
+                        *)
+                            if [ -n "$line" ]; then
+                                if [ -n "$out" ]; then out="${out}
+${line}"; else out=$line; fi
+                            fi
+                            ;;
+                    esac
+                done
+                break
+            fi
+        fi
     done
-    wait "$pid" 2>/dev/null || rc=$?
+    exec 3<&-
+    CAP_OUT=$out
     return "$rc"
 }
-capture_err_bounded() {
-    local limit=$1 err_file=$2; shift 2
-    local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
-    : > "$err_file"
-    "$@" </dev/null >/dev/null 2> "$err_file" &
-    pid=$!
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$fast" -lt 5 ]; then
-            sleep 0.02
-            fast=$((fast + 1))
-            [ "$fast" -eq 5 ] && waited=$((waited + 1))
-            continue
+capture_bounded() {
+    local limit=$1 tag=$2 stdin_body=$3; shift 3
+    CAP_OUT=""
+    if [ -n "${RESET_TMP:-}" ]; then
+        local out_file="$RESET_TMP/$tag.out" in_file="$RESET_TMP/$tag.in"
+        local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+        : > "$out_file" 2>/dev/null || {
+            # Disk filled up after startup: fall through to diskless pipe mode.
+            RESET_TMP=""
+            capture_bounded "$limit" "$tag" "$stdin_body" "$@"
+            return $?
+        }
+        if [ -n "$stdin_body" ]; then
+            printf '%s' "$stdin_body" > "$in_file" 2>/dev/null || {
+                RESET_TMP=""
+                capture_bounded "$limit" "$tag" "$stdin_body" "$@"
+                return $?
+            }
+            "$@" < "$in_file" > "$out_file" 2>/dev/null &
+        else
+            "$@" </dev/null > "$out_file" 2>/dev/null &
         fi
-        if [ "$waited" -ge "$max_ticks" ]; then
-            kill -TERM "$pid" 2>/dev/null || true
+        pid=$!
+        while kill -0 "$pid" 2>/dev/null; do
+            if [ "$fast" -lt 5 ]; then
+                sleep 0.02
+                fast=$((fast + 1))
+                [ "$fast" -eq 5 ] && waited=$((waited + 1))
+                continue
+            fi
+            if [ "$waited" -ge "$max_ticks" ]; then
+                kill -TERM "$pid" 2>/dev/null || true
+                sleep 0.1
+                kill -KILL "$pid" 2>/dev/null || true
+                return 124
+            fi
             sleep 0.1
-            kill -KILL "$pid" 2>/dev/null || true
-            return 124
-        fi
-        sleep 0.1
-        waited=$((waited + 1))
-    done
-    wait "$pid" 2>/dev/null || rc=$?
-    return "$rc"
+            waited=$((waited + 1))
+        done
+        wait "$pid" 2>/dev/null || rc=$?
+        CAP_OUT=$(cat "$out_file" 2>/dev/null || true)
+        return "$rc"
+    fi
+    if [ -n "$stdin_body" ]; then
+        exec 3< <(
+            "$@" < <(printf '%s' "$stdin_body") 2>/dev/null &
+            p=$!
+            printf '__AC_PID__=%s\n' "$p"
+            wait "$p" 2>/dev/null
+            printf '\n__AC_RC__=%s\n' "$?"
+        ) 2>/dev/null
+    else
+        exec 3< <(
+            "$@" </dev/null 2>/dev/null &
+            p=$!
+            printf '__AC_PID__=%s\n' "$p"
+            wait "$p" 2>/dev/null
+            printf '\n__AC_RC__=%s\n' "$?"
+        ) 2>/dev/null
+    fi
+    capture_pipe_read "$limit"
+}
+capture_err_bounded() {
+    local limit=$1 tag=$2; shift 2
+    CAP_OUT=""
+    if [ -n "${RESET_TMP:-}" ]; then
+        local err_file="$RESET_TMP/$tag.err"
+        local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+        : > "$err_file" 2>/dev/null || {
+            RESET_TMP=""
+            capture_err_bounded "$limit" "$tag" "$@"
+            return $?
+        }
+        "$@" </dev/null >/dev/null 2> "$err_file" &
+        pid=$!
+        while kill -0 "$pid" 2>/dev/null; do
+            if [ "$fast" -lt 5 ]; then
+                sleep 0.02
+                fast=$((fast + 1))
+                [ "$fast" -eq 5 ] && waited=$((waited + 1))
+                continue
+            fi
+            if [ "$waited" -ge "$max_ticks" ]; then
+                kill -TERM "$pid" 2>/dev/null || true
+                sleep 0.1
+                kill -KILL "$pid" 2>/dev/null || true
+                return 124
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        wait "$pid" 2>/dev/null || rc=$?
+        CAP_OUT=$(cat "$err_file" 2>/dev/null || true)
+        return "$rc"
+    fi
+    exec 3< <(
+        "$@" </dev/null 2>&1 >/dev/null &
+        p=$!
+        printf '__AC_PID__=%s\n' "$p"
+        wait "$p" 2>/dev/null
+        printf '\n__AC_RC__=%s\n' "$?"
+    ) 2>/dev/null
+    capture_pipe_read "$limit"
 }
 run() {
     if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else run_bounded "$CMD_TIMEOUT" "$@"; fi
 }
 scutil_run_script() {
-    local body=$1 out_file=${2:-}
-    if [ $DRY = 1 ]; then return 0; fi
-    if [ -n "$RESET_TMP" ]; then
-        local in_f="$RESET_TMP/scutil.in" o_f="${out_file:-$RESET_TMP/scutil.out}"
-        printf '%s' "$body" > "$in_f"
-        capture_bounded "$CMD_TIMEOUT" "$o_f" "$in_f" scutil
-        return $?
-    fi
-    printf '%s' "$body" | scutil >/dev/null 2>&1
+    local body=$1
+    if [ $DRY = 1 ]; then CAP_OUT=""; return 0; fi
+    capture_bounded "${CMD_TIMEOUT:-4}" scutil "$body" scutil
 }
 # Standalone fallback if the generated vpnc-script is absent or damaged.
 # Read only our private journal; never source it or interpolate commands.
@@ -194,10 +322,9 @@ native_route_entry() {
 }
 
 direct_route_table() {
-    if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1; then
-        local out_f="$RESET_TMP/netstat.out"
-        capture_bounded "${CMD_TIMEOUT:-4}" "$out_f" "" /usr/sbin/netstat -rn -f inet || return $?
-        cat "$out_f"
+    if declare -F capture_bounded >/dev/null 2>&1; then
+        capture_bounded "${CMD_TIMEOUT:-4}" netstat "" /usr/sbin/netstat -rn -f inet || return $?
+        printf '%s\n' "$CAP_OUT"
     else
         /usr/sbin/netstat -rn -f inet
     fi
@@ -289,13 +416,12 @@ retire_direct_routes() {
 }
 
 scope_interface_identity() {
-    local rc=0
-    if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1; then
-        if capture_bounded "${CMD_TIMEOUT:-4}" "$RESET_TMP/if_v.out" "" /sbin/ifconfig -v "$1"; then
-            output=$(cat "$RESET_TMP/if_v.out")
+    if declare -F capture_bounded >/dev/null 2>&1; then
+        if capture_bounded "${CMD_TIMEOUT:-4}" if-v "" /sbin/ifconfig -v "$1"; then
+            output=$CAP_OUT
         else
-            capture_bounded "${CMD_TIMEOUT:-4}" "$RESET_TMP/if_l.out" "" /sbin/ifconfig -l || return 2
-            interfaces=$(cat "$RESET_TMP/if_l.out")
+            capture_bounded "${CMD_TIMEOUT:-4}" if-l "" /sbin/ifconfig -l || return 2
+            interfaces=$CAP_OUT
             case " $interfaces " in *" $1 "*) return 2;; *) return 1;; esac
         fi
     else
@@ -404,7 +530,7 @@ restore_ledger_without_helper() {
                     run /sbin/route -n delete -ifscope "$tun" default || return 1
                 fi
                 if [ "$DRY" = 0 ]; then
-                    if [ -n "${RESET_TMP:-}" ] && declare -F scutil_run_script >/dev/null 2>&1; then
+                    if declare -F scutil_run_script >/dev/null 2>&1; then
                         scutil_run_script "$(printf 'open\nremove State:/Network/Service/%s/IPv4\nremove State:/Network/Service/%s/DNS\nclose\n' "$tun" "$tun")" || return 1
                     else
                         printf 'open\nremove State:/Network/Service/%s/IPv4\nremove State:/Network/Service/%s/DNS\nclose\n' \
@@ -439,10 +565,10 @@ restore_ledger_without_helper() {
 collect_direct_addresses() {
     own_known=0
     own_addresses=""
-    if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1; then
-        if capture_bounded "${CMD_TIMEOUT:-4}" "$RESET_TMP/if_a.out" "" /sbin/ifconfig -a; then
+    if declare -F capture_bounded >/dev/null 2>&1; then
+        if capture_bounded "${CMD_TIMEOUT:-4}" if-a "" /sbin/ifconfig -a; then
             own_known=1
-            own_addresses=$(/usr/bin/awk '/inet / { print $2 }' "$RESET_TMP/if_a.out")
+            own_addresses=$(printf '%s\n' "$CAP_OUT" | /usr/bin/awk '/inet / { print $2 }')
         fi
     elif interface_output=$(/sbin/ifconfig -a 2>/dev/null); then
         own_known=1
@@ -455,15 +581,13 @@ collect_direct_addresses() {
 clear_our_anchor() {
     run pfctl -a "$ANCHOR" -F all || run pfctl -a "$ANCHOR" -F rules || true
     [ "$DRY" = 1 ] && return 0
-    local remaining detail rc=0
-    if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1; then
-        local out_f="$RESET_TMP/pf-rules.out" err_f="$RESET_TMP/pf-rules.err"
-        if capture_bounded "${CMD_TIMEOUT:-4}" "$out_f" "" pfctl -a "$ANCHOR" -s rules; then
-            remaining=$(cat "$out_f")
-            [ -z "$remaining" ]; return
+    local remaining detail
+    if declare -F capture_bounded >/dev/null 2>&1; then
+        if capture_bounded "${CMD_TIMEOUT:-4}" pf-rules "" pfctl -a "$ANCHOR" -s rules; then
+            [ -z "$CAP_OUT" ]; return
         fi
-        capture_err_bounded "${CMD_TIMEOUT:-4}" "$err_f" pfctl -a "$ANCHOR" -s rules || true
-        detail=$(cat "$err_f")
+        capture_err_bounded "${CMD_TIMEOUT:-4}" pf-err pfctl -a "$ANCHOR" -s rules || true
+        detail=$CAP_OUT
     else
         if remaining=$(pfctl -a "$ANCHOR" -s rules 2>/dev/null); then
             [ -z "$remaining" ]; return
@@ -475,13 +599,9 @@ clear_our_anchor() {
 }
 
 web() {
-    if [ -n "${RESET_TMP:-}" ]; then
-        local out_f="$RESET_TMP/web.out" web_limit=$(( ${CMD_TIMEOUT:-4} + 2 ))
-        capture_bounded "$web_limit" "$out_f" "" curl -s -m "$(( web_limit - 1 ))" -o /dev/null -w '%{http_code}' https://www.apple.com || true
-        cat "$out_f" 2>/dev/null || true
-    else
-        curl -s -m 6 -o /dev/null -w '%{http_code}' https://www.apple.com 2>/dev/null || true
-    fi
+    local web_limit=$(( ${CMD_TIMEOUT:-4} + 2 ))
+    capture_bounded "$web_limit" web "" curl -s -m "$(( web_limit - 1 ))" -o /dev/null -w '%{http_code}' https://www.apple.com || true
+    printf '%s' "$CAP_OUT"
 }
 webok() { case "$(web)" in 200|301|302) return 0;; *) return 1;; esac; }
 
@@ -491,10 +611,10 @@ echo "== AlwaysConnect 恢复网络 $( [ $DRY = 1 ] && echo '(dry-run)')"
 # uses a different subcommand and may be waiting for this very script.
 DAEMON_PATTERN='(/Library/PrivilegedHelperTools/com\.alwaysconnect\.app\.helper|/Applications/AlwaysConnect\.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper|AlwaysConnectHelper) daemon'
 pgrep_bounded() {
-    if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1; then
-        local out_f="$RESET_TMP/pgrep.out" rc=0
-        capture_bounded "${CMD_TIMEOUT:-4}" "$out_f" "" pgrep "$@" || rc=$?
-        [ "$rc" -eq 0 ] && cat "$out_f"
+    if declare -F capture_bounded >/dev/null 2>&1; then
+        local rc=0
+        capture_bounded "${CMD_TIMEOUT:-4}" pgrep "" pgrep "$@" || rc=$?
+        [ "$rc" -eq 0 ] && [ -n "$CAP_OUT" ] && printf '%s\n' "$CAP_OUT"
         return "$rc"
     fi
     pgrep "$@"
@@ -597,8 +717,8 @@ done
 # cleanup so the user is back online within 15 s even if an auxiliary command hangs (§145.4).
 TOKEN=""
 if [ -f "$SUPPORT/guard.json" ]; then
-    if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/token.out" "" plutil -extract token raw -o - "$SUPPORT/guard.json"; then
-        TOKEN=$(cat "$RESET_TMP/token.out")
+    if capture_bounded "$CMD_TIMEOUT" token "" plutil -extract token raw -o - "$SUPPORT/guard.json"; then
+        TOKEN=$CAP_OUT
     else
         TOKEN=$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' "$SUPPORT/guard.json" 2>/dev/null | head -n 1 || true)
     fi
@@ -638,24 +758,18 @@ else
 fi
 
 DEF_IF=""
-if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/def.out" "" route -n get default; then
-    DEF_IF=$(awk '/interface:/{print $2}' "$RESET_TMP/def.out")
-elif [ -z "$RESET_TMP" ]; then
-    DEF_IF=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
+if capture_bounded "$CMD_TIMEOUT" def "" route -n get default; then
+    DEF_IF=$(printf '%s\n' "$CAP_OUT" | awk '/interface:/{print $2}')
 fi
 set_default_route() {
     local if_list="" i gw=""
-    if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/iflist.out" "" ifconfig -l; then
-        if_list=$(cat "$RESET_TMP/iflist.out")
-    else
-        if_list=$(ifconfig -l 2>/dev/null || true)
+    if capture_bounded "$CMD_TIMEOUT" iflist "" ifconfig -l; then
+        if_list=$CAP_OUT
     fi
     for i in $(printf '%s\n' "$if_list" | tr ' ' '\n' | grep '^en'); do
         gw=""
-        if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/gw.out" "" ipconfig getoption "$i" router; then
-            gw=$(cat "$RESET_TMP/gw.out")
-        else
-            gw=$(ipconfig getoption "$i" router 2>/dev/null || true)
+        if capture_bounded "$CMD_TIMEOUT" gw "" ipconfig getoption "$i" router; then
+            gw=$CAP_OUT
         fi
         [ -n "$gw" ] || continue
         say "default route was ${DEF_IF:-missing}: set it via $i ($gw)"
@@ -678,8 +792,8 @@ if [ "$USE_FALLBACK" = 1 ]; then
             # Ours is stopped by now, so a tunnel still up belongs to another
             # VPN (Cisco Secure Client run by hand): its route stays (§31.3).
             utun_up=0
-            if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/utun.out" "" ifconfig "$DEF_IF"; then
-                grep -q "inet " "$RESET_TMP/utun.out" && utun_up=1
+            if capture_bounded "$CMD_TIMEOUT" utun "" ifconfig "$DEF_IF"; then
+                printf '%s\n' "$CAP_OUT" | grep -q "inet " && utun_up=1
             fi
             if [ "$utun_up" = 1 ]; then
                 say "default route via $DEF_IF (another VPN's, kept)"
@@ -694,17 +808,17 @@ if [ "$USE_FALLBACK" = 1 ]; then
         # A LAN may have moved under a removed direct route. Restore its
         # interface route if configd did not get to install it.
         if_list=""
-        [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/iflist2.out" "" ifconfig -l && if_list=$(cat "$RESET_TMP/iflist2.out")
+        capture_bounded "$CMD_TIMEOUT" iflist2 "" ifconfig -l && if_list=$CAP_OUT
         for i in $(printf '%s\n' "$if_list" | tr ' ' '\n' | grep '^en'); do
-            if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/if_$i.out" "" ifconfig "$i"; then
-                NET=$(awk '/inet / && $2 !~ /^169\.254\./ {
+            if capture_bounded "$CMD_TIMEOUT" "if_$i" "" ifconfig "$i"; then
+                NET=$(printf '%s\n' "$CAP_OUT" | awk '/inet / && $2 !~ /^169\.254\./ {
                     split($2, a, "."); h = tolower($4); sub(/^0x/, "", h); bits = 0
                     for (k = 1; k <= length(h); k++) { d = index("0123456789abcdef", substr(h, k, 1)) - 1
                         for (b = 3; b >= 0; b--) if (int(d / 2^b) % 2) bits++ }
                     ip = ((a[1] * 256 + a[2]) * 256 + a[3]) * 256 + a[4]
                     net = ip - ip % 2^(32 - bits)
                     printf "%d.%d.%d.%d/%d\n", int(net / 16777216) % 256, int(net / 65536) % 256, int(net / 256) % 256, net % 256, bits
-                    exit }' "$RESET_TMP/if_$i.out")
+                    exit }')
                 [ -n "$NET" ] && run route -n add -net "$NET" -interface "$i" || true
             fi
         done
@@ -712,8 +826,8 @@ if [ "$USE_FALLBACK" = 1 ]; then
 fi
 for net in 0/1 128.0/1; do
     IF=""
-    if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/core_rt.out" "" /usr/sbin/netstat -rn -f inet; then
-        IF=$(awk -v n="$net" '$1==n{print $NF; exit}' "$RESET_TMP/core_rt.out")
+    if capture_bounded "$CMD_TIMEOUT" core-rt "" /usr/sbin/netstat -rn -f inet; then
+        IF=$(printf '%s\n' "$CAP_OUT" | awk -v n="$net" '$1==n{print $NF; exit}')
     fi
     case "$IF" in
         utun23[0-9]|utun24[0-9])
@@ -748,20 +862,18 @@ if [ -d "/Library/Application Support/AlwaysConnect-hysteria" ]; then
 fi
 
 KEYS=""
-if [ -n "$RESET_TMP" ]; then
-    if scutil_run_script "$(printf 'list State:/Network/Service/utun[0-9]*/.*\nquit\n')" "$RESET_TMP/sc_keys.out"; then
-        KEYS=$(sed -n 's/.*= \(State:\/Network\/Service\/utun[0-9]*\/[A-Za-z0-9]*\)$/\1/p' "$RESET_TMP/sc_keys.out")
-    else
-        note_failed "查询隧道 DNS 项"
-    fi
+if scutil_run_script "$(printf 'list State:/Network/Service/utun[0-9]*/.*\nquit\n')"; then
+    KEYS=$(printf '%s\n' "$CAP_OUT" | sed -n 's/.*= \(State:\/Network\/Service\/utun[0-9]*\/[A-Za-z0-9]*\)$/\1/p')
+else
+    note_failed "查询隧道 DNS 项"
 fi
 for k in $KEYS; do
     TUN=$(echo "$k" | cut -d/ -f4)
     # A live utun belongs to a running VPN (ours is stopped by now):
     # only entries for tunnels that no longer exist are removed.
     tun_up=0
-    if [ -n "$RESET_TMP" ] && capture_bounded "$CMD_TIMEOUT" "$RESET_TMP/if_$TUN.out" "" ifconfig "$TUN"; then
-        grep -q "inet " "$RESET_TMP/if_$TUN.out" && tun_up=1
+    if capture_bounded "$CMD_TIMEOUT" "if_$TUN" "" ifconfig "$TUN"; then
+        printf '%s\n' "$CAP_OUT" | grep -q "inet " && tun_up=1
     fi
     if [ "$tun_up" = 1 ]; then
         say "keep $k ($TUN is up: another VPN's)"; continue
@@ -774,20 +886,14 @@ done
 # program's; left behind it would point the Mac's DNS at a forwarder that
 # is not there.
 PROXY_DNS_KEY=State:/Network/Service/AlwaysConnect-Proxy/DNS
-if [ -n "$RESET_TMP" ]; then
-    if scutil_run_script "$(printf 'show %s\nquit\n' "$PROXY_DNS_KEY")" "$RESET_TMP/sc_proxy.out"; then
-        if grep -q ServerAddresses "$RESET_TMP/sc_proxy.out"; then
-            say "remove proxy-only DNS entry $PROXY_DNS_KEY"
-            if [ $DRY = 1 ]; then echo "  [dry-run] scutil remove $PROXY_DNS_KEY"
-            else scutil_run_script "$(printf 'open\nremove %s\nclose\n' "$PROXY_DNS_KEY")" || note_failed "删除代理 DNS 项"; fi
-        fi
-    else
-        note_failed "查询代理 DNS 项"
+if scutil_run_script "$(printf 'show %s\nquit\n' "$PROXY_DNS_KEY")"; then
+    if printf '%s\n' "$CAP_OUT" | grep -q ServerAddresses; then
+        say "remove proxy-only DNS entry $PROXY_DNS_KEY"
+        if [ $DRY = 1 ]; then echo "  [dry-run] scutil remove $PROXY_DNS_KEY"
+        else scutil_run_script "$(printf 'open\nremove %s\nclose\n' "$PROXY_DNS_KEY")" || note_failed "删除代理 DNS 项"; fi
     fi
-elif printf 'show %s\nquit\n' "$PROXY_DNS_KEY" | scutil 2>/dev/null | grep -q ServerAddresses; then
-    say "remove proxy-only DNS entry $PROXY_DNS_KEY"
-    if [ $DRY = 1 ]; then echo "  [dry-run] scutil remove $PROXY_DNS_KEY"
-    else printf 'open\nremove %s\nclose\n' "$PROXY_DNS_KEY" | scutil >/dev/null 2>&1 || note_failed "删除代理 DNS 项"; fi
+else
+    note_failed "查询代理 DNS 项"
 fi
 
 say "flush DNS cache"
@@ -809,6 +915,63 @@ fi
 if [ "$UNLOADED" = 1 ] && [ "$KEEP_UNLOADED" = 0 ] && [ "$PROCESSES_CONFIRMED" = 1 ] && [ -f "$PLIST" ]; then
     say "load the background service again (idle)"
     run launchctl bootstrap system "$PLIST" || note_failed "重新登记空闲后台服务"
+fi
+
+# Final safety pass: if any AlwaysConnect process survived earlier stop steps
+# (or timed out), it may have reloaded our PF anchor after Step 2. Report any
+# surviving processes explicitly and re-check / re-flush our PF anchor (§145.4).
+if [ "$DRY" = 0 ] && declare -F clear_our_anchor >/dev/null 2>&1; then
+    SURVIVING_PROCS=""
+    add_surviving() {
+        if [ -n "$SURVIVING_PROCS" ]; then
+            SURVIVING_PROCS="${SURVIVING_PROCS}、$1"
+        else
+            SURVIVING_PROCS="$1"
+        fi
+    }
+    pids=$(daemon_pids || true)
+    [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "后台服务(pid $pids)"; }
+    if [ "$FROM_APP" = 0 ]; then
+        pids=$(app_pids || true)
+        [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "App(pid $pids)"; }
+    fi
+    pids=$(pgrep_bounded -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" || true)
+    [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "openconnect(pid $pids)"; }
+    pids=$(pgrep_bounded -f "^/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)" || true)
+    [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "出口闸门(pid $pids)"; }
+    for program in "/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy" \
+                   "/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria" \
+                   "/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria"; do
+        pids=$(pgrep_bounded -f "^$program( |$)" || true)
+        [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "代理引擎(pid $pids)"; }
+    done
+    if [ -n "$SURVIVING_PROCS" ]; then
+        say "以下进程未能停止（可能重新装回防火墙规则）：$SURVIVING_PROCS"
+        note_failed "未停止进程($SURVIVING_PROCS)"
+    fi
+    anchor_reloaded=0
+    if capture_bounded "${CMD_TIMEOUT:-4}" pf-recheck "" pfctl -a "$ANCHOR" -s rules; then
+        [ -n "$CAP_OUT" ] && anchor_reloaded=1
+    else
+        capture_err_bounded "${CMD_TIMEOUT:-4}" pf-recheck-err pfctl -a "$ANCHOR" -s rules || true
+        case "$CAP_OUT" in
+            *"Invalid argument"*|*"does not exist"*) ;;
+            *) anchor_reloaded=1 ;;
+        esac
+    fi
+    if [ "$anchor_reloaded" = 1 ] || [ "${ANCHOR_CONFIRMED:-0}" != 1 ] || [ "$PROCESSES_CONFIRMED" != 1 ]; then
+        [ -e "$SUPPORT/guard.json" ] && { run rm -f "$SUPPORT/guard.json" || true; }
+        if clear_our_anchor; then
+            ANCHOR_CONFIRMED=1
+            [ "$anchor_reloaded" = 1 ] && say "结束前检测到防火墙规则被重新装回，已再次清空"
+        else
+            ANCHOR_CONFIRMED=0
+            note_failed "结束前复核清空防火墙规则"
+            say "结束前再次清空防火墙规则仍未确认"
+        fi
+        run pfctl -a "$PROXY_ANCHOR" -F nat || true
+        run pfctl -a "$PROXY_ANCHOR" -F rules || true
+    fi
 fi
 
 # 6 verify
@@ -838,9 +1001,9 @@ if webok; then
             exit 1
         fi
         def_now=""
-        if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1 && capture_bounded "${CMD_TIMEOUT:-4}" "$RESET_TMP/def_final.out" "" route -n get default; then
-            def_now=$(awk '/interface:/{print $2}' "$RESET_TMP/def_final.out")
-        elif [ -z "${RESET_TMP:-}" ]; then
+        if declare -F capture_bounded >/dev/null 2>&1; then
+            capture_bounded "${CMD_TIMEOUT:-4}" def-final "" route -n get default && def_now=$(printf '%s\n' "$CAP_OUT" | awk '/interface:/{print $2}')
+        else
             def_now=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
         fi
         echo "== 网络已恢复：默认路由 ${def_now}，网页可以打开。"
@@ -857,9 +1020,9 @@ else
 fi
 echo "   系统和其他 VPN 的过滤规则保持不变。"
 def_now=""
-if [ -n "${RESET_TMP:-}" ] && declare -F capture_bounded >/dev/null 2>&1 && capture_bounded "${CMD_TIMEOUT:-4}" "$RESET_TMP/def_fail.out" "" route -n get default; then
-    def_now=$(awk '/interface:/{print $2}' "$RESET_TMP/def_fail.out")
-elif [ -z "${RESET_TMP:-}" ]; then
+if declare -F capture_bounded >/dev/null 2>&1; then
+    capture_bounded "${CMD_TIMEOUT:-4}" def-fail "" route -n get default && def_now=$(printf '%s\n' "$CAP_OUT" | awk '/interface:/{print $2}')
+else
     def_now=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
 fi
 echo "   当前默认路由：${def_now}"

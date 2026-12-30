@@ -687,7 +687,7 @@ jobs:
           scripts/fault-injection-c03-test.sh --jobs 4 --no-build --flow "$CORE_FLOWS"
       - name: Emergency recovery and uninstall fault injection (DESIGN §145.4)
         timeout-minutes: 8
-        run: python3 scripts/emergency-fault-test.py --modes fail,hang --jobs 4
+        run: EMERGENCY_FAULT_JOBS=4 scripts/emergency-fault-test.sh
 
   # Real openconnect against the mock gateway; needs the Xcode-built
   # background service, so it builds it too.

@@ -259,3 +259,80 @@ def case_rcv_02(guest, output):
                              lambda: any("未连接" in "".join(row["text"].split()) for row in panel()))
         return {**offline, "https_status": public, "pf_clean": True, "routes_clean": True, "dns_clean": True,
                 "panel_disconnected": True}
+
+
+def case_flt_05(guest, output):
+    """Real-guest verification of §145.4 emergency recovery hardening:
+    1) Root ignores hostile TMPDIR and hostile ALWAYSCONNECT_RESET_CMD_TIMEOUT.
+    2) A SIGTERM-ignoring hung auxiliary command (dscacheutil) is bounded without
+       blocking on wait; real kernel PF is cleared and HTTPS recovers <= 15 s.
+    """
+    host = _host()
+    reset = "/Applications/AlwaysConnect.app/Contents/Resources/reset-network.sh"
+    evil_tmp = "/tmp/ac-flt05-user-tmpdir"
+    pwn_marker = "/private/tmp/ac-flt05-pwn-timeout"
+    hang_bin = "/private/var/root/ac-flt05-hang-bin"
+    anchor = "com.apple/300.AlwaysConnect"
+
+    baseline = _idle_recovery_network(guest)
+    _require_idle_recovery_network(guest, baseline)
+    guest.call("/bin/rm", "-rf", evil_tmp, timeout=5)
+    guest.call("/bin/mkdir", "-p", evil_tmp, timeout=5)
+    guest.root("/bin/rm", "-rf", pwn_marker, hang_bin, timeout=5)
+    try:
+        # Install a real kernel blocking rule in our PF anchor + guard.json.
+        pf_load = (
+            "set -e\n"
+            f"tok=$(/sbin/pfctl -E 2>&1 | sed -n 's/.*Token : \\([0-9]*\\).*/\\1/p' | head -n 1)\n"
+            f"printf 'pass out quick on lo0 all\\nblock drop out quick all\\n' | /sbin/pfctl -a {anchor} -f -\n"
+            f"mkdir -p '{SUPPORT}'\n"
+            f"printf '{{\"bootSession\":\"B\",\"token\":\"%s\",\"holder\":\"own:1\",\"connected\":false}}\\n' \"$tok\" > '{SUPPORT}/guard.json'\n"
+            f"mkdir -p '{hang_bin}' && chmod 700 '{hang_bin}'\n"
+            f"printf '#!/bin/bash\\ntrap \"\" TERM\\nsleep 30\\n' > '{hang_bin}/dscacheutil'\n"
+            f"chmod 755 '{hang_bin}/dscacheutil'\n"
+        )
+        guest.root("/bin/bash", "-c", pf_load, timeout=15)
+        _require(_anchor_count(guest) > 0, "Real kernel PF anchor did not arm before reset-network.sh")
+
+        t0 = time.monotonic()
+        res = guest.root(
+            "/usr/bin/env",
+            f"TMPDIR={evil_tmp}",
+            f"ALWAYSCONNECT_RESET_CMD_TIMEOUT=a[$(touch {pwn_marker})]",
+            f"PATH={hang_bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "/bin/bash",
+            reset,
+            timeout=25,
+        )
+        elapsed = time.monotonic() - t0
+        out_text = (res.stdout or "") + (res.stderr or "")
+        anchor_after = _anchor_count(guest)
+        public = _https(guest)
+        evil_entries = guest.call("/bin/ls", "-A", evil_tmp, capture_output=True, timeout=5).stdout.strip()
+        pwn_absent = _file_absent(guest, pwn_marker)
+        host.batch.write_report(output / "flt05-observation.json", {
+            "elapsed_seconds": round(elapsed, 2),
+            "anchor_after": anchor_after,
+            "https_status": public,
+            "evil_tmpdir_entries": evil_entries,
+            "pwn_marker_absent": pwn_absent,
+            "summary_logged": "以下步骤未能完成或已超时" in out_text,
+        })
+        _require(anchor_after == 0, f"Kernel PF anchor still had {anchor_after} rules after bounded reset")
+        _require(200 <= public < 400, f"Public HTTPS did not recover after bounded reset (status={public})")
+        _require(elapsed <= 15.0, f"Emergency reset with hung dscacheutil exceeded 15 s ({elapsed:.2f}s)")
+        _require(not evil_entries, f"Root reset-network.sh wrote into user TMPDIR: {evil_entries}")
+        _require(pwn_absent, "Hostile ALWAYSCONNECT_RESET_CMD_TIMEOUT executed as root")
+        _require("以下步骤未能完成或已超时" in out_text, "Failed/timed-out summary was not reported")
+        return {
+            "elapsed_seconds": round(elapsed, 2),
+            "anchor_after": anchor_after,
+            "https_status": public,
+            "tmpdir_clean": True,
+            "timeout_env_ignored": True,
+        }
+    finally:
+        with suppress(subprocess.SubprocessError):
+            guest.root("/sbin/pfctl", "-a", anchor, "-F", "all", timeout=8)
+        with suppress(subprocess.SubprocessError):
+            guest.root("/bin/rm", "-rf", hang_bin, pwn_marker, evil_tmp, f"{SUPPORT}/guard.json", timeout=8)

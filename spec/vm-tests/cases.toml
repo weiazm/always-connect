@@ -7430,11 +7430,11 @@ group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:python3 scripts/emergency-fault-test.py --modes fail,hang --jobs 2"
+entry = "mock:scripts/emergency-fault-test.sh"
 timeout_sec = 300
 title = "救急恢复与卸载脚本纯 Shell 超时、PF/路由优先顺序与卸载防断网兜底"
 run = [
-  "python3 scripts/emergency-fault-test.py --modes fail,hang --jobs 2",
+  "scripts/emergency-fault-test.sh",
   "scripts/reset-network-test.sh",
 ]
 expect = [
@@ -7444,6 +7444,31 @@ expect = [
 ]
 refs = ["DESIGN §145.4"]
 notes = "修前在 scutil/launchctl 卡死注入上稳定复现 HANG (>8s)；并抓出 macOS /bin/bash 3.2 set -u 下 note_failed 拼接中文顿号导致二次失败崩溃的缺陷。"
+
+[[case]]
+id = "FLT-05"
+feature = "network-recovery"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "lifecycle"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "product_probe"]
+entry = "py:release_recovery_cases:case_flt_05"
+timeout_sec = 240
+harness = "batch"
+title = "来宾真内核：救急脚本忽略恶意环境变量、辅助命令卡死 15 秒内清 PF 恢复上网"
+steps = [
+  "在来宾真内核给 com.apple/300.AlwaysConnect 装入 block drop out quick all 规则与 guard.json",
+  "传入用户可写 TMPDIR、带命令替换载荷的 ALWAYSCONNECT_RESET_CMD_TIMEOUT 以及忽略 SIGTERM 且睡 30 秒的 dscacheutil，以 root 执行 App 内置 reset-network.sh",
+]
+expect = [
+  "15 秒内完成恢复，真实内核 PF 锚点清空、公网 HTTPS 可达，并在末尾汇总未完成步骤",
+  "用户传入的 TMPDIR 保持为空，恶意超时环境变量载荷未执行",
+]
+refs = ["DESIGN §145.4"]
+notes = "针对 §145.4 四项安全与容错加固的来宾真内核端到端回归（交虚拟机批次执行）。"
 
 [[case]]
 id = "OBS-00"
