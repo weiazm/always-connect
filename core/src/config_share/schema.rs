@@ -1,4 +1,5 @@
 use super::{FORMAT, GENERAL_KEYS, KIND};
+use std::collections::HashSet;
 
 pub(super) const MAX_BYTES: usize = 1 << 20;
 const MAX_ITEMS: usize = 64;
@@ -292,6 +293,9 @@ pub(super) fn parse_with_policy(text: &str, reject_unknown_fields: bool) -> Resu
                 };
                 let rules = read_rules(&mut f, value, "走公司 DNS 的网站", crate::rule_dns::MAX_COMPANY_RULES,
                     |rule| {
+                        if !rule.trim().starts_with("regexp:") && crate::idn::has_combining_marks(rule) {
+                            return Err(crate::idn::COMBINING_MARK_ERROR);
+                        }
                         let rule = normalize(rule).ok_or("请填写域名规则")?;
                         if rule.starts_with("geosite:") { rule_ok(&rule) } else { Ok(rule) }
                     })?;
@@ -414,17 +418,19 @@ fn parse_egress_backup(text: &str, reject_unknown_fields: bool) -> Result<ShareF
         };
         let label = format!("出口保护「{name}」");
         let mut sites = Vec::new();
+        let mut seen_sites = HashSet::new();
         for raw in strings(g.get("sites")).into_iter().take(MAX_RULES) {
             match rule_ok(&raw) {
-                Ok(rule) if !sites.contains(&rule) => sites.push(rule),
+                Ok(rule) if seen_sites.insert(rule.clone()) => sites.push(rule),
                 Ok(_) => {}
                 Err(why) => f.skip(format!("{label}：{} {why}，已跳过", short(&raw))),
             }
         }
         let mut exceptions = Vec::new();
+        let mut seen_exceptions = HashSet::new();
         for raw in strings(g.get("exceptions")).into_iter().take(MAX_RULES) {
             match rule_ok(&raw) {
-                Ok(rule) if !exceptions.contains(&rule) => exceptions.push(rule),
+                Ok(rule) if seen_exceptions.insert(rule.clone()) => exceptions.push(rule),
                 Ok(_) => {}
                 Err(why) => f.skip(format!("{label}的例外：{} {why}，已跳过", short(&raw))),
             }
@@ -516,13 +522,14 @@ fn read_rules(f: &mut ShareFile, value: Option<&toml::Value>, label: &str, limit
         return Err(format!("{label}的规则太多（{} 条，最多 {limit} 条）。", items.len()));
     }
     let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for item in items {
         let Some(raw) = item.as_str() else {
             f.skip(format!("{label}里有一项不是文字，已跳过"));
             continue;
         };
         match parse_rule(raw) {
-            Ok(rule) if !out.contains(&rule) => out.push(rule),
+            Ok(rule) if seen.insert(rule.clone()) => out.push(rule),
             Ok(_) => {}
             Err(why) => f.skip(format!("{label}：{} {why}，已跳过", short(raw))),
         }
@@ -542,6 +549,9 @@ pub fn rule_ok(raw: &str) -> Result<String, &'static str> {
         }
     }
     if !crate::egress_control::valid_rule(rule, false) {
+        if !rule.starts_with("regexp:") && crate::idn::has_combining_marks(rule) {
+            return Err(crate::idn::COMBINING_MARK_ERROR);
+        }
         if !rule.is_ascii() {
             return Err("国际化域名无法转为 Punycode（单段过长或含非法字符）");
         }

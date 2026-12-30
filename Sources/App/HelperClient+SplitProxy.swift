@@ -3,7 +3,29 @@ import Foundation
 extension HelperClient {
     // MARK: - Proxies with Cisco off (DESIGN.md §69.20)
 
-    func syncProxyOnly() { pushDirectDomains() }
+    func syncProxyOnly() {
+        // While attached to a live outdated Helper (e.g. v0.7.33 during upgrade),
+        // avoid pushing legacy-stripped rules that would overwrite its active tunneldns policy (R2-10C).
+        if HelperInstaller.installedHelperOutdated && state != .disconnected { return }
+        pushDirectDomains()
+    }
+
+    /// Refresh `pfConfirmed` (and `oldStateNotice`) when the network is held even
+    /// while the menu-bar panel is closed, so tooltip, Settings, and CLI stay in sync (R2-7A).
+    func refreshPfConfirmed() {
+        guard !AppRole.isSettings, helperAvailable, HelperInstaller.installedHelperMatchesBundle else { return }
+        egressRPC({ $0.getSplitStatus(withReply: $1) }) { [weak self] (text: String?) in
+            guard let self, let text else { return }
+            struct PfCheck: Decodable {
+                var pfConfirmed: Bool?
+                var oldStateNotice: String?
+            }
+            guard let decoded = try? JSONDecoder().decode(PfCheck.self, from: Data(text.utf8)) else { return }
+            if self.oldStateNotice != decoded.oldStateNotice { self.oldStateNotice = decoded.oldStateNotice }
+            let confirmed = decoded.pfConfirmed ?? true
+            if self.pfConfirmed != confirmed { self.pfConfirmed = confirmed }
+        }
+    }
 
     func stopProxyOnly() {
         guard !AppRole.isSettings else { return }
@@ -359,12 +381,16 @@ extension HelperClient {
         return ("未生效：" + (proxyOnlyStartupWarning ?? "后台服务没有在执行"), true)
     }
 
-    func sendEgress(_ config: EgressProtection, completion: @escaping (Bool) -> Void) {
+    private func sendEgressDetailed(_ config: EgressProtection, completion: @escaping (Bool?) -> Void) {
         guard let json = config.backgroundServiceJSON, json.utf8.count <= 524_288 else {
             completion(false)
             return
         }
-        egressRPC({ $0.setEgressProtection(json, withReply: $1) }) { completion($0 == true) }
+        egressRPC({ $0.setEgressProtection(json, withReply: $1) }, completion: completion)
+    }
+
+    func sendEgress(_ config: EgressProtection, completion: @escaping (Bool) -> Void) {
+        sendEgressDetailed(config) { completion($0 == true) }
     }
 
     /// New site lists are in place (GeoUpdater, §66.30): the split list
@@ -416,13 +442,19 @@ extension HelperClient {
         let allowed = !config.enabled || settings.isDropProtectionOn
         guard !egressSavePending, previous == nil || previous == stored,
               config.permitsActivation(comparedTo: stored), allowed else { completion(false); return }
+        // Cancel any in-flight proxy-only startup so its captured old egress config
+        // cannot overwrite this update after `sendEgress` succeeds (R2-8C).
+        proxyOnlyStartup.cancel()
         egressSavePending = true
-        sendEgress(config) { ok in
+        sendEgressDetailed(config) { answer in
             self.egressSavePending = false
+            let ok = answer == true
             if ok {
                 var latest = ProfileStore.loadAppSettings()
                 let stillAllowed = !config.enabled || latest.isDropProtectionOn
                 if !stillAllowed {
+                    let fallback = latest.egressProtection ?? EgressProtection()
+                    self.sendEgress(fallback) { _ in }
                     completion(false)
                     return
                 }
@@ -430,6 +462,12 @@ extension HelperClient {
                 ProfileStore.saveAppSettings(latest, updatingEgress: true)
                 if self.state == .disconnected { self.syncProxyOnly() }
                 self.updateEgressMonitoring()
+            } else if answer == nil && !HelperInstaller.installedHelperOutdated {
+                // 3 s XPC timeout on a matching Helper: the Helper may still apply `config`
+                // asynchronously after the timeout. Re-push the persisted `stored` config so
+                // Helper and UI stay aligned (DESIGN §155).
+                let current = ProfileStore.loadAppSettings().egressProtection ?? stored
+                self.sendEgress(current) { _ in }
             }
             completion(ok)
         }

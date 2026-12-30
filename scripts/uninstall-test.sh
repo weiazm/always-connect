@@ -228,6 +228,31 @@ gone "$S/proxy-pf-token"
 no_stage_left
 rm -rf "$R"
 
+CUR_BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid)
+setup
+printf '55555\nboot=00000000-0000-0000-0000-000000000000\n' > "$S/pf-release-token"
+bash "$WORK/uninstall.sh" >/dev/null 2>&1
+not_logged "pfctl -X 55555"
+gone "$S/pf-release-token"
+no_stage_left
+rm -rf "$R"
+
+setup
+printf '66666\nboot=%s\n' "$CUR_BOOT" > "$S/pf-release-token"
+bash "$WORK/uninstall.sh" >/dev/null 2>&1
+logged "pfctl -X 66666"
+gone "$S/pf-release-token"
+no_stage_left
+rm -rf "$R"
+
+setup
+printf '77777\n' > "$S/pf-release-token"
+bash "$WORK/uninstall.sh" >/dev/null 2>&1
+logged "pfctl -X 77777"
+gone "$S/pf-release-token"
+no_stage_left
+rm -rf "$R"
+
 echo "== 7 stale temp dir cleanup (stale removed, symlink not followed, active/undetermined kept) & FINISH=0 subshells"
 setup
 STALE_ROOT="$R/tmp"
@@ -427,6 +452,42 @@ assert "DSTATE_RC=124" in res2.stdout, f"expected DSTATE_RC=124, got {res2.stdou
 assert "SUB_ALIVE=0" in res2.stdout, f"D-state left orphan watch_diskless_child subshell: {res2.stdout!r}"
 assert elapsed2 < 6.0, f"D-state check took too long ({elapsed2:.1f}s)"
 print(f"  PASS diskless watchdog: zero orphan sleep, zero orphan subshell on D-state ({elapsed2:.1f}s)")
+
+# Wall-clock ($SECONDS) ceiling under slow/loaded ticks: even when every `sleep 0.1`
+# drifts to 0.5s on a loaded Mac, run_bounded / capture_bounded / capture_err_bounded /
+# watch_diskless_child must still time out within wall_limit (limit+1 s) instead of 10*0.5=5s.
+import re
+exit_traps = [
+    m.group(0) for m in re.finditer(r'(?m)^[^#\n]*\btrap[ \t]+[^\n]*\bEXIT\b', uninstall)
+    if not re.search(r'\btrap[ \t]+-[ \t]+', m.group(0))
+]
+assert len(exit_traps) == 1 and 'on_uninstall_exit' in exit_traps[0], f"uninstall.sh must have one unified EXIT trap, found: {exit_traps}"
+slow_driver = (
+    "set -u\n"
+    "DRY=1; TESTING=1; FINISH=0\n"
+    + helpers + "\n"
+    + "sleep() {\n"
+    + "  case \"${1:-}\" in 0.1|0.05|0.02) /bin/sleep 0.5 ;; *) /bin/sleep \"$@\" ;; esac\n"
+    + "}\n"
+    + f"UNINST_TMP='{work / 'tmp-slow'}'\n"
+    + f"mkdir -p '{work / 'tmp-slow'}'\n"
+    + "for fn in run_bounded cap_file cap_err_file cap_diskless; do\n"
+    + "  t0=$SECONDS; rc=0\n"
+    + "  case $fn in\n"
+    + "    run_bounded) run_bounded 1 /bin/sleep 20 || rc=$? ;;\n"
+    + "    cap_file) capture_bounded 1 slow '' /bin/sleep 20 || rc=$? ;;\n"
+    + "    cap_err_file) capture_err_bounded 1 slowe /bin/sleep 20 || rc=$? ;;\n"
+    + "    cap_diskless) UNINST_TMP=''; capture_bounded 1 slowd '' /bin/sleep 20 || rc=$? ;;\n"
+    + "  esac\n"
+    + "  dt=$(( SECONDS - t0 ))\n"
+    + "  printf 'SLOW %s rc=%s dt=%s\\n' \"$fn\" \"$rc\" \"$dt\"\n"
+    + "  [ \"$rc\" = 124 ] || exit 1\n"
+    + "  [ \"$dt\" -le 3 ] || { echo \"FAIL_SLOW_DRIFT $fn dt=$dt\"; exit 1; }\n"
+    + "done\n"
+)
+res3 = subprocess.run(["/bin/bash", "-c", slow_driver], capture_output=True, text=True, timeout=30)
+assert res3.returncode == 0, f"slow-tick wall-clock check failed: {res3.stdout!r} {res3.stderr!r}"
+print("  PASS slow-tick wall-clock ($SECONDS) cap across run_bounded/capture_bounded/capture_err_bounded/diskless")
 PY
 [ $? -eq 0 ] && pass "timeout kills grandchildren, preserves partial output, leaves no orphan sleep/subshell (file + diskless)" || fail "timeout grandchild/output/orphan check"
 

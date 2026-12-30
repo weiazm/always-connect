@@ -111,7 +111,7 @@ pub(super) fn classify_gateway_line(line: &str) -> GatewayReply {
         if let Some(rest) = line.strip_prefix(prefix) {
             return match parse_http_status(rest) {
                 Some(401) | Some(403) => GatewayReply::SessionRejected,
-                Some(200..=299) => GatewayReply::None,
+                Some(200..=299) | Some(300..=399) => GatewayReply::None,
                 // 503, 502, 504, 429, 500, and any unrecognized status code are transient.
                 _ => GatewayReply::Transient,
             };
@@ -365,6 +365,11 @@ mod tests {
         for line in [
             "Got CONNECT response: HTTP/1.1 200 CONNECTED",
             "Got HTTP response: HTTP/1.1 200 OK",
+            "Got HTTP response: HTTP/1.1 301 Moved Permanently",
+            "Got HTTP response: HTTP/1.1 302 Found",
+            "Got HTTP response: HTTP/1.1 303 See Other",
+            "Got HTTP response: HTTP/1.1 307 Temporary Redirect",
+            "Got HTTP response: HTTP/1.1 308 Permanent Redirect",
             "Failed to open HTTPS connection to 127.0.0.1",
             "SSL connection failure: Error in the pull function.",
             "Failed to connect to host vpn.example",

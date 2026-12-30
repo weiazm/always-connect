@@ -53,8 +53,11 @@ struct EgressRuleInput {
                 if seen.insert(rule.text).inserted { sites.append(rule.text) }
             } else {
                 let hint = "可填写域名、full:、keyword:、regexp: 或 geosite:。"
-                let problem = ListRule.problem(text) ?? "写法无效"
-                issues.append(Issue(id: index + 1, message: domainNamesOnly ? hint : problem))
+                let problem = ListRule.problem(text)
+                let message = domainNamesOnly
+                    ? (ListRule.containsCombiningMark(ListRule.normalizeRuleText(text)) ? (problem ?? hint) : hint)
+                    : (problem ?? "写法无效")
+                issues.append(Issue(id: index + 1, message: message))
             }
         }
         if let limit, sites.count > limit {

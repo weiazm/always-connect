@@ -142,19 +142,19 @@ terminate_tree() {
 }
 run_bounded() {
     local limit=$1; shift
-    local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+    local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 )) start=$SECONDS wall_limit=$(( limit + 1 ))
     "$@" </dev/null >/dev/null 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
-        if [ "$fast" -lt 5 ]; then
-            sleep 0.02
-            fast=$((fast + 1))
-            [ "$fast" -eq 5 ] && waited=$((waited + 1))
-            continue
-        fi
-        if [ "$waited" -ge "$max_ticks" ]; then
+        if [ "$waited" -ge "$max_ticks" ] || [ $(( SECONDS - start )) -ge "$wall_limit" ]; then
             terminate_tree "$pid"
             return 124
+        fi
+        if [ "$fast" -lt 2 ]; then
+            sleep 0.05
+            fast=$((fast + 1))
+            [ "$fast" -eq 2 ] && waited=$((waited + 1))
+            continue
         fi
         sleep 0.1
         waited=$((waited + 1))
@@ -167,26 +167,28 @@ run_bounded() {
 #   - Direct polling inside this subshell (no background watchdog subshell and no
 #     background `sleep "$limit"`): ultra-short commands exit in <= 20 ms with zero
 #     orphan `sleep` processes.
-#   - On timeout (~limit s, including 0.1 s TERM->KILL grace inside terminate_tree),
-#     emit `__AC_RC__=124` and return immediately WITHOUT `wait "$p"`: even an
-#     unkillable D-state child leaves zero orphan subshells.
+#   - Bounded by BOTH tick count (`max_ticks`) and wall-clock `$SECONDS`
+#     (`wall_limit = limit + 1`), whichever expires first, so CPU contention never
+#     stretches a 4 s limit into 10+ s.
+#   - On timeout, emit `__AC_RC__=124` and return immediately WITHOUT `wait "$p"`:
+#     even an unkillable D-state child leaves zero orphan subshells.
 #   - Outer capture_pipe_read enforces `hard_limit = limit + 1` s
 #     (CMD_TIMEOUT=4 => <= 5 s; reset-network call limit=25 => <= 26 s).
 watch_diskless_child() {
-    local limit=$1 p=$2 rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 - 1 ))
+    local limit=$1 p=$2 rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 - 1 )) start=$SECONDS wall_limit=$(( limit + 1 ))
     [ "$limit" -ge 2 ] && max_ticks=$(( limit * 10 - 2 ))
     [ "$max_ticks" -lt 1 ] && max_ticks=1
     while kill -0 "$p" 2>/dev/null; do
-        if [ "$fast" -lt 5 ]; then
-            sleep 0.02
-            fast=$((fast + 1))
-            [ "$fast" -eq 5 ] && waited=$((waited + 1))
-            continue
-        fi
-        if [ "$waited" -ge "$max_ticks" ]; then
+        if [ "$waited" -ge "$max_ticks" ] || [ $(( SECONDS - start )) -ge "$wall_limit" ]; then
             terminate_tree "$p"
             printf '\n__AC_RC__=124\n'
             return 0
+        fi
+        if [ "$fast" -lt 2 ]; then
+            sleep 0.05
+            fast=$((fast + 1))
+            [ "$fast" -eq 2 ] && waited=$((waited + 1))
+            continue
         fi
         sleep 0.1
         waited=$((waited + 1))
@@ -231,7 +233,7 @@ capture_bounded() {
     CAP_OUT=""
     if [ -n "${UNINST_TMP:-}" ]; then
         local out_file="$UNINST_TMP/$tag.out" in_file="$UNINST_TMP/$tag.in"
-        local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+        local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 )) start=$SECONDS wall_limit=$(( limit + 1 ))
         : > "$out_file" 2>/dev/null || {
             UNINST_TMP=""
             capture_bounded "$limit" "$tag" "$stdin_body" "$@"
@@ -249,16 +251,16 @@ capture_bounded() {
         fi
         pid=$!
         while kill -0 "$pid" 2>/dev/null; do
-            if [ "$fast" -lt 5 ]; then
-                sleep 0.02
-                fast=$((fast + 1))
-                [ "$fast" -eq 5 ] && waited=$((waited + 1))
-                continue
-            fi
-            if [ "$waited" -ge "$max_ticks" ]; then
+            if [ "$waited" -ge "$max_ticks" ] || [ $(( SECONDS - start )) -ge "$wall_limit" ]; then
                 terminate_tree "$pid"
                 CAP_OUT=$(cat "$out_file" 2>/dev/null || true)
                 return 124
+            fi
+            if [ "$fast" -lt 2 ]; then
+                sleep 0.05
+                fast=$((fast + 1))
+                [ "$fast" -eq 2 ] && waited=$((waited + 1))
+                continue
             fi
             sleep 0.1
             waited=$((waited + 1))
@@ -285,7 +287,7 @@ capture_err_bounded() {
     CAP_OUT=""
     if [ -n "${UNINST_TMP:-}" ]; then
         local err_file="$UNINST_TMP/$tag.err"
-        local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+        local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 )) start=$SECONDS wall_limit=$(( limit + 1 ))
         : > "$err_file" 2>/dev/null || {
             UNINST_TMP=""
             capture_err_bounded "$limit" "$tag" "$@"
@@ -294,16 +296,16 @@ capture_err_bounded() {
         "$@" </dev/null >/dev/null 2> "$err_file" &
         pid=$!
         while kill -0 "$pid" 2>/dev/null; do
-            if [ "$fast" -lt 5 ]; then
-                sleep 0.02
-                fast=$((fast + 1))
-                [ "$fast" -eq 5 ] && waited=$((waited + 1))
-                continue
-            fi
-            if [ "$waited" -ge "$max_ticks" ]; then
+            if [ "$waited" -ge "$max_ticks" ] || [ $(( SECONDS - start )) -ge "$wall_limit" ]; then
                 terminate_tree "$pid"
                 CAP_OUT=$(cat "$err_file" 2>/dev/null || true)
                 return 124
+            fi
+            if [ "$fast" -lt 2 ]; then
+                sleep 0.05
+                fast=$((fast + 1))
+                [ "$fast" -eq 2 ] && waited=$((waited + 1))
+                continue
             fi
             sleep 0.1
             waited=$((waited + 1))
@@ -412,9 +414,20 @@ if [ $FINISH = 0 ] && [ $DRY = 0 ]; then
 fi
 
 MY_UID=$(id -u)
+on_uninstall_exit() {
+    trap '' HUP INT TERM
+    [ -n "${UNINST_TMP:-}" ] && /bin/rm -rf "$UNINST_TMP" 2>/dev/null || true
+    case "${STAGE:-}" in */alwaysconnect-uninstall.*) /bin/rm -rf "$STAGE" 2>/dev/null || true ;; esac
+    trap - HUP INT TERM EXIT
+}
+if [ "$DRY" = 0 ]; then
+    trap on_uninstall_exit EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+fi
 if [ "$DRY" = 0 ] && [ "$TESTING" = 0 ] && [ "$FINISH" = 1 ]; then
     UNINST_TMP=$(make_private_tmp || true)
-    [ -n "$UNINST_TMP" ] && trap '/bin/rm -rf "$UNINST_TMP"' EXIT
 fi
 if [ $TESTING = 1 ]; then
     USER_HOME=${ALWAYSCONNECT_UNINSTALL_HOME:-}
@@ -463,15 +476,21 @@ else
     sys pfctl -a "$ANCHOR" -F all || sys pfctl -a "$ANCHOR" -F rules || { NET_OK=0; note_failed "清空防火墙规则"; }
     sys pfctl -a com.apple/301.AlwaysConnectProxy -F nat || note_failed "清空旧代理 NAT 规则"
     sys pfctl -a com.apple/301.AlwaysConnectProxy -F rules || note_failed "清空旧代理过滤规则"
+    PF_CUR_BOOT=$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null || true)
     for TOKEN_FILE in "$R/Library/Application Support/AlwaysConnect/proxy-pf-token" \
                       "$R/Library/Application Support/AlwaysConnect/pf-release-token"; do
         if [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ]; then
-            PF_TOK=""
-            IFS= read -r PF_TOK < "$TOKEN_FILE" || true
-            case "$PF_TOK" in
-                ''|*[!0-9]*) ;;
-                *) sys pfctl -X "$PF_TOK" || { NET_OK=0; note_failed "归还防火墙引用"; } ;;
+            PF_TOK=""; PF_TOK_META=""; PF_TOK_USE=1
+            { IFS= read -r PF_TOK || true; IFS= read -r PF_TOK_META || true; } < "$TOKEN_FILE"
+            case "$PF_TOK_META" in
+                boot=*) [ -n "$PF_CUR_BOOT" ] && [ "${PF_TOK_META#boot=}" = "$PF_CUR_BOOT" ] || PF_TOK_USE=0 ;;
             esac
+            if [ "$PF_TOK_USE" = 1 ]; then
+                case "$PF_TOK" in
+                    ''|*[!0-9]*) ;;
+                    *) sys pfctl -X "$PF_TOK" || { NET_OK=0; note_failed "归还防火墙引用"; } ;;
+                esac
+            fi
         fi
     done
     # The proxy-only DNS entry (DESIGN.md §69.20).

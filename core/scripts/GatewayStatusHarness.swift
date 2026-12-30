@@ -204,6 +204,34 @@ struct GatewayStatusHarness {
         online.detail = ""
         check(shows(.none, "未连接"), "confirmed recovery returns to plain disconnected")
 
+        // Round-2 R2-10A: new App paired with outdated (e.g. v0.7.33) Helper during a drop
+        // must fall back to getNetworkHeld instead of returning nil from egressRPC and
+        // leaving networkHeld == false while PF is actually blocking.
+        let outdated = HelperClient()
+        outdated.state = .reconnecting
+        outdated.networkHeld = false
+        HelperInstaller.installedHelperMatchesBundle = false
+        outdated.updateNetworkHeld(for: .reconnecting)
+        check(outdated.networkHoldReplies.count == 1, "outdated Helper reconnecting falls back to fetchNetworkHeld")
+        outdated.networkHoldReplies.last?(true)
+        check(outdated.networkHeld && reportedHolding(outdated),
+              "outdated Helper drop hold is truthfully reported in UI and CLI")
+        HelperInstaller.installedHelperMatchesBundle = true
+
+        // Round-2 R2-7A: pfConfirmed refreshes when held even while panel is closed,
+        // and resets to true once disconnected & no longer held.
+        let pfClient = HelperClient()
+        pfClient.state = .reconnecting
+        pfClient.pfConfirmed = true
+        pfClient.updateNetworkHeld(for: .reconnecting)
+        pfClient.service.holds.last?(true)
+        check(pfClient.pfConfirmedRefreshCount == 1, "held transition refreshes pfConfirmed even when panel is closed")
+        pfClient.pfConfirmed = false
+        pfClient.state = .disconnected
+        pfClient.updateNetworkHeld(for: .disconnected)
+        pfClient.networkHoldReplies.last?(false)
+        check(pfClient.pfConfirmed, "disconnected + unheld resets stale pfConfirmed=false back to true")
+
         print("PASS gateway certificate failure presentation, rendered header, menu image, tooltip, stale replies and verified recovery")
     }
 }
