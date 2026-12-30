@@ -85,7 +85,7 @@ def _discover_root_observer_cases():
 class RootObserverRegistryTests(unittest.TestCase):
     def test_every_root_observer_case_is_registered(self):
         cases = _discover_root_observer_cases()
-        for expected in ("MIG-05", "UI-07", "DROP-01", "DROP-04", "SPD-03", "LAN-03", "SLP-03", "ADD-02", "ENV-11"):
+        for expected in ("MIG-05", "MIG-06", "MIG-07", "UI-07", "DROP-01", "DROP-04", "SPD-03", "LAN-03", "SLP-03", "ADD-02", "ENV-11"):
             self.assertIn(expected, cases)
         check_all = _extract_observer_checker()
         missing = check_all(cases)

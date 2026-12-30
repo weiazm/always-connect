@@ -16,7 +16,7 @@ from lifecycle_cases import (
 from protection_cases import root_observer
 
 
-ISOLATED = frozenset(("UPD-03", "MIG-05", "SVC-02", "SVC-07", "RUN-09", "PRX-20", "ROUTE-01", "RCV-02", "FLT-05"))
+ISOLATED = frozenset(("UPD-03", "MIG-05", "MIG-06", "MIG-07", "SVC-02", "SVC-07", "RUN-09", "PRX-20", "ROUTE-01", "RCV-02", "FLT-05"))
 LEGACY_MIXED_RELEASE = "v0.7.33"
 SERVICE_BINARY = "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"
 EMBEDDED_HELPER = "Contents/Library/LaunchDaemons/AlwaysConnectHelper"
@@ -340,10 +340,7 @@ def _swap_app_keeping_helper(guest, source, version):
                f'certificate leaf = H"{_pin(guest)}"', version, timeout=100)
 
 
-def case_mig_05(guest, output):
-    """R2-10A/B/C: upgrade from v0.7.33 while connected with drop + egress protection on,
-    exercise drop / disconnect / recover while still on the v0.7.33 Helper, then update the
-    Helper and confirm automatic reconnection (DESIGN §155)."""
+def _install_legacy_v0733(guest):
     host = _host()
     version = _candidate(guest).joinpath("app-version").read_text().strip()
     old_release = LEGACY_MIXED_RELEASE[1:]
@@ -353,6 +350,38 @@ def case_mig_05(guest, output):
                          lambda: _app_control_available(guest))
     _require(host.install(guest, app_already_open=True) == old_release,
              f"The guest did not start with release {old_release}")
+    return old_release, version
+
+
+def _wait_ready_answering_keychain(guest, output, case_id, marker, timeout=150):
+    """Wait for a guest marker while approving any keychain / client-cert prompts."""
+    host = _host()
+    vault_prompts = 0
+    cert_prompts = 0
+
+    def reached():
+        nonlocal vault_prompts, cert_prompts
+        if (output / "exit-code").is_file() or (output / marker).is_file():
+            return True
+        if guest.approve_fixture_vault():
+            vault_prompts += 1
+        if guest.approve_cstp_key():
+            cert_prompts += 1
+        return False
+
+    host.await_condition(timeout, f"{case_id} did not reach {marker}", reached)
+    if (output / "exit-code").is_file() and not (output / marker).is_file():
+        host.wait_for_guest_case(guest, case_id, output / "exit-code", timeout=10)
+    _require((output / marker).is_file(), f"{case_id} did not produce {marker}")
+    return vault_prompts, cert_prompts
+
+
+def case_mig_05(guest, output):
+    """R2-10A/B/C: upgrade from v0.7.33 while connected (no client cert) with drop + egress
+    protection on, exercise drop / disconnect / recover while still on the v0.7.33 Helper,
+    then update the Helper and confirm automatic reconnection (DESIGN §155)."""
+    host = _host()
+    old_release, version = _install_legacy_v0733(guest)
 
     with host.own_tunnel_fixture(guest, output, "MIG-05"), root_observer(guest, output, "MIG-05"):
         _launch(guest, output, "MIG-05")
@@ -414,6 +443,155 @@ def case_mig_05(guest, output):
             "old_service_pid": previous_pid,
             "new_service_pid": after_pid,
             "helper_replaced": after_pid != previous_pid,
+            **_guest_result(output, 5),
+            "public_https_status": _https(guest),
+        }
+        host.batch.write_report(output / "service-observation.json", observed)
+        return observed
+
+
+def case_mig_06(guest, output):
+    """Normal cert-relay upgrade: v0.7.33 connected with client certificate, drop protection,
+    and egress protection -> real install.sh flow -> approve one Helper update -> confirm
+    automatic reconnect without extra password prompts, both protections active, and a full
+    per-phase network timeline (DESIGN §155)."""
+    host = _host()
+    old_release, version = _install_legacy_v0733(guest)
+
+    with host.own_tunnel_fixture(guest, output, "MIG-06"), root_observer(guest, output, "MIG-06"):
+        _launch(guest, output, "MIG-06")
+        initial_vault, initial_cert = _wait_ready_answering_keychain(guest, output, "MIG-06", "connected-old", timeout=180)
+        previous_pid = _job_pid(guest, HELPER)
+        _require(previous_pid is not None, "Expected running v0.7.33 background service PID")
+
+        # Run the exact install.sh upgrade flow used by one-click Update (normal quit -> swap -> open).
+        _bundle_installer(guest, guest.inputs, version)
+        _open(guest)
+        host.await_condition(45, "Candidate App did not request automatic service update after install.sh",
+                             guest.approve_helper_prompt)
+        admin_prompts = 1
+        after_pid = host.await_condition(
+            65, "Candidate background service did not replace v0.7.33 service",
+            lambda: (_app_control_available(guest)
+                     and _status(guest)["helper"]["matches_bundle"]
+                     and _job_pid(guest, HELPER) not in (None, previous_pid)
+                     and _job_pid(guest, HELPER)),
+        )
+        (output / "helper-updated").touch()
+
+        vault_after = 0
+        cert_after = 0
+        extra_admin = 0
+
+        def settled():
+            nonlocal vault_after, cert_after, extra_admin
+            if (output / "exit-code").is_file():
+                return True
+            if guest.approve_helper_prompt():
+                extra_admin += 1
+            if guest.approve_fixture_vault():
+                vault_after += 1
+            if guest.approve_cstp_key():
+                cert_after += 1
+            return False
+
+        host.await_condition(180, "MIG-06 did not finish reconnecting after install.sh upgrade", settled)
+        host.wait_for_guest_case(guest, "MIG-06", output / "exit-code", timeout=20)
+        _require(extra_admin == 0, f"Upgrade asked for an extra administrator password ({admin_prompts + extra_admin} total)")
+        _require(vault_after == 0, f"Upgrade asked for the keychain password again ({vault_after} times)")
+        observed = {
+            "from_version": old_release,
+            "to_version": version,
+            "old_service_pid": previous_pid,
+            "new_service_pid": after_pid,
+            "helper_replaced": after_pid != previous_pid,
+            "admin_prompts": admin_prompts + extra_admin,
+            "initial_vault_prompts": initial_vault,
+            "initial_cert_prompts": initial_cert,
+            "vault_prompts_after_upgrade": vault_after,
+            "cstp_key_prompts_after_upgrade": cert_after,
+            **_guest_result(output, 5),
+            "public_https_status": _https(guest),
+        }
+        host.batch.write_report(output / "service-observation.json", observed)
+        return observed
+
+
+def case_mig_07(guest, output):
+    """Abnormal cert-relay upgrade: v0.7.33 connected with client certificate, drop + egress
+    protection on -> App replaced directly while old Helper stays running -> verify network
+    remains blocked, panel and CLI truthfully report holding + outdated Helper update prompt,
+    disconnect & recover both work, then updating Helper automatically reconnects (DESIGN §155)."""
+    host = _host()
+    old_release, version = _install_legacy_v0733(guest)
+
+    with host.own_tunnel_fixture(guest, output, "MIG-07"), root_observer(guest, output, "MIG-07"):
+        _launch(guest, output, "MIG-07")
+        _wait_ready_answering_keychain(guest, output, "MIG-07", "connected-old", timeout=180)
+        previous_pid = _job_pid(guest, HELPER)
+        _require(previous_pid is not None, "Expected running v0.7.33 background service PID")
+
+        # Direct abnormal App replacement: old App's CertificateRelay dies while v0.7.33 Helper stays.
+        _swap_app_keeping_helper(guest, guest.inputs, version)
+        _open(guest)
+        host.await_condition(30, "Candidate App did not attach to v0.7.33 Helper in held reconnecting state",
+                             lambda: _app_control_available(guest)
+                             and _status(guest)["helper"]["installed"]
+                             and not _status(guest)["helper"]["matches_bundle"]
+                             and _status(guest)["drop_protection"]["holding"] is True)
+        _require(_job_pid(guest, HELPER) == previous_pid,
+                 "v0.7.33 background service PID changed before abnormal mixed-version checks")
+
+        # Verify panel truthfully shows held network, outdated Helper prompt, and recovery/disconnect buttons.
+        rows = _open_panel(guest)()
+        panel_text = "".join(row["text"].replace(" ", "") for row in rows)
+        _require("网络已拦截" in panel_text or "网络仍处拦截" in panel_text,
+                 f"Panel did not show held-network state during abnormal upgrade: {panel_text}")
+        _require("后台服务有新版本" in panel_text or "更新后台服务" in panel_text,
+                 f"Panel did not prompt to update outdated Helper: {panel_text}")
+        _require("恢复网络" in panel_text, f"Panel hid 恢复网络 during abnormal upgrade: {panel_text}")
+        _require("断开" in panel_text, f"Panel hid 断开 during abnormal upgrade: {panel_text}")
+        _require("网络拦截尚未确认" not in panel_text,
+                 f"Panel showed contradictory unconfirmed-hold notice while blocked: {panel_text}")
+        (output / "swapped-app").touch()
+
+        # Approve the admin prompt when guest verifies `recover` against v0.7.33 Helper.
+        host.wait_for_guest_case(guest, "MIG-07", output / "exit-code", ready=output / "recover-started", timeout=180)
+        _require((output / "recover-started").is_file(), "Guest did not reach abnormal-upgrade recover step")
+        host.await_condition(35, "Recover network did not ask for an administrator", guest.approve_helper_prompt)
+
+        # Update Helper and verify candidate App automatically reconnects with client certificate.
+        host.wait_for_guest_case(guest, "MIG-07", output / "exit-code", ready=output / "update-ready", timeout=120)
+        _require((output / "update-ready").is_file(), "Guest did not finish mixed-version checks before Helper update")
+        guest.call(*guest.runner, "reopen", timeout=55)
+        host.await_condition(45, "Reopening candidate App did not ask to update the v0.7.33 service",
+                             guest.approve_helper_prompt)
+        after_pid = host.await_condition(
+            65, "Candidate background service did not replace the v0.7.33 service",
+            lambda: (_app_control_available(guest)
+                     and _status(guest)["helper"]["matches_bundle"]
+                     and _job_pid(guest, HELPER) not in (None, previous_pid)
+                     and _job_pid(guest, HELPER)),
+        )
+        (output / "helper-updated").touch()
+
+        def settled():
+            if (output / "exit-code").is_file():
+                return True
+            guest.approve_fixture_vault()
+            guest.approve_cstp_key()
+            return False
+
+        host.await_condition(180, "MIG-07 did not finish reconnecting after Helper update", settled)
+        host.wait_for_guest_case(guest, "MIG-07", output / "exit-code", timeout=20)
+        observed = {
+            "from_version": old_release,
+            "to_version": version,
+            "old_service_pid": previous_pid,
+            "new_service_pid": after_pid,
+            "helper_replaced": after_pid != previous_pid,
+            "panel_verified": True,
+            "panel_text_excerpt": panel_text[:240],
             **_guest_result(output, 5),
             "public_https_status": _https(guest),
         }

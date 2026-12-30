@@ -9185,10 +9185,10 @@ requires = ["console", "own_cstp"]
 entry = "py:service_cases:case_mig_05"
 timeout_sec = 480
 harness = "batch"
-title = "连着 VPN 且开着断线保护与出口保护从 v0.7.33 换新 App（先不更新后台服务），验证掉线、断开、恢复网络与更新后自动接上"
+title = "无证书直连且开着断线保护与出口保护从 v0.7.33 换新 App（先不更新后台服务），验证活隧道保留、掉线/断开/恢复网络与更新后自动接上"
 actions = ["app.update.install", "helper.install", "disconnect", "recover"]
 steps = [
-  "全新来宾安装 v0.7.33 及配套后台服务，配置自建隧道、断线保护与出口保护并连上 VPN",
+  "全新来宾安装 v0.7.33 及配套后台服务，配置无客户端证书自建隧道、断线保护与出口保护并连上 VPN",
   "保持 v0.7.33 后台服务与活隧道不断，替换 AlwaysConnect.app 为候选版并取消首次自动更新后台服务弹窗",
   "在新 App 配旧 v0.7.33 后台服务状态下依次验证：活隧道与隧道 DNS 未被破坏、主动掉线时断线保护持锁封网且状态如实显示、手动断开恢复直连、执行恢复网络保持直连",
   "随后重新打开候选版 App 同意更新后台服务，验证后台服务换版为候选版且自动重新连上 VPN、断线保护与出口保护恢复生效",
@@ -9198,7 +9198,64 @@ expect = [
   "混用期手动断开与恢复网络均干净恢复直连不困住用户；更新后台服务后 helper.matches_bundle 为 true、服务 PID 切换且自动连回 VPN 并恢复断线保护与出口保护",
 ]
 refs = ["DESIGN §155"]
-notes = "第二轮用户操作路径对照审查（v0.7.33 → v0.7.36）新增的真实升级混用期虚拟机回归用例，覆盖 R2-10A/B/C。"
+notes = "第二轮用户操作路径对照审查（v0.7.33 → v0.7.36）无证书活隧道混用期虚拟机回归用例，覆盖 R2-10A/B/C，与带证书的 MIG-06、MIG-07 并列。"
+
+[[case]]
+id = "MIG-06"
+feature = "app-update"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "update-geo"
+isolation = "fresh-base"
+cuts_network = true
+requires = ["console", "own_cstp"]
+entry = "py:service_cases:case_mig_06"
+timeout_sec = 480
+harness = "batch"
+title = "带证书连着 v0.7.33 且开着断线保护与出口保护，走 install.sh 正常升级到候选版并记录全程网络各阶段时长"
+actions = ["app.update.install", "helper.install"]
+steps = [
+  "全新来宾安装 v0.7.33 及配套后台服务，导入客户端证书经 App 证书转接连上 VPN，同时开启断线保护、出口保护与启动自动连接",
+  "启动全程网络阶段采样线程后，执行与一键「更新」相同的 install.sh 升级流程（正常退出旧版、验签替换、打开候选版）",
+  "候选版启动后同意一次后台服务更新授权，验证后台服务换版、自动重新连上 VPN、不多要一次登录或授权密码，且断线保护与出口保护同时自动生效",
+  "汇总从退出旧版到重新连回期间的逐阶段网络状态时间线（直连秒数、被拦秒数、连回总耗时）",
+]
+expect = [
+  "install.sh 正常退出旧版并替换为候选版，同意一次后台服务更新后 helper.matches_bundle 为 true、服务 PID 切换",
+  "候选版自动用客户端证书重新连上 VPN 且仅发起一次网关登录（logins 增量 = 1，relay.log 启动引擎 1 次且无失败重试），断线保护与出口保护同时保持开启并生效",
+  "报告完整记录退出旧版到连回各阶段（tunnel / direct / blocked）的起止秒数与持续时长",
+]
+refs = ["DESIGN §155"]
+notes = "覆盖维护者真实升级路径：v0.7.33 带钥匙串证书经 App 证书转接连着且开启断线保护+出口保护，经 install.sh 正常升级到候选版。"
+
+[[case]]
+id = "MIG-07"
+feature = "app-update"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "update-geo"
+isolation = "fresh-base"
+cuts_network = true
+requires = ["console", "own_cstp"]
+entry = "py:service_cases:case_mig_07"
+timeout_sec = 480
+harness = "batch"
+title = "带证书连着 v0.7.33 时旧 App 被直接换掉、后台服务仍旧，验证封网如实展示、更新提示、断开与恢复网络及更新后自动连回"
+actions = ["app.update.install", "helper.install", "disconnect", "recover"]
+steps = [
+  "全新来宾安装 v0.7.33 及配套后台服务，导入客户端证书经 App 证书转接连上 VPN，同时开启断线保护、出口保护与启动自动连接",
+  "在旧 App 带证书转接连着的状态下直接结束并替换为候选版 App，保留 v0.7.33 后台服务运行并打开候选版 App",
+  "验证转接中断后网络保持拦截、面板 OCR 与命令行 status --json 均如实显示重连与拦截状态且明确提示更新后台服务（不出现矛盾的「网络拦截尚未确认」）",
+  "依次在旧后台服务上验证手动「断开」和「恢复网络」均可恢复直连，再更新后台服务并验证候选版带证书自动连回且恢复断线保护与出口保护",
+]
+expect = [
+  "旧 App 证书转接消失后，旧后台服务保持断线拦截且外网 HTTPS 被拦；命令行与面板均如实反映拦截与版本不匹配，并明确提示更新后台服务",
+  "混用期「断开」与「恢复网络」均可干净恢复直连不困住用户；更新后台服务后 PID 切换、helper.matches_bundle 为 true、自动带证书重新连上 VPN 且两项保护恢复生效",
+]
+refs = ["DESIGN §155"]
+notes = "覆盖带客户端证书时的异常升级路径（直接替换 App 包导致证书转接中断、后台服务仍停在 v0.7.33），同批修复了候选版误报「网络拦截尚未确认」的产品缺陷。"
 
 [[case]]
 id = "EDGE-01"
