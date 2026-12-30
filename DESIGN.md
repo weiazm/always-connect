@@ -8433,3 +8433,13 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 ### 158.4 验证级别
 - **Rust 单测与 TSan（云端 Linux 实跑，登记为 `SOAK-04`）**：`core/src/oc_engine/timer_tests.rs` 覆盖 4 项回归：① 连续设置和取消 1000 次定时后 `worker_spawn_count == 1` 且进程线程数不增长；② 含 3600s 定时与重连定时的引擎停止后定时线程 2 秒内退出归零；③ 注入起线程失败后重连仍借主循环 `Inbox::recv_until` 正常触发；④ 乱序及同截止时间定时严格按 `(due, seq)` 触发且已取消项不触发（均已反证去掉修复必失败）。
 - **虚拟机实测**：`SOAK-01` 真实来宾 20 轮线程增长验收待合入集成分支后随虚拟机批次复跑。
+
+## 一百五十四、第二轮审查：重连收口、登录保护重试与开机离线续连（2026-12-30）
+
+承接第二轮用户路径交叉审查（`review2-b`）中的 R2-7C、R2-7D 及低项 2、3、6。
+
+### 154.1 `--script-tun` 同进程内部重连补齐稳定计时、连接时间与重连通知（R2-7C）
+
+- **现象与原因**：`--script-tun` 模式下 OpenConnect 进程内重连走 `begin_script_tun_reconnect` / `finish_script_tun_reconnect`（`core/src/oc_engine/split.rs`），此前只重装 PF 与直连路由，漏了结算旧隧道稳定时长（`settle_tunnel_stability`）、刷新新隧道建立时间（`tunnel_connected_at_ms`）、清除陈旧的 `server_disconnected` 标记以及发出 `reroute::CONNECTION`。
+- **做法**：在 `begin_script_tun_reconnect` 先结算旧隧道稳定计时并发出 `reroute::CONNECTION`；在 `finish_script_tun_reconnect` 隧道重新确认后（`c.tunnel_if.is_some()`）兜底结算稳定计时、刷新 `c.tunnel_connected_at_ms = Some(self.now_ms())`、清零 `server_disconnected` / `server_disconnect_reason` 并发出 `reroute::CONNECTION`，与 `attempt-reconnect` / `reconnect` 钩子行为对齐。
+- **验证级别**：Rust 核心单测（`oc_engine::r2_core_tests::script_tun_reconnect_settles_stability_refreshes_connected_time_and_reroutes`），覆盖满 60 秒稳定重置与短于 60 秒不重置两条路径，修复前确认失败、修复后通过。

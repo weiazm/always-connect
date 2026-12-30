@@ -5,6 +5,8 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 impl Core {
     pub(super) fn request_reroute(&self, reason: &'static str) {
+        #[cfg(test)]
+        self.reroute_log.lock().unwrap().push(reason);
         if !self.config.no_routes && !self.config.test_active {
             crate::reroute::request(reason);
         }
@@ -806,6 +808,7 @@ impl Shared {
     /// OpenConnect keeps the script-tun device and does not call either
     /// reconnect hook. The old device alone is no proof of a live transport.
     pub(super) fn begin_script_tun_reconnect(&self, c: &mut Core) {
+        let _ = self.settle_tunnel_stability(c);
         self.retire_datagram(c);
         c.cstp_dns = Default::default();
         c.tunnel_retrying = true;
@@ -819,6 +822,7 @@ impl Shared {
             self.sync_proxy(c);
         }
         self.report(c, "隧道断了，正在重连…");
+        c.request_reroute(crate::reroute::CONNECTION);
     }
 
     pub(super) fn finish_script_tun_reconnect(&self, c: &mut Core) {
@@ -831,6 +835,13 @@ impl Shared {
             self.route_networks_direct(c);
         } else {
             self.update_forwarder(c);
+        }
+        if c.tunnel_if.is_some() {
+            let _ = self.settle_tunnel_stability(c);
+            c.tunnel_connected_at_ms = Some(self.now_ms());
+            c.server_disconnected = false;
+            c.server_disconnect_reason = None;
+            c.request_reroute(crate::reroute::CONNECTION);
         }
         let detail = if c.tunnel_if.is_some() { "tunnel up" } else { TUNNEL_NEGOTIATED };
         self.report(c, c.problem().unwrap_or(detail));

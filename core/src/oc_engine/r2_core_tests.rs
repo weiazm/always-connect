@@ -441,3 +441,73 @@ fn round2_lifecycle_mutants_killed() {
     }
     engine.stop(false, false);
 }
+
+/// R2-7C (DESIGN §154.1): In-process `--script-tun` reconnect must settle
+/// tunnel stability when the old transport drops, clear stale server-disconnect
+/// flags, refresh `tunnel_connected_at_ms`, and request `reroute::CONNECTION`
+/// once the tunnel is reconfirmed.
+#[test]
+fn script_tun_reconnect_settles_stability_refreshes_connected_time_and_reroutes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = make_engine(dir.path(), Arc::new(AtomicBool::new(true)));
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let c_read = Arc::clone(&clock);
+    engine.set_test_clock(Arc::new(move || c_read.load(Ordering::SeqCst)));
+
+    let lo_index = interface_index("lo0").expect("lo0 must exist");
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.drop_protection = false;
+        c.config.stable_tunnel_secs = Some(60.0);
+        c.generation = 1;
+        c.hook_fired = true;
+        c.script_tun = true;
+        c.child = Some(Child { pid: 12345, generation: 1, alive: Arc::new(AtomicBool::new(true)) });
+        c.tunnel_if = Some("lo0".into());
+        c.tunnel_lease = Some(TunnelLease { name: "lo0".into(), index: lo_index, generation: 1, confirmed_at: Instant::now() });
+        c.last_pf = Some(("lo0".into(), vec!["198.51.100.1".into()]));
+        c.tunnel_connected_at_ms = Some(1_000_000);
+        c.consecutive_server_disconnects = 2;
+        c.driver.start();
+        c.driver.on_authenticated();
+        c.driver.on_connected_keeping_backoff();
+        let _ = c.driver.on_drop(false);
+        c.driver.on_authenticated();
+        c.driver.on_connected_keeping_backoff();
+
+        // Part A: tunnel lived 90 s (>= 60 s) before in-process reconnect.
+        clock.store(1_090_000, Ordering::SeqCst);
+        engine.shared.begin_script_tun_reconnect(&mut c);
+        assert_eq!(c.consecutive_server_disconnects, 0,
+            "90 s stable tunnel must reset consecutive server disconnects on begin_script_tun_reconnect");
+        assert_eq!(c.tunnel_connected_at_ms, None,
+            "begin_script_tun_reconnect must clear prior tunnel_connected_at_ms after settling");
+
+        // Reconnect succeeds 10 s later at 1_100_000.
+        clock.store(1_100_000, Ordering::SeqCst);
+        c.server_disconnected = true;
+        c.server_disconnect_reason = Some("stale".into());
+        c.reroute_log.lock().unwrap().clear();
+        engine.shared.finish_script_tun_reconnect(&mut c);
+        assert_eq!(c.tunnel_if.as_deref(), Some("lo0"));
+        assert_eq!(c.tunnel_connected_at_ms, Some(1_100_000),
+            "finish_script_tun_reconnect must refresh tunnel_connected_at_ms to the reconnect timestamp");
+        assert!(!c.server_disconnected && c.server_disconnect_reason.is_none(),
+            "finish_script_tun_reconnect must clear stale server_disconnected flags");
+        assert!(c.reroute_log.lock().unwrap().contains(&crate::reroute::CONNECTION),
+            "finish_script_tun_reconnect must request reroute::CONNECTION so apps reconnect on the new tunnel");
+
+        // Part B: short-lived (10 s < 60 s) tunnel must NOT reset consecutive kicks,
+        // and reconnect at 1_115_000 must still refresh tunnel_connected_at_ms.
+        c.consecutive_server_disconnects = 2;
+        clock.store(1_110_000, Ordering::SeqCst);
+        engine.shared.begin_script_tun_reconnect(&mut c);
+        assert_eq!(c.consecutive_server_disconnects, 2,
+            "10 s short-lived tunnel must keep consecutive_server_disconnects");
+        clock.store(1_115_000, Ordering::SeqCst);
+        engine.shared.finish_script_tun_reconnect(&mut c);
+        assert_eq!(c.tunnel_connected_at_ms, Some(1_115_000));
+        c.child = None;
+    }
+    engine.stop(false, false);
+}

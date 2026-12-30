@@ -785,6 +785,8 @@ struct Core {
     physical_local_ip: Option<std::net::Ipv4Addr>,
     addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget,
     stale_route_failures: u8,
+    #[cfg(test)]
+    pub(super) reroute_log: Arc<Mutex<Vec<&'static str>>>,
     local_dns: Vec<String>,
     routed_networks: HashSet<String>,
     network_routes_error: Option<String>,
@@ -980,6 +982,8 @@ impl Engine {
                 physical_local_ip: None,
                 addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget::default(),
                 stale_route_failures: 0,
+                #[cfg(test)]
+                reroute_log: Arc::new(Mutex::new(Vec::new())),
                 local_dns: Vec::new(),
                 routed_networks: HashSet::new(),
                 network_routes_error: None,
