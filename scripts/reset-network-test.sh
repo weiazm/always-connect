@@ -497,6 +497,7 @@ pfctl() { :; }
 run() { "$@"; }
 
 source "$WORK/stop.sh"
+PLIST="$WORK/daemon.plist"
 # Simulate Step 2 clearing PF & guard.json, and panel 2s MachServices poll during cleanup.
 rm -f "$SUPPORT/guard.json"
 clear_our_anchor
