@@ -676,7 +676,12 @@ struct SessionHarness {
             let journal = TestSeam.supportDir!.appendingPathComponent("route-ledger")
             let journalled = { ((try? String(contentsOf: journal, encoding: .utf8)) ?? "").split(separator: "\n") }
             check(connect(session) == true, "own connection accepted")
-            check(waitFor(10) { journalled().contains("172.31.240.0/20 192.0.2.1") },
+            check(waitFor(10) {
+                journalled().contains { line in
+                    let cols = line.split(separator: " ")
+                    return cols.count >= 2 && cols[0] == "172.31.240.0/20" && cols[1] == "192.0.2.1"
+                }
+            },
                   "the gateway's private exclude routed via the physical router (\(journalled()))")
             check(waitFor(5) { lastRules().contains("172.31.240.0/20") }, "and let through pf")
             check(disconnect(session), "disconnect replied")

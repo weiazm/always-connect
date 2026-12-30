@@ -828,6 +828,10 @@ def _handle_openconnect(root: Path, args: list[str], fake_success: bool, rule: d
 
     fake_challenge = os.environ.get("FAKE_CHALLENGE", "")
     if fake_challenge:
+        if using_cookie == "1":
+            sys.stderr.write("Cookie was rejected by server; exiting.\n")
+            sys.stderr.flush()
+            return 2
         sys.stdout.write(
             f'> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>{cred}</password></auth></config-auth>\n'
             "Got HTTP response: HTTP/1.1 200 OK\n"

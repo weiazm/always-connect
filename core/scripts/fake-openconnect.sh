@@ -29,6 +29,10 @@ if [ "$using_cookie" = "1" ] && [ -n "${FAKE_REJECT_COOKIE_FILE:-}" ] && [ -f "$
   exit 1
 fi
 if [ -n "${FAKE_CHALLENGE:-}" ]; then
+  if [ "$using_cookie" = "1" ]; then
+    echo "Cookie was rejected by server; exiting." >&2
+    exit 2
+  fi
   printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$credential"
   printf 'Got HTTP response: HTTP/1.1 200 OK\n'
   printf '< <?xml version="1.0" encoding="UTF-8"?><config-auth client="vpn" type="auth-request" aggregate-auth-version="2"><auth id="challenge"><message id="2" param1="Open token app -&#x3E; enter 6-digit code.">%%s</message><form><input type="password" name="answer" label="Response:"></input></form></auth></config-auth>\n'
