@@ -227,7 +227,7 @@ def case_mig_06(scratch)
       vm_egress_set_rules(rule)
       cli('egress', 'set', 'on') unless vm_egress_status['on'] == true
       wait_until(20, 'Exit protection did not activate on v0.7.33') { vm_egress_status['active'] == true }
-      before_logins = own_tun_events(directory, 'login').size
+      before_logins = own_tun_events(directory, 'login-complete').size
       before_connects = own_tun_events(directory, 'connected').size
       relay_log = File.expand_path('~/Library/Logs/AlwaysConnect/relay.log')
       relay_offset = File.file?(relay_log) ? File.size(relay_log) : 0
@@ -273,7 +273,7 @@ def case_mig_06(scratch)
       sampler&.join(5)
 
       after = cli_json('status')
-      after_logins = own_tun_events(directory, 'login').size
+      after_logins = own_tun_events(directory, 'login-complete').size
       logins_delta = after_logins - before_logins
       steps = File.file?(relay_log) ? File.open(relay_log, 'rb') { |f| f.seek(relay_offset); f.read.to_s.force_encoding('UTF-8').scrub } : ''
       asked = steps.scan('login: asking the service to start the engine').size

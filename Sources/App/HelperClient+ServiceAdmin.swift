@@ -107,7 +107,9 @@ extension HelperClient {
         ask({ proxy, done in proxy.getStatus { code, _ in done(code) } }) { [weak self] (code: Int?) in
             guard let self else { return }
             guard code ?? -1 <= State.disconnected.rawValue else {
-                self.finishLaunchConnection(connect)
+                // Service already runs a session: finish launch without triggering a
+                // duplicate auto-connect against an outdated Helper (DESIGN §155).
+                self.finishLaunchConnection(false)
                 return
             }
             let onDone: (Result<Void, Error>) -> Void = { [weak self] result in

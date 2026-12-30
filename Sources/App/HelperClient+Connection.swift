@@ -539,6 +539,7 @@ extension HelperClient {
         guard HelperInstaller.installedHelperMatchesBundle else {
             resetGatewayPreparation()
             loginIntentActive = false
+            if state == .connected && !networkHeld { return false }
             if networkHeld || state != .disconnected {
                 loginProtectionNotice = "后台服务版本过旧，无法恢复连接。网络仍处拦截，请先更新后台服务，或恢复直连。"
             } else {

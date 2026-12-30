@@ -226,6 +226,19 @@ struct Round2AppFixesHarness {
                   "MIG-07: matching Helper in .reconnecting still resumes orphaned cert-relay session")
         }
 
+        // 8. MIG-05: updateHelperAtLaunch when outdated Helper already has an active session (code > 0)
+        // must pass `false` to finishLaunchConnection so auto_connect_on_launch does NOT fire a
+        // redundant startStoredConnection and stamp a false hold error onto a live connected tunnel.
+        do {
+            let c = resetEnv()
+            HelperInstaller.installedHelperOutdated = true
+            c.updateHelperAtLaunch(thenConnect: true)
+            check(c.proxy.statusReplies.count == 1, "MIG-05: updateHelperAtLaunch queries Helper getStatus")
+            c.proxy.statusReplies[0]((HelperClient.State.connected.rawValue, ""))
+            check(c.finishLaunchConnectArgs == [false],
+                  "MIG-05: active outdated Helper suppresses launch auto-connect (args=\(c.finishLaunchConnectArgs))")
+        }
+
         if failures == 0 {
             print("ALL PASS (round2-app-fixes)")
         } else {

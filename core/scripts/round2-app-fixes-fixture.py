@@ -27,6 +27,7 @@ client_members = [
     declaration(client_src, 'private func restartSession(at target: String)'),
     declaration(client_src, 'func pushDropProtection(completion: (() -> Void)? = nil)'),
     declaration(client_src, 'func resumeOwnSessionIfOrphaned(stateCode: Int)'),
+    declaration(client_src, 'func updateHelperAtLaunch(thenConnect connect: Bool)'),
     declaration(client_src, 'func syncProxyOnly()'),
     declaration(client_src, 'private func sendEgressDetailed(', optional=True),
     declaration(client_src, 'func sendEgress(_ config: EgressProtection,'),
@@ -72,6 +73,7 @@ enum ProfileStore {
 enum HelperInstaller {
     static var installedHelperOutdated = false
     static var installedHelperMatchesBundle: Bool { !installedHelperOutdated }
+    static let updatePrompt = "update"
 }
 
 final class Sessions {
@@ -146,6 +148,21 @@ final class HelperClient {
     var refreshHeldCount = 0
     var pushDirectDomainsCount = 0
     var updateEgressMonitoringCount = 0
+    var finishLaunchConnectArgs: [Bool] = []
+    var helperUpdateWaiting = false
+    var helperUpdatePending = false
+    struct HelperUpdateCoordinatorStub {
+        enum Decision { case joinedInFlight, startNow(UInt64), deferWait(UInt64) }
+        var isWaiting = false
+        var isPending = false
+        func request(snapshot: Int, completion: @escaping (Result<Void, Error>) -> Void) -> Decision { .startNow(1) }
+    }
+    let helperUpdateCoordinator = HelperUpdateCoordinatorStub()
+    var helperUpdateSnapshot: Int { 0 }
+    func finishLaunchConnection(_ connect: Bool) { finishLaunchConnectArgs.append(connect) }
+    func waitUntilServiceAnswers(deadline: Date, completion: @escaping (Bool) -> Void) { completion(true) }
+    func performHelperInstall(generation: UInt64, prompt: String) {}
+    func whenSettled(generation: UInt64, tries: Int) {}
     var nextAskTimesOut = false
     var nextEgressRPCTimesOut = false
     var saveEgressOverride: ((EgressProtection, EgressProtection?, @escaping (Bool) -> Void) -> Void)?
