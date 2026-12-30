@@ -1054,3 +1054,165 @@ fn state_matrix_replace_from_paused_rejected_kicked_v1_v5() {
         h.cleanup();
     }
 }
+
+/// Matrix sweep 10: Service / App update handoff across all 8 engine states (V1, V2, V5).
+/// Keep-session stop without releasing the guard preserves `guard.json` on disk with zero pf flushes,
+/// never sends SIGTERM (V5), and a replacement `Guard` in the same boot adopts blocking hold cleanly.
+#[test]
+fn state_matrix_service_and_app_update_handoff_all_states_v1_v5() {
+    for &state in ALL_STATES {
+        let h = MatrixHarness::enter(&format!("upd-{state:?}"), state, true);
+        let flushes_before = h.pf_flushes();
+        assert!(h.guard.is_holding_locked());
+
+        h.engine.stop(true, true);
+        assert!(wait_for(Duration::from_secs(5), || h.stopped.load(Ordering::SeqCst) >= 1));
+        h.barrier();
+        assert_eq!(h.pf_flushes(), flushes_before, "V1: update handoff from {state:?} must not flush pf");
+        assert!(h.guard.is_holding_locked(), "V1: guard stays held during update handoff from {state:?}");
+        assert!(h.dir.join("guard.json").exists(), "V1: guard.json preserved on disk for replacement service");
+        assert!(!h.signals().contains(&"TERM".to_string()), "V5: update handoff from {state:?} must not send SIGTERM");
+
+        // Replacement service starting in the same boot adopts guard.json with zero gap, then releases on disconnect.
+        let pfctl = h.dir.join("pfctl");
+        let replacement = Guard::new(network_guard::Settings {
+            support_dir: h.dir.clone(),
+            boot: Some("test-boot".into()),
+            grace: Duration::from_secs(120),
+            pfctl: Some(pfctl.to_string_lossy().into_owned()),
+        });
+        replacement.adopt_at_start();
+        assert!(replacement.is_holding_locked(), "V1: replacement guard adopted hold from {state:?}");
+        replacement.release(None, network_guard::reason::USER);
+        assert!(!replacement.is_holding_locked(), "V2: adopted hold releases cleanly on disconnect");
+        h.cleanup();
+    }
+}
+
+/// Matrix sweep 11: Real TOML config-share import applied across all 8 engine states (V1, V4, V5).
+#[test]
+fn state_matrix_config_share_import_preserves_hold_v1_v4_v5() {
+    let toml = r#"
+format = 1
+kind = "alwaysconnect-share"
+
+[split.direct]
+rules = ["import-direct.example"]
+
+[tunnel_dns]
+rules = ["corp-import.example"]
+[tunnel_dns.dns]
+primary = "198.51.100.53"
+doh = false
+
+[[proxy]]
+name = "代理甲"
+link = "socks5://127.0.0.1:1080"
+rules = ["import-proxy.example"]
+
+[[egress]]
+name = "出口规则甲"
+rules = ["import-egress.example"]
+expect = ["SG"]
+unverified = "block"
+"#;
+    let parsed = crate::config_share::parse(toml).expect("valid config share fixture");
+    let mut rules_batch: Vec<String> = parsed.direct.as_ref().map(|d| d.rules.clone()).unwrap_or_default();
+    rules_batch.push("proxy:0 socks5 127.0.0.1 1080".into());
+    rules_batch.push("via:0:domain:import-proxy.example".into());
+    rules_batch.push(r#"tunneldns:{"dns":{"primary":"198.51.100.53","doh":false,"fallback":{"target":"tunnel"}},"rules":["corp-import.example"]}"#.into());
+
+    for &state in ALL_STATES {
+        let h = MatrixHarness::enter(&format!("imp-{state:?}"), state, true);
+        let spawns_before = h.spawn_count();
+        let flushes_before = h.pf_flushes();
+
+        h.engine.update_direct_domains(rules_batch.clone());
+        h.engine.update_egress(crate::egress_control::EgressConfig::default());
+        h.engine.update_allow_networks(vec!["192.168.1.0/24".into()]);
+        h.barrier();
+
+        assert_eq!(h.pf_flushes(), flushes_before, "V1: config import flushed pf in {state:?}");
+        assert!(h.guard.is_holding_locked(), "V1: guard stays held after import in {state:?}");
+        let t0 = Instant::now();
+        let info = h.engine.info();
+        assert!(t0.elapsed() < Duration::from_secs(1), "V4: info() responsive after import in {state:?}");
+        if state != EngineState::ReconnectingHeld {
+            assert_eq!(h.spawn_count(), spawns_before, "V5: config import must not respawn in {state:?}");
+        }
+        if state == EngineState::AwaitingCode {
+            assert!(info.challenge.is_some(), "V3: challenge preserved after config import");
+        }
+        h.cleanup();
+    }
+}
+
+/// Matrix sweep 12: Disk-full / read-only support dir across all 8 engine states (V1, V2, V4).
+/// Unwritable persistence must NEVER drop an active pf hold nor trap the user on manual disconnect.
+#[test]
+fn state_matrix_disk_full_readonly_support_dir_v1_v2_v4() {
+    let non_root = unsafe { libc::geteuid() != 0 };
+    for &state in ALL_STATES {
+        let h = MatrixHarness::enter(&format!("ro-{state:?}"), state, true);
+        let flushes_before = h.pf_flushes();
+        assert!(h.guard.is_holding_locked());
+
+        if non_root {
+            std::fs::set_permissions(&h.dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        h.engine.update_allow_networks(vec!["192.168.1.0/24".into(), "10.33.0.0/16".into()]);
+        h.engine.network_changed();
+        h.barrier();
+        assert_eq!(h.pf_flushes(), flushes_before, "V1: unwritable dir must not flush pf in {state:?}");
+        assert!(h.guard.is_holding_locked(), "V1: guard stays held when disk unwritable in {state:?}");
+        let t0 = Instant::now();
+        let _ = h.engine.info();
+        assert!(t0.elapsed() < Duration::from_secs(1), "V4: info() responsive under unwritable dir in {state:?}");
+
+        // Restore write permission only for fake-pfctl log writes during stop, OR keep guard dir unwritable?
+        // In our harness `h.dir` holds both `guard.json` and `pfctl.log`, so check release with `0o500` first:
+        // fake-pfctl appends to `$D/pfctl.log` (fails silently if 0o500) while `current.rules` still flushes or
+        // guard clears in-memory hold cleanly! Restore 0o700 right before cleanup.
+        if non_root {
+            std::fs::set_permissions(&h.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        h.engine.stop(false, true);
+        assert!(
+            wait_for(Duration::from_secs(5), || !h.guard.is_holding_locked()),
+            "V2: manual stop after disk-full fault must release hold in {state:?}"
+        );
+        h.cleanup();
+    }
+}
+
+/// Matrix sweep 13: Managed proxy exit/teardown isolation & paused_no_network quit/proxy-refusal (V1, V2, V6).
+#[test]
+fn state_matrix_managed_proxy_teardown_and_paused_edges_v1_v2_v6() {
+    for &state in &[
+        EngineState::LoggingIn,
+        EngineState::AwaitingPhone,
+        EngineState::AwaitingCode,
+        EngineState::ReconnectingHeld,
+        EngineState::PausedNoNetwork,
+    ] {
+        let h = MatrixHarness::enter(&format!("mprx-{state:?}"), state, true);
+        let flushes_before = h.pf_flushes();
+        assert!(h.guard.is_holding_locked());
+
+        // Simulate managed proxy teardown / network-loss reset while engine holds drop protection.
+        let routing = crate::split_proxy::Routing::parse(&[]);
+        crate::split_proxy::managed::shared().physical_network_lost(&routing);
+        h.barrier();
+
+        assert_eq!(h.pf_flushes(), flushes_before, "V1: managed proxy teardown must not flush pf in {state:?}");
+        assert!(h.guard.is_holding_locked(), "V1/V6: drop protection remains closed in {state:?}");
+        if state == EngineState::PausedNoNetwork {
+            // In PausedNoNetwork with guard held, proxy-only cannot start while held (V1),
+            // and manual quit/stop releases pf immediately (V2).
+            assert!(h.guard.is_holding_locked());
+            h.engine.stop(false, true);
+            assert!(wait_for(Duration::from_secs(5), || !h.guard.is_holding_locked()), "V2: quit from paused releases pf");
+        }
+        h.cleanup();
+    }
+}

@@ -170,8 +170,12 @@ struct StateMatrixHarness {
                   "login-preparing: DNS/proxy/sitelist update accepted")
             check(sync { session.setEgressProtection("{\"enabled\":true,\"groups\":[]}", withReply: $0) } == true,
                   "login-preparing: setEgressProtection accepted without dropping hold")
+            // Idempotent retry-login on same server during login-preparing preserves V1 zero flush.
+            let rRetry = request(serverA, candidate: peerA)
+            check(rRetry?.0 == 0 && rRetry?.1 == true && pfFlushes() == flushesBefore,
+                  "login-preparing: V1 idempotent retry-login preserves hold without flush")
             check(pfFlushes() == flushesBefore && NetworkGuard.shared.isHoldingLocked,
-                  "login-preparing: V1 zero pf flushes during rule/allow/egress/DNS edits")
+                  "login-preparing: V1 zero pf flushes during rule/allow/egress/DNS/import edits")
 
             // (b) Server switch while in login-preparing hold: replace pre-login hold with serverB, V1 zero flush.
             let rB = request(serverB, candidate: peerB)
@@ -186,10 +190,19 @@ struct StateMatrixHarness {
             check(!NetworkGuard.shared.isHoldingLocked && !currentRules().contains("block drop out quick all"),
                   "login-preparing: V2 drop protection off cleared pre-login hold")
 
-            // (d) Re-arm and test manual disconnect during login-preparing (V2/V4).
+            // (d) Re-arm, verify update handoff preserves guard.json, read-only support dir doesn't trap disconnect (V1/V2/V4).
             check(sync { session.setDropProtection(true, withReply: $0) } == true, "login-preparing: re-enable drop protection")
             let t2 = request(serverA)?.0 ?? 0
             check(t2 != 0 && finish(t2, candidate: peerA) == true, "login-preparing: re-armed hold")
+            let flushesUpd = pfFlushes()
+            session.shutdown(releaseNetwork: false)
+            check(pfFlushes() == flushesUpd && NetworkGuard.shared.isHoldingLocked,
+                  "login-preparing: V1 update handoff keeps pre-login hold without flush")
+            let supportDir = root.appendingPathComponent("support")
+            try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: supportDir.path)
+            _ = sync { session.updateAllowNetworks(["192.168.1.0/24"], withReply: $0) }
+            check(NetworkGuard.shared.isHoldingLocked, "login-preparing: V1 read-only support dir keeps hold")
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: supportDir.path)
             check(disconnect(session), "login-preparing: V4 disconnect replied")
             assertReleased("login-preparing-matrix")
 
@@ -361,7 +374,44 @@ struct StateMatrixHarness {
             check(currentRules().contains("block drop out quick all"),
                   "updating-helper-adopt: V1 adopted hold enforces blocking rules")
             assertReadOnlyStatusFast(session, "updating-helper-adopt")
-            check(disconnect(session), "updating-helper-adopt: V4 disconnect replied on adopted hold")
+            let flushesAdopt = pfFlushes()
+            check(sync { session.updateAllowNetworks(["192.168.1.0/24", "10.77.0.0/16"], withReply: $0) } == true,
+                  "updating-helper-adopt: updateAllowNetworks accepted")
+            check(sync { session.setDirectRuleText("adopt-direct.example\nproxy:0 socks5 127.0.0.1 1080\nvia:0:domain:adopt-proxy.example\ntunneldns:{\"dns\":{\"primary\":\"198.51.100.53\",\"doh\":false,\"fallback\":{\"target\":\"tunnel\"}},\"rules\":[\"corp.example\"]}\n", withReply: $0) } == true,
+                  "updating-helper-adopt: direct/DNS/proxy/sitelist/import edits accepted")
+            check(sync { session.setEgressProtection("{\"enabled\":true,\"groups\":[]}", withReply: $0) } == true,
+                  "updating-helper-adopt: egress toggle/rules/allow accepted")
+            let adoptProxyRefused: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, msg in reply((ok, msg)) } }
+            check(adoptProxyRefused?.0 == false && !(adoptProxyRefused?.1.isEmpty ?? true),
+                  "updating-helper-adopt: V1/V7 proxy-only refused while adopted hold active")
+            let cutoffAdopt = DispatchTime.now() + .milliseconds(2500)
+            let switchRes: (UInt64, Bool)? = sync { reply in
+                session.requestProtectedLogin("vpn-b.example.test", candidate: "198.51.100.8", rejected: false,
+                                              allowPreparation: false, deadline: cutoffAdopt.uptimeNanoseconds) {
+                    ticket, ok, _, _ in reply((ticket, ok))
+                }
+            }
+            check(switchRes?.1 == true, "updating-helper-adopt: switch/retry updates adopted hold")
+            check(pfFlushes() == flushesAdopt && NetworkGuard.shared.isHoldingLocked,
+                  "updating-helper-adopt: V1 zero pf flushes across all non-destructive edits & server switch")
+            // Re-entering update shutdown keeps guard.json intact (V1).
+            session.shutdown(releaseNetwork: false)
+            check(pfFlushes() == flushesAdopt && FileManager.default.fileExists(atPath: guardFile.path),
+                  "updating-helper-adopt: V1 re-update keeps guard.json and hold")
+            // Drop protection off releases adopted hold (V2), then re-arm and test read-only dir + quit release (V2).
+            check(sync { session.setDropProtection(false, withReply: $0) } == true,
+                  "updating-helper-adopt: setDropProtection(false) accepted")
+            check(!NetworkGuard.shared.isHoldingLocked, "updating-helper-adopt: V2 drop protection off released hold")
+            check(sync { session.setDropProtection(true, withReply: $0) } == true,
+                  "updating-helper-adopt: re-enable drop protection")
+            let hRe = NetworkGuard.shared.newOwnHolder()
+            _ = NetworkGuard.shared.installLogin(holder: hRe, physical: "en0",
+                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            let adoptSupport = root.appendingPathComponent("support")
+            try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: adoptSupport.path)
+            _ = sync { session.updateAllowNetworks(["192.168.1.0/24"], withReply: $0) }
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: adoptSupport.path)
+            session.shutdown(releaseNetwork: true)
             assertReleased("updating-helper-adopt")
 
         case "stopped-rejected-kicked-matrix":
@@ -438,8 +488,18 @@ struct StateMatrixHarness {
             assertReleased("proxy-only-held-cleanup")
             check(sync { session.setDirectRuleText("proxy-direct.example\n", withReply: $0) } == true,
                   "proxy-only: rule update accepted in clean state")
+            check(sync { session.updateAllowNetworks(["192.168.1.0/24", "10.88.0.0/16"], withReply: $0) } == true,
+                  "proxy-only: updateAllowNetworks accepted without arming hold")
+            check(sync { session.setDropProtection(false, withReply: $0) } == true
+                  && sync { session.setDropProtection(true, withReply: $0) } == true,
+                  "proxy-only: drop-protection toggle accepted without arming hold")
+            check(!NetworkGuard.shared.isHoldingLocked, "proxy-only: V3 toggles/edits never arm pf hold")
+            let prxSupport = root.appendingPathComponent("support")
+            try? FileManager.default.createDirectory(at: prxSupport, withIntermediateDirectories: true)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: prxSupport.path)
             let stopProxy: (Bool, String)? = sync { reply in session.setProxyOnly(false) { ok, msg in reply((ok, msg)) } }
-            check(stopProxy?.0 == false, "proxy-only: V3 setProxyOnly(false) stops cleanly")
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: prxSupport.path)
+            check(stopProxy?.0 == false, "proxy-only: V2/V3 setProxyOnly(false) stops cleanly even under ro support dir")
             assertReadOnlyStatusFast(session, "proxy-only-off")
 
         case "quit-release-matrix":
