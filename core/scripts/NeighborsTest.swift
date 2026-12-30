@@ -1,6 +1,7 @@
 // Other-VPN notices (DESIGN.md §27.2), compiled with
 // Sources/App/NetworkNeighbors.swift by scripts/neighbors-test.sh.
 import Foundation
+import SystemConfiguration
 
 @main
 struct NeighborsTest {
@@ -42,6 +43,35 @@ struct NeighborsTest {
             check("a dead system proxy is a warning (\(apps.count) clients)",
                   dead?.level == .warning && dead?.text.contains("127.0.0.1:7890") == true)
         }
+
+        // PAC auto-configuration script (DESIGN §148, ENV-06).
+        let livePac = NetworkNeighbors.systemProxy(from: [
+            kSCPropNetProxiesProxyAutoConfigEnable as String: 1,
+            kSCPropNetProxiesProxyAutoConfigURLString as String: "http://127.0.0.1:18080/proxy.pac",
+        ]) { $0 == 18080 }
+        var pacLiveObs = calm; pacLiveObs.systemProxy = livePac
+        check("a live local PAC script is reported as info",
+              livePac == .init(label: "自动配置脚本 127.0.0.1:18080", gone: false) &&
+              NetworkNeighbors.notices(pacLiveObs).first?.level == .info &&
+              NetworkNeighbors.notices(pacLiveObs).first?.text.contains("自动配置脚本") == true)
+
+        let deadPac = NetworkNeighbors.systemProxy(from: [
+            kSCPropNetProxiesProxyAutoConfigEnable as String: 1,
+            kSCPropNetProxiesProxyAutoConfigURLString as String: "http://127.0.0.1:18081/proxy.pac",
+        ]) { _ in false }
+        var pacDeadObs = calm; pacDeadObs.systemProxy = deadPac
+        check("a dead local PAC script is reported as warning",
+              deadPac == .init(label: "自动配置脚本 127.0.0.1:18081", gone: true) &&
+              NetworkNeighbors.notices(pacDeadObs).first?.level == .warning &&
+              NetworkNeighbors.notices(pacDeadObs).first?.text.contains("127.0.0.1:18081") == true)
+
+        let remotePac = NetworkNeighbors.systemProxy(from: [
+            kSCPropNetProxiesProxyAutoConfigEnable as String: 1,
+            kSCPropNetProxiesProxyAutoConfigURLString as String: "https://pac.example/wpad.dat",
+        ]) { _ in false }
+        check("a remote PAC script is reported as active info without probing",
+              remotePac == .init(label: "自动配置脚本", gone: false))
+
         print("neighbors FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }
