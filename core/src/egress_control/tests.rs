@@ -1029,3 +1029,56 @@ fn reconcile_proxies_discards_stale_inflight_proxy_probe_via_path_epoch() {
     release_tx.send(()).unwrap();
     assert_eq!(handle.join().unwrap(), Some(RelayVerdict::Block));
 }
+
+#[test]
+fn relay_check_connection_handles_empty_host_invalid_host_missing_opener_and_coalescing() {
+    let mut config = cfg();
+    config.groups[0].sites.push("198.51.100.0/24".into());
+    config.groups[0].unverified = Unverified::Block;
+
+    let remote = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote_addr = remote.local_addr().unwrap();
+    std::thread::spawn(move || for _ in remote.incoming() {});
+    let opener: RelayOpener = Arc::new(move |_path, _host, peer_ip| {
+        Ok((std::net::TcpStream::connect(remote_addr).map_err(|e| e.to_string())?, Vec::new(), peer_ip))
+    });
+
+    let probes = Arc::new(Mutex::new(0usize));
+    let probes_h = probes.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let hook: ProbeHook = Arc::new(move |req, peer| {
+        *probes_h.lock().unwrap() += 1;
+        let _ = started_tx.send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+        *peer = req.connect_ip;
+        Some(b"HTTP/1.1 200 OK\r\n\r\nip=198.51.100.9\nloc=ZZ\n".to_vec())
+    });
+
+    let ctl = Controller::in_process(config, hook).unwrap();
+    let relay = ctl.relay_gate();
+    let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9));
+
+    // 1. Empty host matching IP rule fails closed under Unverified::Block.
+    assert_eq!(relay.check_connection("", &[ip], EgressPath::Proxy(0), None), Some(RelayVerdict::Block));
+
+    // 2. Invalid hostname matching IP rule fails closed immediately.
+    assert_eq!(relay.check_connection("bad host!", &[ip], EgressPath::Proxy(0), None), Some(RelayVerdict::Block));
+
+    // 3. Valid host with no relay opener installed fails closed immediately.
+    assert_eq!(relay.check_connection("a.example", &[ip], EgressPath::Proxy(0), None), Some(RelayVerdict::Block));
+
+    // 4. Two concurrent connections to the same host+path coalesce onto one probe.
+    relay.set_relay_opener(Some(opener));
+    let r1 = relay.clone();
+    let r2 = relay.clone();
+    let h1 = std::thread::spawn(move || r1.check_connection("a.example", &[ip], EgressPath::Proxy(0), None));
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let h2 = std::thread::spawn(move || r2.check_connection("a.example", &[ip], EgressPath::Proxy(0), None));
+    std::thread::sleep(Duration::from_millis(50));
+    release_tx.send(()).unwrap();
+    assert_eq!(h1.join().unwrap(), Some(RelayVerdict::Allow));
+    assert_eq!(h2.join().unwrap(), Some(RelayVerdict::Allow));
+    assert_eq!(*probes.lock().unwrap(), 1, "concurrent relay checks for same target must coalesce");
+}
