@@ -374,7 +374,7 @@ mac_proof = "I17"
 [[feature]]
 id = "network-recovery"
 title = "一键恢复网络"
-design = ["25", "30", "30.3", "35", "89.2", "89.9", "94.3", "140.3"]
+design = ["25", "30", "30.3", "35", "89.2", "89.9", "94.3", "140.3", "145.4"]
 settings = "none: 恢复是一次性操作，面板与独立恢复工具提供入口"
 panel = "恢复网络按钮"
 panel_status = ["networkHeld"]
@@ -383,7 +383,7 @@ diagnostics_bundle = ["connection", "split"]
 share = "none: 恢复是针对当前网络状态的一次性操作"
 uninstall = "卸载清除桌面快捷方式，停止测试兜底任务并删除其私有脚本和截止记录"
 cli = ["recover"]
-tests = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh", "scripts/network-fallback-test.sh", "core/src/network_fallback.rs", "scripts/uninstall-test.sh", "scripts/vm-tests/host.py"]
+tests = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh", "scripts/network-fallback-test.sh", "core/src/network_fallback.rs", "scripts/uninstall-test.sh", "scripts/emergency-fault-test.py", "scripts/vm-tests/host.py"]
 mac_proof = "L58"
 
 [[feature]]

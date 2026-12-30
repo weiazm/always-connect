@@ -141,6 +141,12 @@ def classify_op(tool: str, args: list[str], stdin_text: str = "") -> str:
         if len(args) >= 2 and args[0] == "routes":
             return f"routes_{args[1]}"
         return "other"
+    if tool == "launchctl":
+        return args[0] if args else "other"
+    if tool == "ipconfig":
+        return args[0] if args else "other"
+    if tool in ("dscacheutil", "killall", "pkill", "pgrep", "curl", "osascript", "plutil"):
+        return args[0].lstrip("-") if args else "run"
     return "other"
 
 
@@ -613,9 +619,25 @@ def _handle_scutil(root: Path, args: list[str], stdin_text: str, fake_success: b
         cur: dict[str, Any] = {}
         for raw in stdin_text.splitlines():
             line = raw.strip()
-            if not line or line in ("open", "close"):
+            if not line or line in ("open", "close", "quit"):
                 continue
-            if line == "d.init":
+            if line.startswith("list "):
+                pat = line[5:].strip()
+                rx = re.compile(pat)
+                idx = 0
+                for k in sorted(keys.keys()):
+                    if rx.search(k):
+                        sys.stdout.write(f"  subKey [{idx}] = {k}\n")
+                        idx += 1
+            elif line.startswith("show "):
+                target = line[5:].strip()
+                val = keys.get(target)
+                if val:
+                    sys.stdout.write("<dictionary> {\n")
+                    for fk, fv in val.items():
+                        sys.stdout.write(f"  {fk} : {fv}\n")
+                    sys.stdout.write("}\n")
+            elif line == "d.init":
                 cur = {}
             elif line.startswith("get "):
                 target = line[4:].strip()
@@ -659,6 +681,9 @@ def _handle_ifconfig(root: Path, args: list[str], fake_success: bool) -> int:
         if not args:
             for name, info in sorted(ifaces.items()):
                 sys.stdout.write(f"{name}: flags=8051<UP,RUNNING> mtu {info.get('mtu', 1500)}\n\tinet {info.get('ip', '0.0.0.0')}\n")
+            return 0
+        if args == ["-l"]:
+            sys.stdout.write(" ".join(sorted(ifaces.keys())) + "\n")
             return 0
         iface = args[0]
         rest = args[1:]
@@ -801,6 +826,35 @@ def _handle_openconnect(root: Path, args: list[str], fake_success: bool, rule: d
         time.sleep(float(rule.get("delay_sec", 30.0)))
         return 1
 
+    fake_challenge = os.environ.get("FAKE_CHALLENGE", "")
+    if fake_challenge:
+        sys.stdout.write(
+            f'> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>{cred}</password></auth></config-auth>\n'
+            "Got HTTP response: HTTP/1.1 200 OK\n"
+            '< <?xml version="1.0" encoding="UTF-8"?><config-auth client="vpn" type="auth-request" aggregate-auth-version="2">'
+            '<auth id="challenge"><message id="2" param1="Open token app -&#x3E; enter 6-digit code.">%s</message>'
+            '<form><input type="password" name="answer" label="Response:"></input></form></auth></config-auth>\n'
+        )
+        sys.stdout.flush()
+        sys.stderr.write("Response:")
+        sys.stderr.flush()
+        ans_line = sys.stdin.readline()
+        if not ans_line:
+            sys.stderr.write("\nfgets (stdin): Inappropriate ioctl for device\n")
+            return 1
+        answer = ans_line.rstrip("\r\n")
+        sys.stdout.write(
+            f'> <config-auth client="vpn" type="auth-reply"><auth><password>{answer}</password></auth></config-auth>\n'
+            "Got HTTP response: HTTP/1.1 200 OK\n"
+        )
+        if answer != fake_challenge:
+            sys.stdout.write('< <config-auth client="vpn" type="auth-request" aggregate-auth-version="2"><auth id="main"><error>Login failed.</error></auth></config-auth>\n')
+            sys.stdout.flush()
+            sys.stderr.write("Login failed.\n")
+            return 1
+        sys.stdout.write('< <config-auth client="vpn" type="complete" aggregate-auth-version="2"></config-auth>\n')
+        sys.stdout.flush()
+
     delay = float(os.environ.get("FAKE_CONNECT_DELAY", "0") or 0)
     if delay > 0:
         time.sleep(delay)
@@ -847,6 +901,19 @@ def _handle_openconnect(root: Path, args: list[str], fake_success: bool, rule: d
     up_seconds = float(os.environ.get("FAKE_UP_SECONDS", "1") or 1)
     try:
         time.sleep(up_seconds)
+        if os.environ.get("FAKE_INTERNAL_RECONNECT"):
+            cause = os.environ.get("FAKE_RECONNECT_CAUSE", "")
+            if cause:
+                sys.stderr.write(f"{cause}\n{cause}\n")
+                sys.stderr.flush()
+            if script:
+                env["reason"] = "attempt-reconnect"
+                subprocess.run(["/bin/sh", "-c", script], env=env)
+                time.sleep(0.25)
+                env["reason"] = "reconnect"
+                subprocess.run(["/bin/sh", "-c", script], env=env)
+                post = float(os.environ.get("FAKE_POST_RECONNECT_SECONDS", "0.35") or 0.35)
+                time.sleep(post)
     except SystemExit as exc:
         return int(exc.code or 0)
 
@@ -911,6 +978,37 @@ def _handle_managed_proxy(root: Path, args: list[str], stdin_text: str, fake_suc
     return 0
 
 
+def _handle_emergency_tool(root: Path, tool: str, args: list[str], fake_success: bool) -> int:
+    _append_line(root / f"{tool}.log", " ".join(args))
+    if fake_success:
+        return 0
+    if tool == "ipconfig":
+        if len(args) >= 3 and args[0] == "getoption" and args[2] == "router":
+            sys.stdout.write("192.0.2.1\n")
+        return 0
+    if tool == "pgrep":
+        # No stray processes running in sandboxed emergency tests.
+        return 1
+    if tool == "plutil":
+        # Delegate to real /usr/bin/plutil so JSON/plist reads work in sandbox.
+        res = subprocess.run(["/usr/bin/plutil", *args], text=True, capture_output=True)
+        sys.stdout.write(res.stdout)
+        sys.stderr.write(res.stderr)
+        return res.returncode
+    if tool == "launchctl":
+        # `launchctl print` exits non-zero when the daemon is not loaded.
+        if args and args[0] == "print":
+            return 1
+        return 0
+    if tool == "curl":
+        if "-w" in args:
+            sys.stdout.write("200")
+        return 0
+    if tool in ("dscacheutil", "killall", "pkill", "osascript"):
+        return 0
+    return 2
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         sys.stderr.write("usage: stub_core.py <root> <tool> [args...]\n")
@@ -970,6 +1068,8 @@ def main() -> int:
         rc = _handle_openconnect(root, args, fake_success, rule)
     elif tool == "managed-proxy":
         rc = _handle_managed_proxy(root, args, stdin_text, fake_success, rule)
+    elif tool in ("launchctl", "ipconfig", "dscacheutil", "killall", "pkill", "pgrep", "curl", "osascript", "plutil"):
+        rc = _handle_emergency_tool(root, tool, args, fake_success)
     else:
         sys.stderr.write(f"unknown stub tool: {tool}\n")
         return 2

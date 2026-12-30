@@ -72,11 +72,84 @@ if [ $TESTING = 0 ] && [ $DRY = 0 ] && [ "$(id -u)" != 0 ]; then
 fi
 
 say() { echo "• $*"; }
-# A command that changes the Mac outside our own files.
+CMD_TIMEOUT=${ALWAYSCONNECT_RESET_CMD_TIMEOUT:-4}
+FAILED_STEPS=""
+UNINST_TMP=""
+if [ "$DRY" = 0 ] && [ "$TESTING" = 0 ]; then
+    UNINST_TMP=$(mktemp -d "${TMPDIR:-/private/tmp}/alwaysconnect-uninst.XXXXXX" 2>/dev/null || true)
+    [ -n "$UNINST_TMP" ] && trap 'rm -rf "$UNINST_TMP"' EXIT
+fi
+note_failed() {
+    case "、${FAILED_STEPS}、" in
+        *"、$1、"*) ;;
+        *)
+            if [ -n "$FAILED_STEPS" ]; then
+                FAILED_STEPS="${FAILED_STEPS}、$1"
+            else
+                FAILED_STEPS="$1"
+            fi
+            ;;
+    esac
+}
+run_bounded() {
+    local limit=$1; shift
+    local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+    "$@" </dev/null >/dev/null 2>&1 &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.02
+            fast=$((fast + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 1))
+            continue
+        fi
+        if [ "$waited" -ge "$max_ticks" ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            sleep 0.1
+            kill -KILL "$pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    wait "$pid" 2>/dev/null || rc=$?
+    return "$rc"
+}
+capture_bounded() {
+    local limit=$1 out_file=$2 stdin_file=$3; shift 3
+    local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+    : > "$out_file"
+    if [ -n "$stdin_file" ]; then
+        "$@" < "$stdin_file" > "$out_file" 2>/dev/null &
+    else
+        "$@" </dev/null > "$out_file" 2>/dev/null &
+    fi
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.02
+            fast=$((fast + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 1))
+            continue
+        fi
+        if [ "$waited" -ge "$max_ticks" ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            sleep 0.1
+            kill -KILL "$pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    wait "$pid" 2>/dev/null || rc=$?
+    return "$rc"
+}
+# A command that changes the Mac outside our own files (bounded so a hung
+# system tool never stalls uninstall or skips PF cleanup, §145.4).
 sys() {
     if [ $TESTING = 1 ]; then echo "$*" >> "$R/commands.log"; return 0; fi
     if [ $DRY = 1 ]; then echo "  [dry-run] $*"; return 0; fi
-    "$@" >/dev/null 2>&1
+    run_bounded "$CMD_TIMEOUT" "$@"
 }
 
 # The person whose files and keychain are cleaned: the App passes its
@@ -96,7 +169,7 @@ as_user() {
     if [ $TESTING = 1 ]; then echo "as-user $*" >> "$R/commands.log"; return 0; fi
     if [ $DRY = 1 ]; then echo "  [dry-run] (as $TARGET_USER) $*"; return 0; fi
     [ -n "$TARGET_UID" ] || return 1
-    launchctl asuser "$TARGET_UID" sudo -u "$TARGET_USER" "$@" >/dev/null 2>&1
+    run_bounded "$CMD_TIMEOUT" launchctl asuser "$TARGET_UID" sudo -u "$TARGET_USER" "$@"
 }
 
 # Only ever a path of ours: the name says AlwaysConnect.
@@ -116,8 +189,14 @@ remove_app() {
     local p=${1%/}
     case "$p" in *.app) ;; *) return 0;; esac
     [ -d "$p" ] || return 0
-    local id
-    id=$(plutil -extract CFBundleIdentifier raw -o - "$p/Contents/Info.plist" 2>/dev/null || true)
+    local id=""
+    if [ -n "$UNINST_TMP" ]; then
+        if capture_bounded "$CMD_TIMEOUT" "$UNINST_TMP/plutil.out" "" plutil -extract CFBundleIdentifier raw -o - "$p/Contents/Info.plist"; then
+            id=$(cat "$UNINST_TMP/plutil.out")
+        fi
+    else
+        id=$(plutil -extract CFBundleIdentifier raw -o - "$p/Contents/Info.plist" 2>/dev/null || true)
+    fi
     if [ "$id" != "$BUNDLE_ID" ]; then
         say "keep $p (bundle id ${id:-unknown}, not ours)"
         return 0
@@ -160,11 +239,11 @@ if [ -n "$APP_PID" ]; then
         say "the App did not quit within 60 s: stop it"
         [ $DRY = 1 ] || kill -9 "$APP_PID" 2>/dev/null || true
     fi
-elif [ $TESTING = 0 ] && pgrep -x AlwaysConnect >/dev/null 2>&1; then
+elif [ $TESTING = 0 ] && run_bounded "$CMD_TIMEOUT" pgrep -x AlwaysConnect; then
     say "ask AlwaysConnect to quit (VPN off, direct network)"
     as_user osascript -e "tell application id \"$BUNDLE_ID\" to quit" || true
     if [ $DRY = 0 ]; then
-        for _ in $(seq 1 30); do pgrep -x AlwaysConnect >/dev/null 2>&1 || break; sleep 1; done
+        for _ in $(seq 1 30); do run_bounded "$CMD_TIMEOUT" pgrep -x AlwaysConnect || break; sleep 1; done
     fi
 fi
 
@@ -181,14 +260,21 @@ elif [ -f "$RESET" ]; then
     if [ $DRY = 1 ]; then
         /bin/bash "$RESET" --dry-run --keep-unloaded | sed 's/^/  /'
     else
-        /bin/bash "$RESET" --keep-unloaded | sed 's/^/  /'
-        [ "${PIPESTATUS[0]}" = 0 ] || NET_OK=0
+        reset_rc=0
+        if [ -n "$UNINST_TMP" ]; then
+            capture_bounded 25 "$UNINST_TMP/reset.out" "" /bin/bash "$RESET" --keep-unloaded || reset_rc=$?
+            sed 's/^/  /' "$UNINST_TMP/reset.out" 2>/dev/null || true
+        else
+            /bin/bash "$RESET" --keep-unloaded | sed 's/^/  /'
+            reset_rc=${PIPESTATUS[0]}
+        fi
+        [ "$reset_rc" = 0 ] || { NET_OK=0; note_failed "网络恢复脚本"; }
     fi
 else
     say "reset-network.sh not found: clean up our pf and proxy DNS state"
-    sys pfctl -a "$ANCHOR" -F all
-    sys pfctl -a com.apple/301.AlwaysConnectProxy -F nat
-    sys pfctl -a com.apple/301.AlwaysConnectProxy -F rules
+    sys pfctl -a "$ANCHOR" -F all || sys pfctl -a "$ANCHOR" -F rules || { NET_OK=0; note_failed "清空防火墙规则"; }
+    sys pfctl -a com.apple/301.AlwaysConnectProxy -F nat || note_failed "清空旧代理 NAT 规则"
+    sys pfctl -a com.apple/301.AlwaysConnectProxy -F rules || note_failed "清空旧代理过滤规则"
     for TOKEN_FILE in "$R/Library/Application Support/AlwaysConnect/proxy-pf-token" \
                       "$R/Library/Application Support/AlwaysConnect/pf-release-token"; do
         if [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ]; then
@@ -196,17 +282,60 @@ else
             IFS= read -r PF_TOK < "$TOKEN_FILE" || true
             case "$PF_TOK" in
                 ''|*[!0-9]*) ;;
-                *) sys pfctl -X "$PF_TOK" || NET_OK=0 ;;
+                *) sys pfctl -X "$PF_TOK" || { NET_OK=0; note_failed "归还防火墙引用"; } ;;
             esac
         fi
     done
     # The proxy-only DNS entry (DESIGN.md §69.20).
     if [ $TESTING = 1 ] || [ $DRY = 1 ]; then sys scutil remove State:/Network/Service/AlwaysConnect-Proxy/DNS
-    else printf 'open\nremove State:/Network/Service/AlwaysConnect-Proxy/DNS\nclose\n' | scutil >/dev/null 2>&1; fi
+    elif [ -n "$UNINST_TMP" ]; then
+        printf 'open\nremove State:/Network/Service/AlwaysConnect-Proxy/DNS\nclose\n' > "$UNINST_TMP/sc.in"
+        capture_bounded "$CMD_TIMEOUT" "$UNINST_TMP/sc.out" "$UNINST_TMP/sc.in" scutil || note_failed "删除代理 DNS 项"
+    else
+        printf 'open\nremove State:/Network/Service/AlwaysConnect-Proxy/DNS\nclose\n' | scutil >/dev/null 2>&1 || note_failed "删除代理 DNS 项"
+    fi
 fi
-sys launchctl bootout "system/$LABEL"
+
+# Never delete the App or recovery tools while our PF anchor is still blocking
+# (DESIGN §145.4: avoid leaving the user with "App gone, network still blocked").
+PF_CLEAR=1
+if [ $TESTING = 0 ] && [ $DRY = 0 ]; then
+    check_pf_clear() {
+        local out_f="$UNINST_TMP/pf_chk.out" err_f="$UNINST_TMP/pf_chk.err"
+        if capture_bounded "$CMD_TIMEOUT" "$out_f" "" pfctl -a "$ANCHOR" -s rules; then
+            [ ! -s "$out_f" ]
+            return $?
+        fi
+        # Missing/empty anchor on macOS reports "does not exist" / "Invalid argument".
+        pfctl -a "$ANCHOR" -s rules >/dev/null 2>"$err_f" &
+        local p=$! w=0
+        while kill -0 "$p" 2>/dev/null; do
+            [ "$w" -ge $(( CMD_TIMEOUT * 10 )) ] && { kill -KILL "$p" 2>/dev/null || true; return 1; }
+            sleep 0.1; w=$((w + 1))
+        done
+        wait "$p" 2>/dev/null || true
+        case "$(cat "$err_f" 2>/dev/null)" in *"Invalid argument"*|*"does not exist"*) return 0;; esac
+        return 1
+    }
+    if ! check_pf_clear; then
+        sys pfctl -a "$ANCHOR" -F all || sys pfctl -a "$ANCHOR" -F rules || true
+        if ! check_pf_clear; then
+            PF_CLEAR=0
+            NET_OK=0
+            note_failed "确认防火墙规则已清空"
+        fi
+    fi
+fi
+sys launchctl bootout "system/$LABEL" || note_failed "停止后台服务"
 # A service swap left loaded by an update (dev-helper.sh, DESIGN §69.15).
-sys launchctl bootout "system/com.alwaysconnect.app.service-swap"
+sys launchctl bootout "system/com.alwaysconnect.app.service-swap" || true
+
+if [ "$PF_CLEAR" = 0 ]; then
+    [ -n "$FAILED_STEPS" ] && say "以下步骤未能完成或已超时：$FAILED_STEPS"
+    echo "== 未能确认防火墙拦截规则已清除，已停止删除 App 和桌面恢复工具，避免留下断网状态；请先恢复网络或重启电脑后再卸载。"
+    case "$STAGE" in */alwaysconnect-uninstall.*) rm -rf "$STAGE";; esac
+    exit 1
+fi
 
 # ---- 3 system files
 remove "$R/Library/LaunchDaemons/$LABEL.plist"
@@ -286,6 +415,7 @@ if [ $DRY = 1 ]; then
     echo "== dry-run done, nothing changed"
     exit 0
 fi
+[ -n "$FAILED_STEPS" ] && say "以下步骤未能完成或已超时：$FAILED_STEPS"
 if [ $NET_OK = 1 ]; then
     MSG="AlwaysConnect 已卸载，网络已恢复直连。"
 else

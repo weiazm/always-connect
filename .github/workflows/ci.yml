@@ -725,6 +725,9 @@ jobs:
         run: scripts/persisted-files-test.sh
       - name: Historical release settings migration fixtures (C-06, DESIGN §146.3)
         run: scripts/upgrade-migration-test.sh
+      - name: Emergency recovery and uninstall fault injection (DESIGN §145.4)
+        timeout-minutes: 5
+        run: python3 scripts/emergency-fault-test.py --modes fail,hang --jobs 4
 
   # Real openconnect against the mock gateway; needs the Xcode-built
   # background service, so it builds it too.

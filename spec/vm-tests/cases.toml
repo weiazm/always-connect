@@ -7551,6 +7551,31 @@ refs = ["DESIGN §145.3"]
 notes = "C-02/C-03 逐次注入检出的 #A/#B/#C 三处 NetworkGuard 缺陷回归（§145.3）。"
 
 [[case]]
+id = "FLT-04"
+feature = "network-recovery"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:python3 scripts/emergency-fault-test.py --modes fail,hang --jobs 2"
+timeout_sec = 300
+title = "救急恢复与卸载脚本纯 Shell 超时、PF/路由优先顺序与卸载防断网兜底"
+run = [
+  "python3 scripts/emergency-fault-test.py --modes fail,hang --jobs 2",
+  "scripts/reset-network-test.sh",
+]
+expect = [
+  "reset-network.sh（含桌面双击/run 兜底无参形态、--from-app）、dev-helper.sh recover 与 uninstall.sh 仅用纯 shell 超时且不依赖 perl/python，超时不 wait 死等",
+  "PF 规则清空与默认路由恢复早于 scutil/dscacheutil 执行，任意辅助命令失败或卡死均继续恢复并在末尾汇总未完成步骤",
+  "卸载时若防火墙拦截未确认清除，拒绝删除 App 与桌面恢复工具并非零退出",
+]
+refs = ["DESIGN §145.4"]
+notes = "修前在 scutil/launchctl 卡死注入上稳定复现 HANG (>8s)；并抓出 macOS /bin/bash 3.2 set -u 下 note_failed 拼接中文顿号导致二次失败崩溃的缺陷。"
+
+[[case]]
 id = "OBS-00"
 feature = "network-incidents"
 type = "functional"
