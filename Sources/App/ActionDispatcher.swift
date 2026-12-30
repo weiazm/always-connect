@@ -189,7 +189,7 @@ enum ActionDispatcher {
                 }
                 client.refreshEgress()
                 finish(ok ? .success(["on": change.after.isActive])
-                    : .failure("failed", "出口保护没有改成，请在出口保护页重试。"))
+                    : .failure("failed", egressSaveFailureMessage(retryHint: true)))
             }
         case "egress.recheck", "egress.rule.set":
             guard let rule = args["rule"] as? String, let group = egressGroup(rule) else {
@@ -430,7 +430,7 @@ enum ActionDispatcher {
         if config == stored { finish(.success(["on": on])); return }
         client.saveEgress(config, replacing: stored) { ok in
             if ok { notifyPreferencesChanged() }
-            finish(ok ? .success(["on": on]) : .failure("failed", "出口保护没有改成。"))
+            finish(ok ? .success(["on": on]) : .failure("failed", egressSaveFailureMessage()))
         }
     }
 
