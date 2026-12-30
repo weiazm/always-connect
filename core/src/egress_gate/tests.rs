@@ -843,7 +843,7 @@ fn evidence_clock_dns_policies_blocked_flows_and_verdict_age_boundary() {
 
     // 2. ProtectedSites DNS policy plumbing & address-exception matching.
     let mut ps = ProtectedSites::new(&[
-        SiteGroup { id: 1, sites: vec!["protected.example".into(), "except:198.51.100.99/32".into()] },
+        SiteGroup { id: 1, sites: vec!["protected.example".into(), "except:ipcidr:198.51.100.99/32".into()] },
         SiteGroup { id: 2, sites: vec!["*.second.example".into()] },
     ]);
     let policy = std::sync::Arc::new(

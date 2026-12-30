@@ -1223,6 +1223,7 @@ fn clocks_hook_fields_check_json_and_approval_backoff_boundaries() {
         let mut c = engine.shared.core.lock().unwrap();
         c.config.physical_if = "en0".into();
         c.config.login_port = None;
+        c.physical_gateway = None;
         engine.shared.handle_hook(
             &mut c,
             "connect tun=utun9 gateway=198.51.100.7 phys= dns=10.0.0.53,10.0.0.54 dnsdomains=corp.example,int.example physgw=not-an-ip",

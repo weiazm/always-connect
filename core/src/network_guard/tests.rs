@@ -752,7 +752,8 @@ fn guard_helpers_snapshots_and_locked_decisions_cover_all_boundaries() {
     assert!(guard.gateway_lookup_context_locked().context.is_none());
     assert!(!guard.update_held_allow_networks(&["10.0.0.0/8".into()]));
     assert!(guard.refresh_bootstrap_dns("en0", &["192.168.1.1".into()]));
-    assert!(matches!(guard.set_direct_blocked("own:1", true), DirectToggleOutcome::NoRecord));
+    assert!(matches!(guard.set_direct_blocked("cisco", true), DirectToggleOutcome::NoRecord));
+    assert!(matches!(guard.set_direct_blocked("own:1", true), DirectToggleOutcome::NoChange));
     assert!(matches!(guard.take_over_held_set("own:1", true, None, vec![]), TakeOverOutcome::None));
 
     // Advance generation twice via supersede_own_holders (kills += 1 -> *= 1).
@@ -796,9 +797,9 @@ fn guard_helpers_snapshots_and_locked_decisions_cover_all_boundaries() {
     assert!(!guard.update_held_allow_networks(&["10.0.0.0/8".into()]));
     assert_eq!(guard.held_snapshot().unwrap().1.allow_networks, vec!["10.0.0.0/8".to_string()]);
 
-    // Wrong holder cannot release or toggle direct_blocked.
-    assert!(guard.release(Some("own:99"), reason::USER), "wrong holder must not release");
-    assert!(matches!(guard.set_direct_blocked("own:99", true), DirectToggleOutcome::OtherHolder));
+    // Wrong non-stale holder cannot release or toggle direct_blocked.
+    assert!(guard.release(Some("cisco"), reason::USER), "wrong holder must not release");
+    assert!(matches!(guard.set_direct_blocked("cisco", true), DirectToggleOutcome::OtherHolder));
     assert!(matches!(guard.set_direct_blocked(&h1, false), DirectToggleOutcome::NoChange));
     assert!(matches!(guard.set_direct_blocked(&h1, true), DirectToggleOutcome::Applied(None)));
     assert_eq!(guard.direct_gate_state_locked(&h1).0, false);
