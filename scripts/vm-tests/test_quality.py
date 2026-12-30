@@ -72,6 +72,18 @@ class QualityObservations(unittest.TestCase):
         with patch("quality_ui_cases._open_panel", side_effect=RuntimeError("closed")), self.assertRaises(RuntimeError):
             GuestUI(guest).panel()
 
+    def test_expect_dismisses_covering_local_network_prompt(self):
+        asked = [row("Allow “AlwaysConnect” to find", 0.5, 0.29), row("devices on local networks?", 0.5, 0.31)]
+        dialog = [row("以后也允许从加拿大出去？", 0.5, 0.45)]
+        guest = Mock()
+        guest.approve_local_network_prompt.return_value = True
+        ui = GuestUI(guest)
+        reads = iter([asked, dialog])
+        with patch("quality_ui_cases._host") as host:
+            host.return_value.await_condition.side_effect = lambda _seconds, _desc, fn: fn()
+            self.assertTrue(ui.text("以后也允许从加拿大出去", read=lambda: next(reads)))
+        guest.approve_local_network_prompt.assert_called_once_with()
+
     def test_proxy_health_is_associated_with_the_named_row(self):
         rows = [row("VM SOCKS5", 0.35, 0.27), row("正常", 0.33, 0.3),
                 row("VM second SOCKS5", 0.37, 0.36), row("连不上", 0.34, 0.39)]

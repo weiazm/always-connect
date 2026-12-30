@@ -21,6 +21,11 @@ def _normalize(text):
     return re.sub(r"\s+", "", text).replace("...", "…").translate(str.maketrans("•・", "··"))
 
 
+def _has_local_network_prompt(rows):
+    text = _normalize("".join(row["text"] for row in rows)).casefold()
+    return "alwaysconnect" in text and ("devicesonlocalnetworks" in text or "本地网络" in text)
+
+
 class GuestUI:
     def __init__(self, guest):
         self.guest = guest
@@ -80,7 +85,15 @@ class GuestUI:
 
     def expect(self, description, predicate, *, seconds=9, read=None):
         read = read or self.rows
-        return _host().await_condition(seconds, description, lambda: predicate(read()))
+
+        def check():
+            rows = read()
+            result = predicate(rows)
+            if not result and _has_local_network_prompt(rows) and self.guest.approve_local_network_prompt():
+                result = predicate(read())
+            return result
+
+        return _host().await_condition(seconds, description, check)
 
     def text(self, label, *, seconds=9, read=None):
         return self.expect(f"The guest did not show {label}",
@@ -545,6 +558,7 @@ def case_egr_17(guest, output):
     ui = GuestUI(guest)
     with _observe_ui(guest, output, ui):
         denied = _phase(guest, output, "country")
+        ui.answer_network_prompt()
         ui.settings("出口保护", via_panel_row=True)
         ui.click_scrolled("允许加拿大")
         ui.text("以后也允许从加拿大出去")
