@@ -55,7 +55,7 @@ final class SystemWakeMonitor {
     private static let callback: IOServiceInterestCallback = { refcon, _, messageType, messageArgument in
         guard let refcon else { return }
         let monitor = Unmanaged<SystemWakeMonitor>.fromOpaque(refcon).takeUnretainedValue()
-        Self.handlePowerMessage(UInt32(messageType), rootPort: monitor.rootPort,
-                                argument: messageArgument, onWake: monitor.onWake)
+        SystemWakeMonitor.handlePowerMessage(UInt32(messageType), rootPort: monitor.rootPort,
+                                             argument: messageArgument, onWake: monitor.onWake)
     }
 }

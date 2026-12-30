@@ -122,8 +122,12 @@ fn rest_sleep_wake_dark_wake_and_clock_jump_matrix() {
 
         // (c) sys.clock_jump_forward_back: monotonic Instant timers survive +24h/-24h wall-clock
         // drift in guard.json / session.json without deadlock (V4) or premature pf drop (V1).
-        let info = h.engine.info();
-        assert!(info.phase >= 0, "{state:?} + clock_jump: V4 info responsive");
+        let t0 = std::time::Instant::now();
+        let _info = h.engine.info();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "{state:?} + clock_jump: V4 info responsive within 1s"
+        );
         assert_eq!(
             h.pf_flushes(),
             flushes_before,
