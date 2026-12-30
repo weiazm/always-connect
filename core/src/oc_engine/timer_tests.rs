@@ -364,7 +364,7 @@ fn timer_scheduler_boundaries_drop_shutdown_cancel_all_and_fallback_guards() {
     {
         let sched = TimerScheduler::default();
         let inner = Arc::clone(&sched.inner);
-        sched.schedule(&engine.shared, TimerKey::Respawn, 3600.0, Event::Respawn);
+        sched.schedule(&engine.shared, TimerKey::Respawn, 3600.0, Event::Respawn(1));
         assert_eq!(sched.live_worker_count(), 1);
         drop(sched);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -381,7 +381,7 @@ fn timer_scheduler_boundaries_drop_shutdown_cancel_all_and_fallback_guards() {
     {
         let sched = TimerScheduler::default();
         sched.set_fail_spawn_for_test(true);
-        sched.schedule(&engine.shared, TimerKey::Respawn, 3600.0, Event::Respawn);
+        sched.schedule(&engine.shared, TimerKey::Respawn, 3600.0, Event::Respawn(1));
         {
             let st = sched.inner.state.lock().unwrap();
             assert_eq!(st.active_gen, None, "spawn failure must clear active_gen");
@@ -389,7 +389,7 @@ fn timer_scheduler_boundaries_drop_shutdown_cancel_all_and_fallback_guards() {
             assert_eq!(st.live_workers, 0);
         }
         sched.set_fail_spawn_for_test(false);
-        sched.schedule(&engine.shared, TimerKey::Named(Timer::ConnectHook), 3600.0, Event::Respawn);
+        sched.schedule(&engine.shared, TimerKey::Named(Timer::ConnectHook), 3600.0, Event::Respawn(2));
         assert_eq!(sched.live_worker_count(), 1, "subsequent schedule after recovery must spawn worker");
         assert_eq!(sched.pending_count(), 2);
 
@@ -425,7 +425,7 @@ fn timer_scheduler_boundaries_drop_shutdown_cancel_all_and_fallback_guards() {
         assert_eq!(sched.live_worker_count(), 0, "shutdown must stop worker before Drop");
         assert_eq!(sched.pending_count(), 0, "shutdown must clear entries");
         assert!(sched.inner.state.lock().unwrap().closed);
-        sched.schedule(&engine.shared, TimerKey::Respawn, 3600.0, Event::Respawn);
+        sched.schedule(&engine.shared, TimerKey::Respawn, 3600.0, Event::Respawn(1));
         assert_eq!(sched.pending_count(), 0, "closed scheduler must reject new timers");
         assert_eq!(sched.live_worker_count(), 0, "closed scheduler must not spawn a worker");
     }
