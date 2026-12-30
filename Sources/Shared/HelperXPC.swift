@@ -251,4 +251,6 @@ enum ProtectedLoginNotice {
     static let waitingForPhysicalNetwork = "网络已拦截，等待物理网络就绪后自动连接"
     static let serviceSlowRetrying = "等待后台服务确认断线保护，稍后自动重试"
     static let serviceDidNotAnswer = "后台服务未能确认断线保护，已暂停登录。可在面板重试"
+    static let previousSessionStopping = "正在断开上一次连接…"
+    static let previousSessionDidNotStop = "上一次连接尚未断开，已停止登录。请稍后重试，或点「恢复网络」。"
 }

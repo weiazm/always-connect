@@ -8580,6 +8580,14 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - Rust 核心单测（`oc_engine::recovery_tests::offline_pause_*` 与 `manual_stop_cancels_offline_recheck_cleanly`，4/4 通过）：覆盖无 `Event::Availability` 靠 `OfflineRecheck` 恢复、武装前已恢复即时复查、`Event::Woke`/`NetworkChanged` 即时恢复、手动停止彻底清理定时（去掉修复 3/3 必失败）。
   - 签名来宾实测：在修复版构建包上使用同一种子 `CHAOS-01 seed=20261230` 连续实跑 5 次验收。
 
+### 157.6 断开收尾期间手动连接未缓存服务器使用独立 10 秒等待（`review5` R5-2，2026-12-31）
+- **现象与根因**：`R4-B5` 在旧引擎 0–5 秒断开收尾期（`stopTimeout = 5 s` + 强停）对未缓存服务器返回 `ProtectedLoginNotice.requestExpired`，借用了 `ProtectedLoginRetry` 的「后台服务无响应」3 秒手动预算（2 × 1.5 s），导致旧连接断开超过 3 秒时提前放弃并误报后台服务未确认断线保护。
+- **契约**：
+  - 后台服务在旧引擎收尾期返回独立原因 `ProtectedLoginNotice.previousSessionStopping`（`"正在断开上一次连接…"`），不占用服务无响应预算。
+  - Rust `ProtectedLoginRetry` 新增 `WaitFor::PreviousStop` 与独立计数器 `stop_retries`：手动连接每 1 秒重试一次、最多 10 秒；「服务真的无响应」仍保持原 3 秒（2 × 1.5 s）预算。
+  - App 收到该原因后显示 `"正在断开上一次连接…"`（主按钮为「取消连接」，随时可点断开取消）；收到旧连接收尾完成的状态推送（`wasDisconnecting && !isDisconnecting`）时立即唤醒续连，同时保留 1 秒定时兜底；只有超过 10 秒仍未断开才报 `ProtectedLoginNotice.previousSessionDidNotStop`（`"上一次连接尚未断开，已停止登录。请稍后重试，或点「恢复网络」。"`）并在面板主按钮给出「恢复网络」出路。
+- **验证级别**：Rust 核心单测（`protected_login::tests`、`app_notice::tests`）、Swift/Rust 生产接线测试（`scripts/on-demand-test.sh`：4.5 秒停完即时唤醒与定时续连、10 秒超时报错、等待中取消、服务无响应仍 3 秒）、模拟整环（`scripts/session-test.sh` `prelogin-defers-direct-prep-while-stopping`）与全套静态门禁。
+
 ## 一百五十九、切入或收紧断线保护时同步清理既有 PF 状态表（ENV-06，2026-12-31）
 
 ### 159.1 起因与分析
