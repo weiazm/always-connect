@@ -6,7 +6,7 @@ from lifecycle_cases import APP_EXEC, _guest_result, _host, _observe_detached_ca
 from service_cases import _app_control_available, _bundle_installer, _open, _release, _version, _lower_release
 
 
-PERFORMANCE_CASES = frozenset(("EGR-20",))
+PERFORMANCE_CASES = frozenset(("EGR-20", "PERF-01"))
 LOG_DIR = "/Library/Logs/AlwaysConnect"
 LOG_PREFIX = "vm-qe-log-fixture:"
 LOG_LIMITS = {"helper": 4_000_000, "relay": 1_000_000, "app": 1_000_000}

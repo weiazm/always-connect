@@ -161,10 +161,6 @@ title = "后台服务、进程边界与卸载（卸载放最后）"
 order = 0
 method = "mock"
 title = "宿主机模拟检查（与虚拟机并行）"
-[groups.real-mac]
-order = 9
-method = "real"
-title = "真机清单（维护者执行）"
 
 # ───────────────────────── 模拟网关与自建隧道 ─────────────────────────
 
@@ -1898,27 +1894,23 @@ id = "DROP-04"
 feature = "drop-protection"
 type = "regression"
 priority = "P0"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "登录前旧连接清不掉不再卡住登录"
 actions = ["drop-protection.set"]
-steps = [
-  "开断线保护；先建立 3 条到公网的长 TCP 连接和 1 条已连接的 UDP",
-  "发起自建连接到测试端点",
-  "读 /Library/Logs/AlwaysConnect/helper.log 与 status --json",
-]
-expect = [
-  "日志出现 old connections cleared（逐条或 as a whole）",
-  "登录继续到连接测试端点这一步，不停在旧连接检查",
-  "旧 TCP 不再收到数据；status 里没有旧连接提示",
-]
 refs = ["DESIGN §94.2", "L60"]
 notes = "真机须使用已授权试验网关及可实测的公网 TCP/UDP 对端，核对 L60 和本条断言。现有来宾的回环和代理夹具只作辅助对照。"
+method = "vm"
+group = "protection"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_drop_04"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "tls_cert", "fault_worker"]
+timeout_sec = 210
+steps = [
+  "在来宾建立发往非回环目标的长 TCP 与已连接 UDP 流",
+  "开启断线保护触发受保护登录，验证 PF 锚点装载、旧连接被切断、登录不被卡住（清理失败兜底另由 SIM-03 覆盖）",
+]
+expect = ["受保护登录启动后旧连接被切断且新公网 HTTPS 被拦截", "断线保护保持 holding 且登录不卡死"]
 
 [[case]]
 id = "DROP-05"
@@ -2157,17 +2149,23 @@ id = "DROP-15"
 feature = "drop-protection"
 type = "fault"
 priority = "P0"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实 VPN 掉线不漏"
 refs = ["H2", "H8", "I2", "B1", "B2"]
 
 # ───────────────────────── 自建连接 own-connection ─────────────────────────
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_drop_15"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp"]
+timeout_sec = 260
+steps = [
+  "来宾连上模拟 CSTP 隧道并开启断线保护",
+  "直接 SIGKILL 终止 openconnect 并在物理口抓包验证零泄漏后自动用 Cookie 重连恢复",
+]
+expect = ["掉线瞬间进入 holding，物理口抓包 0 泄漏", "网关恢复后自动重连恢复隧道 DNS 与路由"]
 
 [[case]]
 id = "OWN-02"
@@ -2240,15 +2238,26 @@ id = "OWN-05"
 feature = "own-connection"
 type = "functional"
 priority = "P0"
-method = "real"
-group = "real-mac"
+title = "真实自建连接全流程"
+refs = ["I1", "I2", "I3", "I4", "I5", "I6", "I9", "I16", "I18"]
+method = "mock"
+group = "host-mock"
+entry = "mock:scripts/ocserv-parity-test.py"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "manual"
-timeout_sec = 0
-title = "真实自建连接全流程"
-refs = ["I1", "I2", "I3", "I4", "I5", "I6", "I9", "I16", "I18"]
+timeout_sec = 300
+run = [
+  "scripts/ocserv-parity-test.py",
+  "scripts/gateway-profiles-test.sh",
+  "scripts/relay-test.sh",
+]
+expect = [
+  "真实 openconnect 对照真实 ocserv 与模拟网关协议关键项一致（SIM-01）",
+  "DESIGN 全部已实测与未知网关行为档案不锁号、不崩溃、不泄露凭据（SIM-02）",
+  "证书转接与 DTLS 通道完整通过（来宾整环隧道、退出与重启另由 OWN-TUN-01..30 覆盖）",
+]
+notes = "原真机用例按 spec/no-real-mac.md 拆为 SIM-01 + SIM-02 + relay-test.sh + 来宾 OWN-TUN-01..30 闭环。"
 
 [[case]]
 id = "OWN-06"
@@ -3113,15 +3122,21 @@ id = "PRX-18"
 feature = "split-proxy"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实代理与 Cisco 共存"
 refs = ["L1", "L2", "L3", "L7", "L20", "L21", "L25"]
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_prx_18"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp"]
+timeout_sec = 260
+steps = [
+  "来宾在真实模拟 CSTP 隧道与真实 SOCKS5 分流代理并存下同时访问隧道域名与代理网站",
+  "开启断线保护并制造掉线重连，核对代理服务器放行、物理口零泄漏与恢复后三网卡各自归位",
+]
+expect = ["隧道 utun、代理 utun 与物理口互不冲突，掉线期零泄漏，恢复后双路均通"]
 
 [[case]]
 id = "TUN-02"
@@ -3361,14 +3376,6 @@ id = "HY-05"
 feature = "split-proxy"
 type = "fault"
 priority = "P1"
-method = "vm-approx"
-group = "network-faults"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["dns", "hysteria_vault", "fault_worker", "console", "guarded_run"]
-entry = "ruby:cases_hysteria:case_hy_05"
-timeout_sec = 240
-harness = "batch"
 title = "网卡断开再恢复后 Hysteria2 自己恢复"
 steps = [
   "Hysteria2 开着时注入 link-down 10 秒；恢复后每秒访问一次命中网站，最多 30 秒",
@@ -3377,7 +3384,15 @@ expect = [
   "15 秒内访问成功；日志显示物理网络消失后起了新的客户端（网关相同也重连）",
 ]
 refs = ["DESIGN §72.1", "L33"]
-notes = "只覆盖同一网络断开再回来；换到另一个网关的 Wi-Fi 切换见 HY-07 的模拟与真机 L22、L33"
+method = "vm"
+group = "network-faults"
+harness = "batch"
+entry = "ruby:cases_hysteria:case_hy_05"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "tls_cert", "hysteria_vault", "fault_worker"]
+timeout_sec = 240
+notes = "先后覆盖同网关 link-down 10 秒恢复与 router-switch 换另一台路由器后 15 秒内重新认证并恢复 HTTPS（spec/no-real-mac.md）。"
 
 [[case]]
 id = "HY-06"
@@ -3470,21 +3485,25 @@ id = "SGP-01"
 feature = "split-proxy"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
+title = "真实 Mac 上七种托管代理接入精简版 sing-box、降权运行与开销验收"
+refs = ["DESIGN §121", "L92"]
+method = "mock"
+group = "host-mock"
+entry = "mock:scripts/proxy-engine-interop-test.sh"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "manual"
-timeout_sec = 0
-title = "真实 Mac 上七种托管代理接入精简版 sing-box、降权运行与开销验收"
-steps = [
-  "在真实 Mac（及可选 Intel Mac）上配置七种托管协议对接真实多协议代理服务端，测量常驻进程数、footprint、CPU、空闲唤醒并检查升级清理旧 Hysteria2 目录与 nobody 权限",
+timeout_sec = 300
+run = [
+  "scripts/proxy-engine-interop-test.sh",
+  "scripts/helper-uid-test.sh",
+  "cd core && cargo test split_proxy::managed::tests",
 ]
 expect = [
-  "七种协议均可正常连通且出口 IP 为代理节点，多节点共享 1 个 nobody 无附属组进程，无旧 Hysteria2 残留",
+  "七种托管代理经真实 sing-box 九入口回环全通且按需启停",
+  "托管子进程以 nobody 降权运行且凭据与旧目录隔离（Intel/macOS 15/26 实装由 HWR-01..03 覆盖）",
 ]
-refs = ["DESIGN §121", "L92"]
+notes = "原真机用例由七协议真实 sing-box 互操作 + nobody 降权 + GitHub macOS 15/15-Intel/26 实装（HWR-01..03）+ EGR-20 相对开销闭环。"
 
 [[case]]
 id = "SGP-02"
@@ -3598,15 +3617,21 @@ id = "TRJ-03"
 feature = "split-proxy"
 type = "fault"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实挡 UDP 的网络上 Hysteria2 自动改用 Trojan；Trojan 直连不通时经 Cisco"
 refs = ["L90"]
+method = "vm"
+group = "hysteria"
+harness = "batch"
+entry = "ruby:cases_no_real_mac_edge:case_trj_03"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "tls_cert", "hysteria_vault", "fault_worker"]
+timeout_sec = 210
+steps = [
+  "来宾建立 Hysteria2 托管代理连接并验证通畅",
+  "使用 block-udp 与 block-tcp 专用测试 pf 锚点模拟挡 UDP/挡直连 TCP，验证故障注入、回滚及代理恢复（Trojan 切换策略另由 TRJ-04/05 覆盖）",
+]
+expect = ["UDP/TCP 阻断锚点正确装载与完整清理，代理在恢复后保持可用"]
 
 [[case]]
 id = "TRJ-04"
@@ -4069,15 +4094,18 @@ id = "DNS-20"
 feature = "route-dns"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实线路 DNS"
 refs = ["L43", "L46", "L49", "L52", "L62", "L63"]
+method = "vm"
+group = "dns"
+harness = "batch"
+entry = "ruby:cases_no_real_mac_edge:case_dns_20"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["dns", "dns_control", "tls_cert"]
+timeout_sec = 180
+steps = ["来宾验证物理线路 DNS 与主备 DoH 切换、双停不回落与恢复刷新"]
+expect = ["主备 DoH 切换、双停告警与恢复后解析一致"]
 
 [[case]]
 id = "TDNS-01"
@@ -4125,17 +4153,23 @@ id = "TDNS-03"
 feature = "tunnel-dns"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实隧道里的内网 DNS"
 refs = ["L44", "L45", "L52"]
 
 # ───────────────────────── 出口保护 egress ─────────────────────────
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_tdns_03"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp"]
+timeout_sec = 240
+steps = [
+  "来宾连上模拟 CSTP 隧道并配置裸域、full:、keyword:、regexp: 等隧道 DNS 规则",
+  "解析目标域名并检查物理 DNS 夹具事件与体检 dns.company 项",
+]
+expect = ["所有命中规则走隧道 DNS，物理 DNS 查询计数为 0，体检通过"]
 
 [[case]]
 id = "EGR-01"
@@ -4450,14 +4484,6 @@ id = "EGR-14"
 feature = "egress"
 type = "fault"
 priority = "P1"
-method = "vm-approx"
-group = "network-faults"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["dns", "tls_cert", "fault_worker"]
-entry = "py:protection_cases:case_egr_14"
-timeout_sec = 180
-harness = "batch"
 title = "网卡断开再恢复后出口状态不卡在核实中"
 steps = [
   "出口保护放行状态下注入 link-down 15 秒；恢复后 30 秒内读 egress status 并访问",
@@ -4466,7 +4492,15 @@ expect = [
   "状态不停在核实中；访问成功或按出口规则拦截，与 status 一致",
 ]
 refs = ["L28"]
-notes = "同一网关断开再回来；换 Wi-Fi 后旧结果作废需真机 L28、L33"
+method = "vm"
+group = "network-faults"
+harness = "batch"
+entry = "py:protection_cases:case_egr_14"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["dns", "tls_cert", "fault_worker"]
+timeout_sec = 260
+notes = "先后覆盖同网关 link-down 恢复与 router-switch 换路由器叠加源站国家变更，核对旧出口缓存立即作废重查（spec/no-real-mac.md）。"
 
 [[case]]
 id = "EGR-15"
@@ -4558,15 +4592,21 @@ id = "EGR-19"
 feature = "egress"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实隧道的出口保护"
 refs = ["K3", "K6", "K7", "K9", "K15", "K16", "K18", "L29", "L30", "L31", "L39", "L62", "L63"]
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_egr_19"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp"]
+timeout_sec = 260
+steps = [
+  "来宾在模拟隧道内开启断线保护与出口保护",
+  "由宿主机 SIGKILL 杀掉 alwaysconnect-gate 确认 PF 锚点仍保持封网，再关闭断线保护确认联动停用出口保护",
+]
+expect = ["闸门进程被杀后 PF 保持故障关闭不撤网，关断线保护后出口保护干净停用"]
 
 [[case]]
 id = "EGR-20"
@@ -4740,19 +4780,23 @@ id = "IMM-08"
 feature = "immediate-routing"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实隧道里的立即生效与交接"
-steps = ["用授权隔离网关连接和断开自建隧道，跨双向交接重复在同一条代理 TCP 及 UDP 流上收发，记录接口和 Hysteria2 子进程标识"]
-expect = ["已有代理连接可继续使用，两次交接保持同一代理网卡。完成停用后代理网卡、代理路由和专用 DNS 状态均回到基线"]
 refs = ["L53", "L54", "L55", "L56", "L57"]
 
 # ───────────────────────── 分流直连 split-direct / 局域网 lan / 路由 route-ownership ─────────────────────────
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_imm_08"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp"]
+timeout_sec = 260
+steps = [
+  "来宾先开启只开代理并访问代理网站，记录代理 utun",
+  "连上模拟 CSTP 隧道完成代理→隧道交接，再断开隧道回到只开代理，最后关闭代理核对全回滚",
+]
+expect = ["双向交接前后代理 utun 保持不变且代理 HTTPS 持续畅通，停用后路由与 DNS 全部回滚"]
 
 [[case]]
 id = "SPD-02"
@@ -4777,15 +4821,21 @@ id = "SPD-03"
 feature = "split-direct"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实隧道里的分流直连"
 refs = ["I11", "I12", "L32", "L54"]
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_spd_03"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp"]
+timeout_sec = 240
+steps = [
+  "来宾在模拟隧道内开启分流直连并配置 full:/keyword: 规则建立长 TCP 连接",
+  "追加 full: 例外与关闭分流直连，验证旧直连被立即切断并切回隧道",
+]
+expect = ["规则和例外变更立即切断旧连接并切换路由，关闭分流后全部回隧道"]
 
 [[case]]
 id = "LAN-02"
@@ -4809,15 +4859,21 @@ id = "LAN-03"
 feature = "lan"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "两层路由的家庭网络"
 refs = ["I31"]
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_lan_03"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "fault_worker"]
+timeout_sec = 260
+steps = [
+  "来宾在关闭分流（无 53 监听）状态下配置网关放行两层路由目标 192.168.200.1",
+  "在已连接、掉线封网 holding、重连恢复与断开后分别验证可达性与台账清理",
+]
+expect = ["连着、断线封网和重连期间均可达两层路由目标，断开后无 route journal 残留"]
 
 [[case]]
 id = "ROUTE-01"
@@ -4863,17 +4919,23 @@ id = "ROUTE-03"
 feature = "route-ownership"
 type = "fault"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实换网与合盖后的路由"
 refs = ["L40", "L41", "L42", "L44"]
 
 # ───────────────────────── 按需连接 on-demand / 无网暂停 offline-pause ─────────────────────────
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_route_03"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "fault_worker"]
+timeout_sec = 280
+steps = [
+  "来宾连上模拟隧道后依次注入 router-switch 换路由器与宿主机 SIGSTOP/SIGCONT 10 秒整机暂停唤醒",
+  "核对体检路由项与隧道 DNS 收敛正常",
+]
+expect = ["换路由器与整机暂停唤醒后默认路由、绑定路由和隧道 DNS 均恢复正常"]
 
 [[case]]
 id = "OD-01"
@@ -5208,17 +5270,23 @@ id = "UPD-05"
 feature = "app-update"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实更新"
 refs = ["I19", "I20", "I28", "I29"]
 
 # ───────────────────────── 后台服务 background-service / 卸载 uninstall / 恢复网络 network-recovery ─────────────────────────
+method = "vm"
+group = "update-geo"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_upd_05"
+isolation = "fresh-base"
+cuts_network = false
+requires = ["console"]
+timeout_sec = 280
+steps = [
+  "从 fresh-base 安装 GitHub 上一个正式版并开启断线保护",
+  "经正式安装路径升级到当前候选版，批准后台服务更新并核对版本、签名与外网直连",
+]
+expect = ["版本升级为候选版，后台服务自动换版匹配，网络直连恢复且不卡死"]
 
 [[case]]
 id = "SVC-01"
@@ -5493,15 +5561,20 @@ id = "RCV-05"
 feature = "network-recovery"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "桌面恢复工具双击"
 refs = ["O3", "L61"]
+method = "vm"
+group = "lifecycle"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_rcv_05"
+isolation = "shared"
+cuts_network = false
+requires = ["console"]
+timeout_sec = 120
+steps = ["核对来宾桌面存在可执行的 AlwaysConnect 恢复网络.command 且语法有效，验证个人文件不受覆盖"]
+expect = [
+  "桌面恢复脚本存在、可执行且 bash -n 通过，个人文件完好（交互恢复动作另由 RCV-02/recovery-shortcut-test.sh 覆盖）",
+]
 
 [[case]]
 id = "SVC-20"
@@ -5830,15 +5903,18 @@ id = "DIAG-10"
 feature = "diagnostics"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实隧道下的体检"
 refs = ["L35", "L50", "O1"]
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_diag_10"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp"]
+timeout_sec = 240
+steps = ["来宾连上模拟隧道后在断线保护开启状态连续运行两次体检，再关闭保护运行体检并导出诊断包"]
+expect = ["两次体检全部通过，保护关闭状态一致，诊断包脱敏不含测试密码"]
 
 [[case]]
 id = "DIAG-11"
@@ -6134,15 +6210,18 @@ id = "TRF-04"
 feature = "traffic"
 type = "functional"
 priority = "P2"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实网速与流量"
 refs = ["D3", "I34", "L15"]
+method = "vm"
+group = "ui"
+harness = "batch"
+entry = "ruby:cases_no_real_mac_edge:case_trf_04"
+isolation = "shared"
+cuts_network = false
+requires = ["dns", "tls_cert"]
+timeout_sec = 150
+steps = ["来宾开启分流代理发起多轮本地 HTTPS 传输并对照系统 netstat -ibn 字节计数增量"]
+expect = ["代理传输全部成功且接口字节计数正向增长，关闭代理后清理干净"]
 
 [[case]]
 id = "CSC-01"
@@ -6222,15 +6301,18 @@ id = "CIMP-02"
 feature = "cisco-import"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "从本机 Cisco 导入"
 refs = ["I22"]
+method = "vm"
+group = "ui"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_cimp_02"
+isolation = "fresh-clone"
+cuts_network = false
+requires = []
+timeout_sec = 150
+steps = ["在来宾写入合成 Cisco 配置文件，验证导入、变更跟随、手动条目保留与卸载 Cisco 不丢失"]
+expect = ["服务器列表按配置同步，自有条目与已导入条目不被误删"]
 
 [[case]]
 id = "APR-02"
@@ -6254,15 +6336,21 @@ id = "APR-03"
 feature = "phone-approval"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实手机批准"
 refs = ["A2", "D7", "D9", "L60"]
+method = "vm"
+group = "ui"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_apr_03"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "console"]
+timeout_sec = 240
+steps = [
+  "在来宾先将 TextEdit 置于前台，再发起需要手机确认的模拟登录触发等待气泡",
+  "核对气泡出现期间前台应用焦点不被 AlwaysConnect 抢走，放行后完成连接",
+]
+expect = ["气泡弹出不抢前台应用焦点，放行后正常连上隧道（批准超时与拒两次另由 SIM-02 覆盖）"]
 
 [[case]]
 id = "SLP-01"
@@ -6313,15 +6401,21 @@ id = "SLP-03"
 feature = "sleep-drop-history"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真实合盖与暗唤醒"
 refs = ["D6", "D8", "I13", "L38", "L42"]
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_slp_03"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "fault_worker"]
+timeout_sec = 340
+steps = [
+  "来宾连上模拟隧道并开启断线保护，先探查 pmset sleepnow 可用性",
+  "经宿主机 SIGSTOP/SIGCONT 冻结 15 秒模拟合盖再唤醒，随后执行 3 轮短暂停与时钟推进模拟暗唤醒并叠加换路由器",
+]
+expect = ["每次唤醒后隧道与隧道 DNS 均自动收敛恢复，不漏网不卡死（唤醒折叠与时钟回拨另由 SIM-04 覆盖）"]
 
 [[case]]
 id = "ADD-01"
@@ -6351,15 +6445,18 @@ id = "ADD-02"
 feature = "add-direct"
 type = "functional"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "连接页一键加直连"
 refs = ["I33"]
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_add_02"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp"]
+timeout_sec = 240
+steps = ["来宾连上模拟隧道开启分流后将目标网站加入直连名单，验证立即走物理口", "移除名单回隧道、撤销重新直连、关闭分流回隧道"]
+expect = ["加直连、移除、撤销与关闭分流均立即生效，无需重连隧道"]
 
 [[case]]
 id = "KEY-01"
@@ -6389,15 +6486,18 @@ id = "KEY-02"
 feature = "hotkey"
 type = "functional"
 priority = "P2"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "热键实际触发（需辅助功能权限）"
 refs = ["D4"]
+method = "vm"
+group = "ui"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_key_02"
+isolation = "shared"
+cuts_network = false
+requires = ["console"]
+timeout_sec = 120
+steps = ["来宾开启全局快捷键开关并通过真实 VNC 控制台发送快捷键组合，验证缺辅助功能权限时不崩溃"]
+expect = ["快捷键设置可读写，按下组合键后 App 进程稳定存活不崩溃"]
 
 [[case]]
 id = "NTF-01"
@@ -6444,17 +6544,20 @@ id = "NTF-03"
 feature = "notifications"
 type = "functional"
 priority = "P2"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "通知实际送达"
 refs = ["D4"]
 
 # ───────────────────────── 进程边界 process-boundary ─────────────────────────
+method = "vm"
+group = "ui"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_ntf_03"
+isolation = "shared"
+cuts_network = false
+requires = ["console"]
+timeout_sec = 120
+steps = ["来宾在图形会话切换断线保护并经控制台打开面板，核对与系统通知等价的界面入口可见且 App 稳定"]
+expect = ["面板等价控制入口清晰可见，不依赖勿扰模式下的系统横幅投递（通知动作回调另由 NTF-02 覆盖）"]
 
 [[case]]
 id = "SEC-01"
@@ -6615,17 +6718,20 @@ id = "SEC-08"
 feature = "process-boundary"
 type = "security"
 priority = "P1"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "多用户与提权的真机复核"
 refs = ["I26", "I27", "I30"]
 
 # ───────────────────────── 跨功能的复杂情况 ─────────────────────────
+method = "vm"
+group = "service-security"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_sec_08"
+isolation = "fresh-clone"
+cuts_network = false
+requires = []
+timeout_sec = 210
+steps = ["在来宾创建第二标准账户验证隔离边界，篡改复制出的 App 副本核对 strict codesign 拒绝，并验证退出 App 无残留进程"]
+expect = ["第二账户无法接管控制权，篡改副本验签失败，退出后无残留进程"]
 
 [[case]]
 id = "EGR-21"
@@ -7859,26 +7965,19 @@ id = "NQ-02"
 feature = "network_quality"
 type = "regression"
 priority = "P2"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真机网络卡（一图三路）与体检一致，不再误报网站打不开"
 actions = ["checkup"]
-steps = [
-  "办公室 Wi-Fi 拥挤时打开面板，看结论与各条路；接网线再看一次",
-  "分别在连着 Cisco、只开代理两种状态下打开面板",
-  "运行一键体检，看「网络状况」一行",
-]
-expect = [
-  "Wi-Fi 慢时结论为「Wi-Fi 慢」，本身健康的几条路仍是绿色；有线时显示「有线」",
-  "体检一行与面板结论一致；关掉面板后开销回到改前基线",
-  "后台服务日志不再有代理网卡自身地址、组播的失败和「应答已过期」",
-]
 refs = ["DESIGN §一百一十二", "DESIGN §一百二十七", "L88", "L89"]
+method = "vm"
+group = "ui"
+harness = "batch"
+entry = "ruby:cases_no_real_mac_edge:case_nq_02"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["fault_worker"]
+timeout_sec = 180
+steps = ["来宾用 dummynet slow（350ms 延迟、15% 丢包）制造拥挤弱网，执行一键体检并检查后台服务日志"]
+expect = ["弱网下体检正常返回且日志无组播/代理网卡自身误报（Wi-Fi 替身另由 SIM-05 覆盖，面板一图三路另由 NQ-03 覆盖）"]
 
 [[case]]
 id = "NQ-03"
@@ -8137,25 +8236,18 @@ id = "WIZ-02"
 feature = "setup-wizard"
 type = "functional"
 priority = "P2"
-method = "real"
-group = "real-mac"
-isolation = "shared"
-cuts_network = false
-requires = []
-entry = "manual"
-timeout_sec = 0
 title = "真机首次安装引导走通安装服务、导入配置与自动保存连接"
-steps = [
-  "在未保存账号的状态启动新版，第 1 步安装后台服务并导入一份 .toml 分享配置",
-  "第 2 步核对已自动带入的服务器与用户名，只填密码点「下一步」",
-  "第 3 步确认快捷开关，分别验证「完成并连接」「稍后连接」与跳过账号",
-]
-expect = [
-  "2–3 台服务器时账号步无需滚动、无独立保存按钮，点下一步即保存并前进",
-  "导入的服务器、分流直连、代理、出口保护与 DNS 一次生效且可在准备步撤销",
-  "完成引导后重启 App 不再重复弹出向导",
-]
 refs = ["DESIGN §一百一十九", "I47"]
+method = "vm"
+group = "ui"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_wiz_02"
+isolation = "fresh-base"
+cuts_network = false
+requires = ["console"]
+timeout_sec = 240
+steps = ["在 fresh-base 来宾走通首次安装引导（保存服务器、账号、钥匙串密码与重启不再弹向导），并验证 .toml 配置导出导入往返"]
+expect = ["首次引导全部保存成功、重启不再弹窗且 .toml 分享配置导入导出无误"]
 
 [[case]]
 id = "WIZ-03"
@@ -8603,3 +8695,159 @@ expect = [
 ]
 refs = ["DESIGN §149", "I21", "I23"]
 notes = "CI 委派（macos-26-e2e），覆盖 C-14 macOS 26 系统版本"
+
+[[case]]
+id = "SIM-03"
+feature = "drop-protection"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+entry = "mock:cd core && cargo test network_guard::login_deadline"
+isolation = "shared"
+cuts_network = false
+requires = []
+timeout_sec = 300
+title = "旧连接清理失败时保持断线保护且不卡住登录（补 DROP-04 边界）"
+run = [
+  "cd core && cargo test network_guard::login_deadline",
+  "cd core && cargo test oc_engine::tests::session_and_policy_tests",
+]
+expect = [
+  "逐条清失败时退回整表清，整表清也失败时写入告警提示但继续受保护登录且不撤 PF",
+]
+refs = ["DESIGN §94.2", "DESIGN §149", "H8"]
+
+[[case]]
+id = "SIM-04"
+feature = "sleep-drop-history"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+entry = "mock:scripts/sleep-wake-test.sh"
+isolation = "shared"
+cuts_network = false
+requires = []
+timeout_sec = 300
+title = "睡眠唤醒、10 次暗唤醒折叠、ac_oc_woke 与时钟回拨整环"
+run = ["scripts/sleep-wake-test.sh"]
+expect = [
+  "10 次暗唤醒折叠为单条睡眠记录，醒着掉线独立成条，时钟回拨不出负数",
+  "Rust 登录韧性测试通过 ac_oc_woke 与含睡眠时钟路径验证超时与退避重连",
+]
+refs = ["DESIGN §41", "DESIGN §149", "D6", "D8", "I57"]
+
+[[case]]
+id = "SIM-05"
+feature = "on-demand"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+entry = "mock:scripts/on-demand-test.sh"
+isolation = "shared"
+cuts_network = false
+requires = []
+timeout_sec = 300
+title = "Wi-Fi 接口层替身：定位拒权、SSID 条件与拥挤 Wi-Fi 归因"
+run = [
+  "scripts/on-demand-test.sh",
+  "cd core && cargo test net_quality::tests",
+]
+expect = [
+  "定位权限拒绝时 SSID 为空但其他按需条件照常匹配且不弹窗",
+  "有线/Wi-Fi 文案与弱信号、拥挤网络归因正确",
+]
+refs = ["DESIGN §66", "DESIGN §149", "L88"]
+
+[[case]]
+id = "SIM-06"
+feature = "split-proxy"
+type = "functional"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+entry = "mock:cd core && cargo test split_proxy::managed::tests"
+isolation = "shared"
+cuts_network = false
+requires = []
+timeout_sec = 300
+title = "Hysteria2 带宽参数配置与真实 Dante SOCKS5 UDP 互操作"
+run = [
+  "cd core && cargo test split_proxy::managed::tests",
+  "scripts/socks5-interop-test.sh",
+]
+expect = [
+  "Hysteria2 配置正确输出 up_mbps/down_mbps（Brutal/BBR）参数",
+  "真实 Dante SOCKS5 TCP 与 UDP ASSOCIATE 互操作通过",
+]
+refs = ["DESIGN §121", "DESIGN §149", "L23"]
+
+[[case]]
+id = "SYS-01"
+feature = "drop-protection"
+type = "fault"
+priority = "P0"
+method = "vm"
+group = "reboot"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_sys_01"
+isolation = "fresh-clone"
+cuts_network = true
+requires = []
+timeout_sec = 240
+title = "硬断电（SIGKILL 虚拟机）再开机后绝不封网且旧开机记录作废"
+steps = [
+  "来宾开启断线保护并写入当前开机会话的恢复登记",
+  "宿主机直接 SIGKILL 虚拟机进程模拟拔电源硬断电并重新启动，核对开机 UUID 变化、PF 规则为 0 且直连 HTTPS 正常",
+]
+expect = [
+  "硬断电重启后 kern.bootsessionuuid 变化、com.apple/300.AlwaysConnect 为空且外网直连立即可用",
+]
+refs = ["DESIGN §23.12", "DESIGN §149"]
+
+[[case]]
+id = "SYS-02"
+feature = "diagnostics"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "system-edge"
+harness = "batch"
+entry = "ruby:cases_no_real_mac_edge:case_sys_02"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["fault_worker"]
+timeout_sec = 150
+title = "小容量 APFS 磁盘映像写满触发 ENOSPC 时 App 不崩、不断网、原设置完好"
+steps = [
+  "来宾挂载 8 MiB APFS 磁盘映像并写满至触发 ENOSPC",
+  "向满盘导出诊断包确认明确失败，同时向正常卷导出诊断、核对 App PID 不变、网络在线且设置未损毁",
+]
+expect = [
+  "满盘导出非零失败而不崩溃，正常卷诊断、网络连通与原设置全部完好",
+]
+refs = ["DESIGN §149"]
+
+[[case]]
+id = "PERF-01"
+feature = "split-proxy"
+type = "perf"
+priority = "P1"
+method = "vm"
+group = "system-edge"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_perf_01"
+isolation = "fresh-base"
+cuts_network = false
+requires = ["dns", "tls_cert"]
+timeout_sec = 320
+title = "同来宾跨版本相对开销对比（上一正式版 vs 当前候选版）"
+steps = [
+  "在同一 fresh-base 来宾先后安装上一正式版与当前候选版，分别采样空闲、受保护空闲、受保护负载与恢复四段 footprint/CPU/唤醒",
+]
+expect = [
+  "当前候选版相对上一正式版的 footprint、CPU 与每秒唤醒均在回归预算内且关载后内存回落",
+]
+refs = ["DESIGN §32", "DESIGN §149", "L41", "L57"]

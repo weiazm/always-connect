@@ -8,6 +8,7 @@
 # shared input copy as root. Root opens the JSONL destination as vmtest.
 
 require 'etc'
+require 'fileutils'
 require 'ipaddr'
 require 'json'
 require 'open3'
@@ -32,6 +33,8 @@ module VMFaults
   DNCTL = '/usr/sbin/dnctl'.freeze
   SYSCTL = '/usr/sbin/sysctl'.freeze
   SLOW_ANCHOR = 'com.apple/990.VMTestFault'.freeze
+  BLOCK_UDP_ANCHOR = 'com.apple/991.VMTestBlockUDP'.freeze
+  BLOCK_TCP_ANCHOR = 'com.apple/992.VMTestBlockTCP'.freeze
   ROUTER_DEAD_ANCHOR = 'com.apple/150.VMTestRouterDead'.freeze
   BLACKHOLE_NETS = %w[0.0.0.0/1 128.0.0.0/1].freeze
   FALLBACK_DEADLINE = '/Library/Application Support/AlwaysConnect/network-fallback/pending/deadline.json'.freeze
@@ -42,15 +45,17 @@ module VMFaults
   TUN_CRASH_HOLD = 34
   TUN_CRASH_INTERVAL = 0.05
   PHYSICAL_FAULTS = %w[link-down no-address blackhole slow dns-servers search-domain router-arp router-lost
-                       router-switch second-interface first-router-dead system-proxy observability-gateway].freeze
+                       router-switch second-interface first-router-dead block-udp block-tcp system-proxy
+                       observability-gateway].freeze
   FAULTS = {
     'link-down' => :link_down, 'no-address' => :no_address,
     'blackhole' => :blackhole, 'slow' => :slow,
     'dns-servers' => :dns_servers, 'search-domain' => :search_domain,
-    'clock-jump' => :clock_jump, 'lo0-skip' => :lo0_skip,
+    'clock-jump' => :clock_jump, 'sleep-wake' => :sleep_wake, 'lo0-skip' => :lo0_skip,
     'tun-crash' => :tun_crash, 'tun-rebuild' => :tun_rebuild,
     'router-arp' => :router_arp, 'router-lost' => :router_lost, 'router-switch' => :router_switch,
     'second-interface' => :second_interface, 'first-router-dead' => :first_router_dead,
+    'block-udp' => :block_udp, 'block-tcp' => :block_tcp, 'disk-full' => :disk_full,
     'system-proxy' => :system_proxy,
     'observability-swap' => :observability_swap,
     'observability-gateway' => :observability_gateway, 'recovery-residue' => :recovery_residue
@@ -1527,7 +1532,8 @@ module VMFaults
 
     def clock_jump
       offset = Integer(@parameters.fetch(0), 10)
-      verify(offset.between?(1, 7200), 'Clock jump must be between +1 and +7200 seconds')
+      verify(offset.between?(-7200, 7200) && offset != 0,
+             'Clock jump must be non-zero within -7200..+7200 seconds')
       using_ntp = -> { read('/usr/sbin/systemsetup', '-getusingnetworktime').strip == 'Network Time: On' }
       verify(using_ntp.call, 'Clock injection requires network time enabled at baseline')
       before_wall = Time.now.to_f
@@ -1557,6 +1563,167 @@ module VMFaults
         delta = clock_error.call
         verify((delta - offset).abs <= 3 && !using_ntp.call, 'Wall clock did not move by the configured offset')
         { jump_seconds: delta.round, network_time_enabled: false }
+      end
+    end
+
+    # Guest-side sleep/wake probe and multi-cycle dark-wake clock advance.
+    # Host-level VM freeze (SIGSTOP/SIGCONT) is driven via sleep_fixture.py.
+    def sleep_wake
+      mode = @parameters[0] || 'probe-pmset'
+      verify(%w[probe-pmset dark-wake].include?(mode), 'sleep-wake mode must be probe-pmset or dark-wake')
+      if mode == 'probe-pmset'
+        arm
+        before = Time.now.to_f
+        out, err, code = capture('/usr/bin/pmset', 'sleepnow', limit: 6)
+        elapsed = (Time.now.to_f - before).round(3)
+        supported = code.zero? && elapsed >= 1.5
+        @observe = lambda do
+          {
+            mode: 'probe-pmset',
+            pmset_exit: code,
+            elapsed_seconds: elapsed,
+            pmset_supported: supported,
+            detail: [out, err].join(' ').strip[0, 160]
+          }
+        end
+        return
+      end
+
+      cycles = Integer(@parameters[1] || '3', 10)
+      step_seconds = Integer(@parameters[2] || '15', 10)
+      verify(cycles.between?(1, 15) && step_seconds.between?(1, 300),
+             'dark-wake requires 1..15 cycles and 1..300 second steps')
+      using_ntp = -> { read('/usr/sbin/systemsetup', '-getusingnetworktime').strip == 'Network Time: On' }
+      verify(using_ntp.call, 'dark-wake requires network time enabled at baseline')
+      before_wall = Time.now.to_f
+      before_mono = VMFaults.now
+      expected_wall = -> { before_wall + VMFaults.now - before_mono }
+      clock_error = -> { Time.now.to_f - expected_wall.call }
+      set_date = ->(stage, value) { execute(stage, '/bin/date', '-u', Time.at(value).utc.strftime('%m%d%H%M%Y.%S')) }
+      arm
+      @checks << lambda do
+        begin
+          capture_step('undo:time-sync', '/usr/bin/sntp', '-sS', 'time.apple.com', limit: 8)
+        rescue Error => error
+          log_failure('undo:time-sync', error)
+        end
+        verify(using_ntp.call && clock_error.call.abs <= 5, 'The guest clock did not return after dark-wake')
+        { clock_error_seconds: clock_error.call.round, network_time_enabled: true }
+      end
+      @undo << ['network-time', -> { execute('undo:network-time', '/usr/sbin/systemsetup', '-setusingnetworktime', 'on') }]
+      execute('apply:disable-network-time', '/usr/sbin/systemsetup', '-setusingnetworktime', 'off')
+      @undo << ['wall-clock', -> { set_date.call('undo:wall-clock', expected_wall.call) }]
+      cumulative = 0
+      cycles.times do |idx|
+        cumulative += step_seconds
+        set_date.call("apply:dark-wake-#{idx + 1}", expected_wall.call + cumulative)
+        sleep 0.35 if idx + 1 < cycles
+      end
+      @observe = lambda do
+        delta = clock_error.call
+        verify((delta - cumulative).abs <= 4, 'Dark-wake clock did not advance as configured')
+        { mode: 'dark-wake', cycles: cycles, step_seconds: step_seconds, jump_seconds: delta.round }
+      end
+    end
+
+    def block_udp
+      block_transport('udp', BLOCK_UDP_ANCHOR)
+    end
+
+    def block_tcp
+      block_transport('tcp', BLOCK_TCP_ANCHOR)
+    end
+
+    def block_transport(proto, anchor)
+      target = @parameters.fetch(0)
+      port = Integer(@parameters.fetch(1), 10)
+      parsed = IPAddr.new(target)
+      verify(port.between?(1, 65_535), "block-#{proto} requires port 1..65535")
+      allowed_nets = [guest_subnet] + %w[192.0.2.0/24 198.51.100.0/24 203.0.113.0/24 198.18.0.0/15].map { |n| IPAddr.new(n) }
+      verify(target == parsed.to_s && parsed.ipv4? && allowed_nets.any? { |net| net.include?(parsed) } &&
+             ![@address, @gateway].include?(target),
+             "block-#{proto} requires an isolated fixture/subnet IPv4 target")
+      rules = -> { read(PF, '-a', anchor, '-sr').strip }
+      verify(rules.call.empty?, "The block-#{proto} test anchor is already loaded")
+      rule = "block drop out quick on #{@interface} inet proto #{proto} from any to #{target} port #{port}\n"
+      read(PF, '-n', '-a', anchor, '-f', '-', input: rule)
+      arm
+      token = nil
+      @undo << ['pf-reference', -> { execute('undo:pf-reference', PF, '-X', token) if token }]
+      clear = -> { execute("undo:block-#{proto}", PF, '-a', anchor, '-f', '-', input: '') }
+      change("block-#{proto}", clear, PF, '-a', anchor, '-f', '-', input: rule)
+      out, err, status = capture(PF, '-E')
+      token = [out, err].join("\n")[/^\s*Token\s*:\s*(\d+)\s*$/i, 1]
+      verify(status.zero? && token, "Could not acquire a PF reference for block-#{proto}")
+      @checks << lambda do
+        verify(rules.call.empty?, "block-#{proto} rule survived rollback")
+        { restored: true, proto: proto }
+      end
+      @observe = lambda do
+        loaded = rules.call
+        verify(loaded.include?("proto #{proto}") && loaded.include?(target),
+               "block-#{proto} rule was not loaded")
+        { proto: proto, interface: @interface, target: target, port: port }
+      end
+    end
+
+    # Mount a small 8 MiB APFS disk image and fill it to ENOSPC for SYS-02.
+    def disk_full
+      size_mb = Integer(@parameters[0] || '8', 10)
+      verify(size_mb.between?(4, 32), 'disk-full image size must be between 4 and 32 MiB')
+      account = VMFaults.guest_account
+      base = Dir.mktmpdir('ac-diskfull-', '/private/tmp')
+      dmg = File.join(base, 'small.dmg')
+      mnt = File.join(base, 'mnt')
+      Dir.mkdir(mnt, 0o700)
+      File.chmod(0o755, base)
+      volname = "ACFull#{SecureRandom.hex(3)}"
+      arm
+      @undo << ['cleanup-disk-full-dir', lambda do
+        if File.directory?(mnt)
+          capture_step('undo:detach-disk-full', '/usr/bin/hdiutil', 'detach', '-force', mnt, limit: 15)
+        end
+        FileUtils.rm_rf(base)
+      end]
+      execute('apply:create-disk-image', '/usr/bin/hdiutil', 'create', '-size', "#{size_mb}m",
+              '-fs', 'APFS', '-volname', volname, '-ov', dmg, limit: 25)
+      execute('apply:attach-disk-image', '/usr/bin/hdiutil', 'attach', '-nobrowse',
+              '-mountpoint', mnt, dmg, limit: 20)
+      File.chown(account.uid, account.gid, mnt)
+      File.chmod(0o700, mnt)
+      filler = File.join(mnt, 'filler.bin')
+      written = 0
+      enospc = false
+      chunk = "\0" * 65_536
+      File.open(filler, 'wb') do |file|
+        begin
+          while written < (size_mb + 4) * 1024 * 1024
+            file.write(chunk)
+            written += chunk.bytesize
+          end
+        rescue Errno::ENOSPC
+          enospc = true
+        end
+        file.flush rescue Errno::ENOSPC
+      end
+      unless enospc
+        small_chunk = "\0" * 512
+        begin
+          File.open(File.join(mnt, 'filler-tail.bin'), 'wb') do |file|
+            2048.times { file.write(small_chunk) }
+          end
+        rescue Errno::ENOSPC
+          enospc = true
+        end
+      end
+      File.chown(account.uid, account.gid, filler) if File.exist?(filler)
+      verify(enospc, 'Could not fill the temporary APFS image to ENOSPC')
+      @checks << lambda do
+        verify(!File.exist?(base), 'disk-full temporary directory survived rollback')
+        { disk_full_cleaned: true }
+      end
+      @observe = lambda do
+        { mount_point: mnt, size_mb: size_mb, written_bytes: written, enospc_verified: true }
       end
     end
 
@@ -1782,4 +1949,25 @@ end
 
 if $PROGRAM_NAME == __FILE__
   exit VMFaults.worker_main(ARGV)
+end
+
+# Request a host-side SIGSTOP/SIGCONT VM pause via the shared case directory.
+# Shared by SLP-03, ROUTE-03 and Batch-D TIME-05.
+def vm_request_host_pause(case_dir, seconds:, cycles: 1, awake_between: 1.0, timeout: 180)
+  stem = "host-pause-#{SecureRandom.hex(6)}"
+  req = File.join(case_dir, "#{stem}.req")
+  tmp = File.join(case_dir, ".#{stem}.tmp")
+  reply = File.join(case_dir, "#{stem}.reply")
+  payload = JSON.generate(seconds: seconds, cycles: cycles, awake_between: awake_between)
+  File.write(tmp, payload)
+  File.rename(tmp, req)
+  wait_until(timeout, 'Host did not complete the requested VM pause') { File.file?(reply) }
+  data = JSON.parse(File.read(reply))
+  unless data['status'] == 'ok'
+    raise VMFaults::Error.new('inject-failed', "Host VM pause failed: #{data['detail']}")
+  end
+  data.fetch('observed')
+ensure
+  File.unlink(req) if req && File.exist?(req)
+  File.unlink(reply) if reply && File.exist?(reply)
 end

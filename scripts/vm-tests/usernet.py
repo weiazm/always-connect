@@ -126,6 +126,18 @@ class UserNetwork:
     def tart_arguments(self):
         return (f"--net-fd={self.fd}",)
 
+    def reopen_frames(self):
+        """Re-create the frame socket for a hard-restarted VM on the same gvproxy."""
+        if self.directory is None or self.process is None or self.process.poll() is not None:
+            raise RuntimeError("Cannot reopen VM frame socket without a running gvproxy")
+        if self.frames is not None:
+            self.frames.close()
+            self.frames = None
+        own_socket = self.directory / "vm.sock"
+        own_socket.unlink(missing_ok=True)
+        self.frames = frame_socket(self.directory / "gvproxy.sock", own_socket)
+        return self.frames
+
     def __enter__(self):
         gvproxy = ensure(self.work)
         # Unix socket paths are limited to 104 bytes; the workspace can be
