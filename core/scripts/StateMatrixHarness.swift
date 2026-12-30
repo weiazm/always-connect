@@ -166,8 +166,12 @@ struct StateMatrixHarness {
                   "login-preparing: V1 pre-login hold does not relax pf to arbitrary allow networks before tunnel")
             check(sync { session.setDirectRuleText("site.example\n", withReply: $0) } == true,
                   "login-preparing: setDirectRuleText accepted")
+            check(sync { session.setDirectRuleText("proxy:0 socks5 127.0.0.1 1080\nvia:0:domain:alpha.example\ntunneldns:{\"dns\":{\"primary\":\"198.51.100.53\",\"doh\":false,\"fallback\":{\"target\":\"tunnel\"}},\"rules\":[\"corp.example\"]}\n", withReply: $0) } == true,
+                  "login-preparing: DNS/proxy/sitelist update accepted")
+            check(sync { session.setEgressProtection("{\"enabled\":true,\"groups\":[]}", withReply: $0) } == true,
+                  "login-preparing: setEgressProtection accepted without dropping hold")
             check(pfFlushes() == flushesBefore && NetworkGuard.shared.isHoldingLocked,
-                  "login-preparing: V1 zero pf flushes during rule/allow edits")
+                  "login-preparing: V1 zero pf flushes during rule/allow/egress/DNS edits")
 
             // (b) Server switch while in login-preparing hold: replace pre-login hold with serverB, V1 zero flush.
             let rB = request(serverB, candidate: peerB)
@@ -218,6 +222,9 @@ struct StateMatrixHarness {
                   "awaiting-phone: updateAllowNetworks accepted")
             check(sync { session.setDirectRuleText("direct-phone.example\n", withReply: $0) } == true,
                   "awaiting-phone: setDirectRuleText accepted")
+            let phoneProxyRefused: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, msg in reply((ok, msg)) } }
+            check(phoneProxyRefused?.0 == false && !(phoneProxyRefused?.1.isEmpty ?? true),
+                  "awaiting-phone: V1/V7 setProxyOnly(true) refused while drop protection holds")
             usleep(200_000)
             check(pfFlushes() == flushesBefore && NetworkGuard.shared.isHoldingLocked,
                   "awaiting-phone: V1 zero pf flush on rule/allow edits")
@@ -288,6 +295,9 @@ struct StateMatrixHarness {
                   "awaiting-code: updateAllowNetworks accepted")
             check(sync { session.setDirectRuleText("direct-code.example\n", withReply: $0) } == true,
                   "awaiting-code: setDirectRuleText accepted")
+            let codeProxyRefused: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, msg in reply((ok, msg)) } }
+            check(codeProxyRefused?.0 == false && !(codeProxyRefused?.1.isEmpty ?? true),
+                  "awaiting-code: V1/V7 setProxyOnly(true) refused while drop protection holds")
             check(challenge()?.0 == true, "awaiting-code: V3 challenge stays pending after unrelated edits")
             check(pfFlushes() == flushesBefore && NetworkGuard.shared.isHoldingLocked,
                   "awaiting-code: V1 zero pf flush on edits")
@@ -377,6 +387,9 @@ struct StateMatrixHarness {
             check(spawnCount() == 1, "stopped-rejected: V5 rejected password never retried (spawns=\(spawnCount()))")
             check(pfFlushes() == flushesBefore && NetworkGuard.shared.isHoldingLocked,
                   "stopped-rejected: V1 pf stays held after rejection")
+            let rejProxyRefused: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, msg in reply((ok, msg)) } }
+            check(rejProxyRefused?.0 == false && !(rejProxyRefused?.1.isEmpty ?? true),
+                  "stopped-rejected: V1/V7 setProxyOnly(true) refused while held")
             assertReadOnlyStatusFast(session, "stopped-rejected")
             check(disconnect(session), "stopped-rejected: V4 manual disconnect replied")
             assertReleased("stopped-rejected")
@@ -406,6 +419,9 @@ struct StateMatrixHarness {
             check(spawnCount() == kickSpawns, "stopped-kicked: V5 stops fighting after consecutive kicks")
             check(pfFlushes() == flushesKick && NetworkGuard.shared.isHoldingLocked,
                   "stopped-kicked: V1 pf stays held after kick stop")
+            let kickProxyRefused: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, msg in reply((ok, msg)) } }
+            check(kickProxyRefused?.0 == false && !(kickProxyRefused?.1.isEmpty ?? true),
+                  "stopped-kicked: V1/V7 setProxyOnly(true) refused while held")
             assertReadOnlyStatusFast(session, "stopped-kicked")
             check(disconnect(session), "stopped-kicked: V4 manual disconnect replied")
             assertReleased("stopped-kicked")
@@ -425,6 +441,115 @@ struct StateMatrixHarness {
             let stopProxy: (Bool, String)? = sync { reply in session.setProxyOnly(false) { ok, msg in reply((ok, msg)) } }
             check(stopProxy?.0 == false, "proxy-only: V3 setProxyOnly(false) stops cleanly")
             assertReadOnlyStatusFast(session, "proxy-only-off")
+
+        case "quit-release-matrix":
+            // App quit (`shutdown(releaseNetwork: true)`) across login_preparing, logging_in,
+            // awaiting_phone, awaiting_code, stopped_rejected, and stopped_kicked must ALWAYS
+            // release pf and restore direct network within 5 s (V2, "退出 = 不开 VPN").
+            // (a) login_preparing -> quit
+            let hPrep = NetworkGuard.shared.newOwnHolder()
+            _ = NetworkGuard.shared.installLogin(holder: hPrep, physical: "en0",
+                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            check(NetworkGuard.shared.isHoldingLocked, "quit-release: login_preparing armed")
+            session.shutdown(releaseNetwork: true)
+            assertReleased("quit-release-login-preparing")
+
+            // (b) logging_in (with proxy-only refusal check) -> quit
+            writeOpenConnectScript("""
+            #!/bin/sh
+            echo spawn >> '\(spawns)'
+            read -r _ || true
+            echo 'POST https://vpn.example/'
+            while :; do sleep 0.05; done
+            """)
+            let hLog = NetworkGuard.shared.newOwnHolder()
+            _ = NetworkGuard.shared.installLogin(holder: hLog, physical: "en0",
+                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            check(connect(session) == true, "quit-release: logging_in connect accepted")
+            check(waitFor(8) { status(session).0 == 2 }, "quit-release: reached logging_in")
+            let logProxyRefused: (Bool, String)? = sync { reply in session.setProxyOnly(true) { ok, msg in reply((ok, msg)) } }
+            check(logProxyRefused?.0 == false && !(logProxyRefused?.1.isEmpty ?? true),
+                  "quit-release: V1/V7 logging_in refuses setProxyOnly(true) while held")
+            session.shutdown(releaseNetwork: true)
+            assertReleased("quit-release-logging-in")
+
+            // (c) awaiting_phone -> quit
+            writeOpenConnectScript("""
+            #!/bin/sh
+            echo spawn >> '\(spawns)'
+            read -r pw || true
+            printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\\n' "$pw"
+            while :; do sleep 0.05; done
+            """)
+            setenv("ALWAYSCONNECT_APPROVAL_QUIET_SECS", "0.1", 1)
+            let hPhone = NetworkGuard.shared.newOwnHolder()
+            _ = NetworkGuard.shared.installLogin(holder: hPhone, physical: "en0",
+                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            check(connect(session) == true, "quit-release: awaiting_phone connect accepted")
+            check(waitFor(8) { status(session).0 == 3 }, "quit-release: reached awaiting_phone")
+            session.shutdown(releaseNetwork: true)
+            assertReleased("quit-release-awaiting-phone")
+
+            // (d) awaiting_code -> quit
+            writeOpenConnectScript("""
+            #!/bin/sh
+            echo spawn >> '\(spawns)'
+            read -r pw || true
+            printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\\n' "$pw"
+            printf 'Got HTTP response: HTTP/1.1 200 OK\\n'
+            printf '< <config-auth client="vpn" type="auth-request" aggregate-auth-version="2"><auth id="challenge"><message>Enter OTP</message><form><input type="password" name="answer" label="Response:"></input></form></auth></config-auth>\\n'
+            printf 'Response:' >&2
+            while :; do sleep 0.05; done
+            """)
+            let hCode = NetworkGuard.shared.newOwnHolder()
+            _ = NetworkGuard.shared.installLogin(holder: hCode, physical: "en0",
+                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            check(connect(session) == true, "quit-release: awaiting_code connect accepted")
+            check(waitFor(8) {
+                (sync { reply in session.getLoginChallenge { p, _ in reply(p) } }) == true
+            }, "quit-release: reached awaiting_code")
+            session.shutdown(releaseNetwork: true)
+            assertReleased("quit-release-awaiting-code")
+
+            // (e) stopped_rejected -> quit
+            writeOpenConnectScript("""
+            #!/bin/sh
+            echo spawn >> '\(spawns)'
+            read -r pw || true
+            printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\\n' "$pw"
+            printf 'Got HTTP response: HTTP/1.1 200 OK\\n'
+            printf 'Login failed.\\n' >&2
+            exit 1
+            """)
+            let hRej = NetworkGuard.shared.newOwnHolder()
+            _ = NetworkGuard.shared.installLogin(holder: hRej, physical: "en0",
+                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            check(connect(session) == true, "quit-release: stopped_rejected connect accepted")
+            check(waitFor(8) { status(session).0 == 0 && sessionInfo(session).0 == 7 },
+                  "quit-release: reached stopped_rejected")
+            session.shutdown(releaseNetwork: true)
+            assertReleased("quit-release-stopped-rejected")
+
+            // (f) stopped_kicked -> quit
+            writeOpenConnectScript("""
+            #!/bin/sh
+            echo spawn >> '\(spawns)'
+            read -r _ || true
+            echo 'Cookie: webvpn=kickquit; webvpncontext=ok'
+            echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+            sleep 0.03
+            echo 'Server terminated connection (session expired)' >&2
+            echo 'AC_HOOK disconnect-held'
+            exit 1
+            """)
+            let hKick = NetworkGuard.shared.newOwnHolder()
+            _ = NetworkGuard.shared.installLogin(holder: hKick, physical: "en0",
+                                                 gateways: ["198.51.100.7"], port: 443, verify: false)
+            check(connect(session) == true, "quit-release: stopped_kicked connect accepted")
+            check(waitFor(15) { status(session).0 == 0 && sessionInfo(session).0 == 6 },
+                  "quit-release: reached stopped_kicked")
+            session.shutdown(releaseNetwork: true)
+            assertReleased("quit-release-stopped-kicked")
 
         default:
             print("unknown scenario: \(scenario)")

@@ -29,6 +29,7 @@ SCENARIOS=("$@")
     updating-helper-adopt
     stopped-rejected-kicked-matrix
     proxy-only-matrix
+    quit-release-matrix
 )
 
 FAILED=0

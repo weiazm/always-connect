@@ -841,3 +841,216 @@ fn state_matrix_answer_challenge_all_states_v1_v3_v5() {
     assert!(h_wrong.guard.is_holding_locked(), "V1: guard stays held after wrong code");
     h_wrong.cleanup();
 }
+
+/// Matrix sweep 7: `Event::StopKill` across all active pre-tunnel/reconnecting states (V2, V4).
+/// Spawns a hung child that ignores SIGTERM/SIGHUP (`trap '' TERM HUP`) while drop protection is on,
+/// verifying manual stop escalates through `Event::StopKill` (SIGKILL) and releases pf within 5 s.
+#[test]
+fn state_matrix_stop_kill_hung_child_v2_v4() {
+    let hung_cases: &[(EngineState, &str, &str)] = &[
+        (
+            EngineState::LoggingIn,
+            "oc-hung-logging-in.sh",
+            "#!/bin/sh\nD=$(dirname \"$0\")\necho spawn >> \"$D/spawns.log\"\nread -r _ || true\ntrap '' TERM HUP\necho 'POST https://vpn.example/'\nwhile :; do sleep 0.05; done\n",
+        ),
+        (
+            EngineState::AwaitingPhone,
+            "oc-hung-phone.sh",
+            "#!/bin/sh\nD=$(dirname \"$0\")\necho spawn >> \"$D/spawns.log\"\nread -r pw || true\ntrap '' TERM HUP\nprintf '> <config-auth client=\"vpn\" type=\"auth-reply\"><auth><username>staff</username><password>%s</password></auth></config-auth>\\n' \"$pw\"\nwhile :; do sleep 0.05; done\n",
+        ),
+        (
+            EngineState::AwaitingCode,
+            "oc-hung-code.sh",
+            "#!/bin/sh\nD=$(dirname \"$0\")\necho spawn >> \"$D/spawns.log\"\nread -r pw || true\ntrap '' TERM HUP\nprintf '> <config-auth client=\"vpn\" type=\"auth-reply\"><auth><username>staff</username><password>%s</password></auth></config-auth>\\n' \"$pw\"\nprintf 'Got HTTP response: HTTP/1.1 200 OK\\n'\nprintf '< <config-auth client=\"vpn\" type=\"auth-request\" aggregate-auth-version=\"2\"><auth id=\"challenge\"><message>Enter 6-digit code</message><form><input type=\"password\" name=\"answer\" label=\"Response:\"></input></form></auth></config-auth>\\n'\nprintf 'Response:' >&2\nwhile :; do sleep 0.05; done\n",
+        ),
+        (
+            EngineState::ReconnectingHeld,
+            "oc-hung-reconn.sh",
+            "#!/bin/sh\nD=$(dirname \"$0\")\necho spawn >> \"$D/spawns.log\"\ncount=$(wc -l < \"$D/spawns.log\" | tr -d ' ')\nread -r _ || true\ntrap '' TERM HUP\nif [ \"$count\" = \"1\" ]; then\n  echo 'Cookie: webvpn=dropcookie; webvpncontext=ok'\n  echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'\n  sleep 0.05\n  echo 'AC_HOOK disconnect-held'\n  exit 1\nfi\necho 'POST https://vpn.example/'\nwhile :; do sleep 0.05; done\n",
+        ),
+    ];
+
+    for &(state, tpl_name, tpl_body) in hung_cases {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ac-state-matrix-stopkill-{state:?}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pf_log = dir.join("pfctl.log");
+        let spawn_log = dir.join("spawns.log");
+        let pfctl = dir.join("pfctl");
+        install_exec_from_template("fake-pfctl.sh", fake_pfctl_template_body(), &pfctl);
+        let cli = dir.join("openconnect");
+        install_exec_from_template(tpl_name, tpl_body, &cli);
+
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.clone(),
+            boot: Some("test-boot".into()),
+            grace: Duration::from_secs(120),
+            pfctl: Some(pfctl.to_string_lossy().into_owned()),
+        }));
+        guard.owner_attached();
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&states);
+        let stopped = Arc::new(AtomicU64::new(0));
+        let stopped_c = Arc::clone(&stopped);
+        let config = Config {
+            no_routes: true,
+            test_active: true,
+            test_openconnect: Some(cli.to_string_lossy().into_owned()),
+            script_path: "/usr/bin/true".into(),
+            support_dir: dir.to_string_lossy().into_owned(),
+            cookie_store_path: dir.join("session.json").to_string_lossy().into_owned(),
+            physical_if: "en0".into(),
+            login_port: Some(443),
+            login_gateways: vec!["198.51.100.7".into()],
+            allow_networks: vec!["192.168.1.0/24".into()],
+            drop_protection: true,
+            password: "secret-password".into(),
+            username: "staff".into(),
+            server: "https://vpn.example".into(),
+            boot_session: "test-boot".into(),
+            approval_quiet_secs: 0.05,
+            push_backoff: vec![0.05, 0.05],
+            ..Config::default()
+        };
+        let engine = Engine::new(
+            config,
+            Hooks {
+                state: Box::new(move |s, d| seen.lock().unwrap().push((s, d.to_owned()))),
+                terminal: Box::new(|_| {}),
+                network_available: Box::new(|| true),
+                physical_network: Box::new(|_| Some(("192.168.1.1".into(), "en0".into()))),
+                local_dns: Box::new(|_| vec!["192.168.1.1".into()]),
+                system_roots: Box::new(|| None),
+                verify_bundled_code: Box::new(|_| true),
+                stopped: Box::new(move || { stopped_c.fetch_add(1, Ordering::SeqCst); }),
+            },
+            Arc::clone(&guard),
+        );
+        let base = Inputs {
+            physical_if: "en0".into(),
+            gateway_ips: vec!["198.51.100.7".into()],
+            allow_networks: vec!["192.168.1.0/24".into()],
+            login_port: Some(443),
+            ..Inputs::default()
+        };
+        guard.install_login(&engine.holder(), &base).unwrap();
+        engine.start();
+
+        let reached = match state {
+            EngineState::LoggingIn => wait_for(WAIT, || states.lock().unwrap().iter().any(|(c, _)| *c == 2)),
+            EngineState::AwaitingPhone => wait_for(WAIT, || states.lock().unwrap().iter().any(|(c, _)| *c == 3)),
+            EngineState::AwaitingCode => wait_for(WAIT, || engine.info().challenge.is_some()),
+            EngineState::ReconnectingHeld => wait_for(WAIT, || {
+                std::fs::read_to_string(&spawn_log).map(|s| s.lines().count()).unwrap_or(0) >= 2
+                    && states.lock().unwrap().iter().any(|(c, _)| *c == 5)
+            }),
+            _ => unreachable!(),
+        };
+        assert!(reached, "failed to reach hung {state:?}");
+
+        let t0 = Instant::now();
+        engine.stop(false, true);
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                !guard.is_holding_locked() && stopped.load(Ordering::SeqCst) >= 1
+            }),
+            "V2/V4 violated: hung child in {state:?} did not StopKill and release pf within 5s"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(5), "StopKill in {state:?} took {:?}", t0.elapsed());
+        let flushes = std::fs::read_to_string(&pf_log)
+            .map(|s| s.lines().filter(|l| l.contains("-F rules")).count())
+            .unwrap_or(0);
+        assert!(flushes >= 1, "V2 violated: pf not flushed after StopKill in {state:?}");
+        drop(engine);
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Matrix sweep 8: Drop-protected DNS edits (`tunneldns:`), proxy/order edits (`proxy:`/`via:`),
+/// and site-list refresh (`update_direct_domains`) across all 8 engine states (V1, V4, V5).
+#[test]
+fn state_matrix_drop_protected_dns_proxy_and_sitelist_updates_v1_v4_v5() {
+    let tunnel_dns_line = r#"tunneldns:{"dns":{"primary":"198.51.100.53","doh":false,"fallback":{"target":"tunnel"}},"rules":["corp.example"]}"#;
+    let proxy_order_v1 = vec![
+        "proxy:0 socks5 127.0.0.1 1080".to_string(),
+        "proxy:1 http 127.0.0.1 8080".to_string(),
+        "via:0:domain:alpha.example".to_string(),
+        "via:1:domain:beta.example".to_string(),
+        tunnel_dns_line.to_string(),
+    ];
+    let proxy_order_v2 = vec![
+        "proxy:0 http 127.0.0.1 8080".to_string(),
+        "proxy:1 socks5 127.0.0.1 1080".to_string(),
+        "via:0:domain:beta.example".to_string(),
+        "via:1:domain:alpha.example".to_string(),
+        "domain:sitelist-refreshed.example".to_string(),
+        "full:exact-sitelist.example".to_string(),
+        tunnel_dns_line.to_string(),
+    ];
+
+    for &state in ALL_STATES {
+        let h = MatrixHarness::enter(&format!("cfg-{state:?}"), state, true);
+        let spawns_before = h.spawn_count();
+        let flushes_before = h.pf_flushes();
+        assert!(h.guard.is_holding_locked());
+
+        h.engine.update_direct_domains(proxy_order_v1.clone());
+        h.barrier();
+        h.engine.update_direct_domains(proxy_order_v2.clone());
+        h.barrier();
+
+        assert_eq!(h.pf_flushes(), flushes_before, "V1 violated during DNS/proxy/sitelist update in {state:?}");
+        assert!(h.guard.is_holding_locked(), "V1: guard must stay held in {state:?}");
+        let t0 = Instant::now();
+        let info = h.engine.info();
+        assert!(t0.elapsed() < Duration::from_secs(1), "V4: info() slow after config push in {state:?}");
+        if state != EngineState::ReconnectingHeld {
+            assert_eq!(h.spawn_count(), spawns_before, "V5 violated: extra spawn on config push in {state:?}");
+        }
+        if state == EngineState::AwaitingCode {
+            assert!(info.challenge.is_some(), "V3: AwaitingCode must keep challenge after config push");
+        }
+        h.cleanup();
+    }
+}
+
+/// Matrix sweep 9: Replacement / server switch handoff from paused, rejected, and kicked states (V1, V5).
+/// Verifies taking over the guard with a new server peer before stopping the old engine produces
+/// zero pf flushes (V1) and never triggers extra retries from the replaced engine (V5).
+#[test]
+fn state_matrix_replace_from_paused_rejected_kicked_v1_v5() {
+    for &state in &[
+        EngineState::PausedNoNetwork,
+        EngineState::StoppedRejected,
+        EngineState::StoppedKicked,
+    ] {
+        let h = MatrixHarness::enter(&format!("repl-{state:?}"), state, true);
+        let spawns_before = h.spawn_count();
+        h.guard.supersede_own_holders();
+        let next_holder = h.guard.new_own_holder();
+        let next_inputs = Inputs {
+            physical_if: "en0".into(),
+            gateway_ips: vec!["198.51.100.8".into()],
+            allow_networks: vec!["192.168.1.0/24".into()],
+            login_port: Some(443),
+            ..Inputs::default()
+        };
+        assert!(h.guard.install_login(&next_holder, &next_inputs).is_ok());
+
+        let flushes_before = h.pf_flushes();
+        h.engine.stop(true, true);
+        assert!(wait_for(Duration::from_secs(5), || h.stopped.load(Ordering::SeqCst) >= 1));
+        h.barrier();
+        assert_eq!(h.pf_flushes(), flushes_before, "V1: replacing {state:?} must not flush new pf");
+        assert!(h.guard.is_holding_locked(), "V1: replacement guard stays held");
+        assert_eq!(h.spawn_count(), spawns_before, "V5: old engine in {state:?} must not respawn");
+        h.guard.release(Some(&next_holder), network_guard::reason::USER);
+        h.cleanup();
+    }
+}
