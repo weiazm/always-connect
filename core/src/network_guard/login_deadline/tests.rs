@@ -371,3 +371,75 @@ fn restore_cancel_and_supersede_retire_only_the_matching_deadline() {
     assert_eq!(fixture.read("rules"), "");
     assert!(!fixture.read("calls").contains("-f -\n"));
 }
+
+#[test]
+fn verify_login_install_and_verify_and_deadline_accessors_cover_all_guards() {
+    let fixture = Fixture::new();
+
+    // 1. Empty physical interface rejected by arm_login_deadline.
+    let h0 = fixture.guard.new_own_holder();
+    assert_eq!(
+        fixture.guard.arm_login_deadline(
+            &h0,
+            "",
+            443,
+            uptime_ns().unwrap() + Duration::from_secs(2).as_nanos() as u64,
+        ),
+        0
+    );
+
+    // 2. Snapshot pending flag, update_login_networks while armed, and login_deadline_error.
+    assert!(!fixture.guard.has_pending_login_deadline_snapshot());
+    let token = fixture.arm(&h0, Duration::from_secs(3));
+    assert_ne!(token, 0);
+    assert!(fixture.guard.has_pending_login_deadline_snapshot());
+    assert_eq!(fixture.guard.login_deadline_error(token), None);
+    assert_eq!(fixture.guard.login_deadline_error(token ^ 1), None);
+    assert_eq!(fixture.guard.update_login_networks("directnet:198.51.100.0/24"), None);
+    assert_eq!(fixture.guard.finish_login_deadline(token, Vec::new()), Ok(()));
+    assert!(!fixture.guard.has_pending_login_deadline_snapshot());
+    assert!(
+        fixture.read("rules").contains("198.51.100.0/24"),
+        "update_login_networks during armed deadline must propagate to loaded rules"
+    );
+    assert!(!fixture.guard.release(None, reason::USER));
+
+    // 3. Timed-out deadline surfaces TIMEOUT via login_deadline_error(token) only for matching token.
+    let h_to = fixture.guard.new_own_holder();
+    let t_to = fixture.arm(&h_to, CUTOFF);
+    assert_ne!(t_to, 0);
+    fixture.until(|| {
+        fixture.guard.login_deadline_status(t_to) == LoginDeadlineStatus::TimedOutBlocked
+    });
+    assert_eq!(fixture.guard.login_deadline_error(t_to).as_deref(), Some(TIMEOUT));
+    assert_eq!(fixture.guard.login_deadline_error(t_to ^ 1), None);
+    assert!(!fixture.guard.release(None, reason::USER));
+
+    // 4. install_and_verify_login returns Ok(true) and verify_login checks every guard condition.
+    let h1 = fixture.guard.new_own_holder();
+    let login = Inputs::login("en0", vec![GATEWAY.into()], 443);
+    assert!(fixture.guard.verify_login(&h1).is_err(), "no hold yet must fail verify_login");
+    assert_eq!(fixture.guard.install_and_verify_login(&h1, &login), Ok(true));
+    assert_eq!(fixture.guard.verify_login(&h1), Ok(()));
+    assert!(fixture.guard.verify_login("cisco").is_err(), "wrong holder must fail verify_login");
+
+    // Mutating to connected or tunnel_if non-empty or superseding holder fails verify_login.
+    {
+        let mut s = fixture.guard.state.lock().unwrap();
+        s.record.as_mut().unwrap().connected = true;
+    }
+    assert!(fixture.guard.verify_login(&h1).is_err(), "connected hold must fail verify_login");
+    {
+        let mut s = fixture.guard.state.lock().unwrap();
+        s.record.as_mut().unwrap().connected = false;
+        s.record.as_mut().unwrap().inputs.tunnel_if = "utun5".into();
+    }
+    assert!(fixture.guard.verify_login(&h1).is_err(), "tunnel hold must fail verify_login");
+    {
+        let mut s = fixture.guard.state.lock().unwrap();
+        s.record.as_mut().unwrap().inputs.tunnel_if.clear();
+    }
+    fixture.guard.supersede_own_holders();
+    assert!(fixture.guard.verify_login(&h1).is_err(), "stale holder must fail verify_login");
+    assert!(!fixture.guard.release(None, reason::USER));
+}

@@ -1248,10 +1248,14 @@ fn guard_helpers_snapshots_and_locked_decisions_cover_all_boundaries() {
     let enabled_tool = write_pfctl_stub(dir.path(), "");
     let disabled_dir = tempfile::tempdir().unwrap();
     let disabled_tool = write_pfctl_stub(disabled_dir.path(), "if [ \"$*\" = \"-s info\" ]; then echo \"Status: Disabled\"; exit 0; fi\n");
+    let unknown_dir = tempfile::tempdir().unwrap();
+    let unknown_tool = write_pfctl_stub(unknown_dir.path(), "if [ \"$*\" = \"-s info\" ]; then echo \"mystery\"; exit 0; fi\n");
     let pf_en = Pfctl { path: Some(enabled_tool.to_string_lossy().into_owned()), token: None, bounded_load_attempts: 0, audit_child_timed_out: std::cell::Cell::new(false) };
     let pf_dis = Pfctl { path: Some(disabled_tool.to_string_lossy().into_owned()), token: None, bounded_load_attempts: 0, audit_child_timed_out: std::cell::Cell::new(false) };
+    let pf_unk = Pfctl { path: Some(unknown_tool.to_string_lossy().into_owned()), token: None, bounded_load_attempts: 0, audit_child_timed_out: std::cell::Cell::new(false) };
     assert_eq!(pf_en.pf_status_before(Instant::now() + Duration::from_secs(2)), PfStatus::Enabled);
     assert_eq!(pf_dis.pf_status_before(Instant::now() + Duration::from_secs(2)), PfStatus::Disabled);
+    assert_eq!(pf_unk.pf_status_before(Instant::now() + Duration::from_secs(2)), PfStatus::Unknown);
 
     // 2. Snapshot readers when idle vs connected vs blocking, plus wrong-holder release guard.
     let guard = Arc::new(Guard::new(Settings {
@@ -1393,4 +1397,178 @@ fn guard_helpers_snapshots_and_locked_decisions_cover_all_boundaries() {
     assert!(!guard.excludes_tunnel_dns_snapshot("utun5", std::net::Ipv4Addr::new(10, 0, 0, 54)));
     assert!(!guard.release(Some(&h4), reason::APP_GONE));
     assert_eq!(guard.last_release().map(|r| r.reason), Some(reason::APP_GONE.to_string()));
+}
+
+#[test]
+fn audit_pf_reload_direct_grace_and_login_flow_guards_kill_remaining_mutants() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pfctl.log");
+    let flag_disabled = dir.path().join("pf-disabled");
+    let flag_fail_unload = dir.path().join("fail-unload");
+    let flag_fail_table = dir.path().join("fail-table");
+    let tool = write_pfctl_stub(
+        dir.path(),
+        &format!(
+            r#"printf '%s\n' "$*" >> '{}'
+if [ "$*" = "-s info" ] && [ -f '{}' ]; then echo "Status: Disabled"; exit 0; fi
+case "$*" in
+    *"-F rules") if [ -f '{}' ]; then exit 1; fi ;;
+    *"-T "*) if [ -f '{}' ]; then exit 1; fi ;;
+esac
+"#,
+            log.display(),
+            flag_disabled.display(),
+            flag_fail_unload.display(),
+            flag_fail_table.display()
+        ),
+    );
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_millis(80),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+
+    // 1. was_superseded_locked & install_login / install_and_verify_login invalid input guards.
+    let h1 = guard.new_own_holder();
+    assert!(!guard.was_superseded_locked(&h1));
+    let mut bad_no_port = Inputs::login("en0", vec!["198.51.100.7".into()], 443);
+    bad_no_port.login_port = None;
+    assert!(guard.install_login(&h1, &bad_no_port).is_err());
+    assert!(guard.install_and_verify_login(&h1, &bad_no_port).is_err());
+    let mut bad_with_tun = Inputs::login("en0", vec!["198.51.100.7".into()], 443);
+    bad_with_tun.tunnel_if = "utun5".into();
+    assert!(guard.install_login(&h1, &bad_with_tun).is_err());
+    assert!(guard.install_and_verify_login(&h1, &bad_with_tun).is_err());
+
+    // 2. apply_locked: direct_table staging + table failure fallback + old_state_notice clear on connect.
+    let tunnel = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec![" 198.51.100.7 ".into(), "bad,comma".into(), "".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.0.0/16".into()],
+        local_dns_servers: vec!["192.168.1.1".into()],
+        direct_table: true,
+        strict_dns: true,
+        block_direct: false,
+        ..Inputs::default()
+    };
+    let generated = text(true, &tunnel).expect("valid tunnel rules");
+    assert!(generated.contains("198.51.100.7") && !generated.contains("bad,comma"));
+
+    std::fs::write(&flag_fail_table, "").unwrap();
+    assert!(guard.apply(&h1, false, &tunnel).is_some(), "table flush failure must keep base protection with error");
+    std::fs::remove_file(&flag_fail_table).unwrap();
+
+    *guard.old_state_notice.lock().unwrap() = Some("old notice".into());
+    assert_eq!(guard.apply(&h1, true, &tunnel), None);
+    assert_eq!(guard.old_state_notice(), None, "connected apply must clear old_state_notice");
+    assert!(guard.add_direct(&["203.0.113.5".into()]));
+
+    // 3. audit_pf: healthy skips reload; wrong/stale holder skips; cleared anchor reloads; disabled re-enables + reloads.
+    let load_count = || std::fs::read_to_string(dir.path().join("loads")).unwrap().lines().count();
+    let before_audit = load_count();
+    assert_eq!(guard.audit_pf(&h1), None);
+    assert_eq!(load_count(), before_audit, "healthy pf must not reload");
+    assert_eq!(guard.audit_pf("cisco"), None);
+    assert_eq!(load_count(), before_audit, "wrong holder must not reload");
+
+    // Clear anchor rules externally: audit_pf must restore our anchor.
+    std::fs::write(dir.path().join("rules"), "# empty\n").unwrap();
+    assert_eq!(guard.audit_pf(&h1), None);
+    assert!(load_count() > before_audit, "cleared anchor must trigger reload");
+
+    // Disable pf externally: audit_pf must drop token, re-enable (-E), and reload.
+    let before_disable = load_count();
+    let enables_before = std::fs::read_to_string(&log).unwrap().lines().filter(|l| *l == "-E").count();
+    std::fs::write(&flag_disabled, "").unwrap();
+    // audit_pf calls acquire_enable -> -E, then confirm_active -> -s info; remove flag only if -E succeeds?
+    // Even if confirm_active sees Disabled and returns error, audit_pf MUST have dropped token & invoked -E!
+    let _ = guard.audit_pf(&h1);
+    std::fs::remove_file(&flag_disabled).unwrap();
+    let enables_after = std::fs::read_to_string(&log).unwrap().lines().filter(|l| *l == "-E").count();
+    assert!(enables_after > enables_before, "externally disabled pf must drop stale token and run -E");
+    assert!(load_count() > before_disable);
+    // Restore clean confirmed state.
+    assert_eq!(guard.audit_pf(&h1), None);
+
+    // 4. allow_login_flow rejects connected/tunnel/wrong/stale/suppressed holds.
+    let flow = crate::relay::DatagramFlow {
+        listener: 45020,
+        source: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 10), 54325),
+        peer: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 7), 443),
+        interface: "en0".into(),
+    };
+    assert!(!guard.allow_login_flow(&h1, &flow), "tunnel hold must reject allow_login_flow");
+    assert!(!guard.allow_login_flow("cisco", &flow), "wrong holder must reject allow_login_flow");
+
+    // 5. refresh_bootstrap_dns when superseded: identical physical+servers skips load; changing either reloads.
+    guard.supersede_own_holders();
+    assert!(guard.was_superseded_locked(&h1));
+    let before_dns = load_count();
+    assert!(guard.refresh_bootstrap_dns("en0", &["192.168.1.1".into()]));
+    assert_eq!(load_count(), before_dns, "unchanged bootstrap DNS must not reload");
+    assert!(guard.refresh_bootstrap_dns("en0", &["192.168.1.9".into()]));
+    assert!(load_count() > before_dns, "changed DNS server must reload");
+    let after_srv = load_count();
+    assert!(guard.refresh_bootstrap_dns("en2", &["192.168.1.9".into()]));
+    assert!(load_count() > after_srv, "changed physical_if must reload");
+
+    // 6. adopt_at_start reloads persisted direct addresses (-T add 203.0.113.5).
+    let restarted = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_millis(80),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    let adds_before = std::fs::read_to_string(&log).unwrap().matches("-T add 203.0.113.5").count();
+    restarted.adopt_at_start();
+    let adds_after = std::fs::read_to_string(&log).unwrap().matches("-T add 203.0.113.5").count();
+    assert!(adds_after > adds_before, "adopt_at_start must reload saved direct addresses");
+    restarted.owner_attached();
+
+    // 7. Grace hook: cancelled first grace does not fire; second unattached grace fires; unload failure while unattached re-arms grace.
+    let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fired_c = fired.clone();
+    restarted.set_on_grace_expired(Arc::new(move || {
+        fired_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    assert!(restarted.owner_lost(true));
+    restarted.owner_attached();
+    restarted.owner_attached(); // bumps grace_generation twice (kills += 1 -> *= 1)
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 0, "re-attached owner must cancel grace");
+
+    assert!(restarted.owner_lost(true));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fired.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1, "expired grace must fire on_grace_expired");
+
+    // Failed unload when owner_present == false must re-arm grace for retry.
+    std::fs::write(&flag_fail_unload, "").unwrap();
+    assert!(restarted.release(None, reason::APP_GONE));
+    assert!(restarted.state.lock().unwrap().grace.is_some(), "failed unload while unattached must re-arm grace");
+    std::fs::remove_file(&flag_fail_unload).unwrap();
+    restarted.owner_attached();
+    assert!(!restarted.release(None, reason::USER));
+
+    // 8. Pfctl::audit_input size limit: 512 KiB passes, 512 KiB + 1 byte is rejected.
+    let size_tool = dir.path().join("pfctl-size");
+    std::fs::write(
+        &size_tool,
+        "#!/bin/sh\nhead -c \"$1\" /dev/zero | tr '\\0' 'a'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&size_tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let pf_sz = Pfctl {
+        path: Some(size_tool.to_string_lossy().into_owned()),
+        token: None,
+        bounded_load_attempts: 0,
+        audit_child_timed_out: std::cell::Cell::new(false),
+    };
+    assert!(pf_sz.audit(&["524288"], Instant::now() + Duration::from_secs(5)).is_ok());
+    assert!(pf_sz.audit(&["524289"], Instant::now() + Duration::from_secs(5)).is_err());
 }
