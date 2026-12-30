@@ -289,7 +289,10 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
 
     /// No App attached and no session running or retrying.
     var isIdle: Bool {
-        queue.sync { clients.isEmpty && activeParameters == nil && !NetworkGuard.shared.hasPendingLoginDeadlineLocked && proxyOnly == nil }
+        queue.sync {
+            clients.isEmpty && activeParameters == nil && stoppingEngine == nil
+                && !NetworkGuard.shared.hasPendingLoginDeadlineLocked && proxyOnly == nil
+        }
     }
 
     func addClient(_ connection: NSXPCConnection) {
@@ -754,25 +757,38 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
         loginTracker.forgetUnreachableCachedPeer(in: CLIOrchestrator.defaultSupportDir)
         relay = nil
         if reason == NetworkGuard.Reason.user { userReleased = true }
-        // Supersede before releasing so an engine mid-network-change cannot
-        // re-install PF rules after disconnect flushed them (§141).
-        if let engine, activeParameters != nil {
-            engine.stop()
+        // Hand off the active engine to stoppingEngine immediately so an
+        // immediate reconnect with the same or different parameters is never
+        // swallowed by activeParameters deduplication, while late callbacks
+        // from the outgoing engine cannot clobber the new session (§145.1).
+        let outgoing = (activeParameters != nil) ? engine : nil
+        if let outgoing {
+            stoppingEngine = outgoing
+            engine = nil
+            activeParameters = nil
         }
-        NetworkGuard.shared.supersedeOwnHolders()
-        NetworkGuard.shared.release(holder: nil, reason: reason)
-        if engine != nil && activeParameters != nil {
-            // Stop already signaled above; openconnect's exit restores routes.
-        } else if let stoppingEngine {
-            let generation = startGeneration
-            stoppingEngine.stop { [weak self] in
+        let generation = startGeneration
+        let finishStop: (CLIOrchestrator) -> Void = { stopping in
+            stopping.stop { [weak self] in
                 guard let self else { return }
                 self.queue.async {
+                    if self.stoppingEngine === stopping { self.stoppingEngine = nil }
                     guard self.startGeneration == generation else { return }
-                    self.stoppingEngine = nil
                     self.publishManualStop()
                 }
             }
+        }
+        // Signal stop and supersede before releasing so an engine mid-network-
+        // change cannot re-install PF rules after disconnect flushed them (§141).
+        if let outgoing {
+            finishStop(outgoing)
+        }
+        NetworkGuard.shared.supersedeOwnHolders()
+        NetworkGuard.shared.release(holder: nil, reason: reason)
+        if outgoing != nil {
+            // Stop and manual-stop callback already armed above; openconnect's exit restores routes.
+        } else if let stopping = stoppingEngine {
+            finishStop(stopping)
         } else {
             engine = nil
             activeParameters = nil

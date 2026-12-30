@@ -7972,3 +7972,19 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 合法装载入口逐一确认无误伤：`adopt_at_start` 仅在启动时运行（`suppressed == 0`）；受保护登录（`startLoginHolder`）与带保护启动（`startEngineNow`）均先恢复允许并递增 `own_generation`；出口保护强制依赖 `dropProtection == true`；`take_over_held_set` 自身按 `drop_protection` 判定释放或接管；
   - `oc_engine::Shared` 同步记录最新开关代次，快速「开 → 关 → 开」与「关 → 开 → 关」连续切换时跳过被覆盖的中间事件，并在最终为「开」且当前未持锁拦截时重新装载 PF。
 - **验证级别**：Rust 单测（`disable_drop_protection_and_release_suppresses_queued_loads_without_error_and_enable_restores`、`drop_protection_off_mid_queued_loads_never_ghost_reloads_and_rapid_toggles_converge`）与 Swift 整环（`scripts/session-test.sh` `DROP-19`：`drop-off-queued-no-ghost-reload`、`drop-off-then-proxy-only`、`drop-off-crash-restart-clean`、`drop-protection-rapid-toggles`），并经慢 `pfctl` 190 组合矩阵与 100 次连续重跑验证。
+
+## 一百四十五、操作重叠与断开收尾交接（2026-12-30）
+
+### 145.1 断开收尾移交 `stoppingEngine` 防止立即重连被吞与旧回调覆盖
+- **现象与根因**：慢 `pfctl` 重叠矩阵（`disconnect-slow-flush x connect-same`，v0.7.33 对照亦复现）发现：`HelperSession.releaseEverythingLocked` 向活跃引擎发 `engine.stop()` 并释放 PF 后立即回复 `disconnect`，但未把 `self.engine` / `self.activeParameters` 清空或移交 `stoppingEngine`（等到异步 `onTerminal` 才清）。在旧引擎退出或慢 `pfctl -F` 收尾窗口内，若用户立即用相同参数发起 `connect()`，会命中 `self.activeParameters == parameters` 去重并静默返回 `true`；随后旧引擎 `onTerminal` 把会话置回 `disconnected`，用户最后一次「连接」被丢弃。
+- **修复（`Sources/Helper/HelperDaemon.swift`）**：
+  - `releaseEverythingLocked` 立即将活跃引擎移交 `stoppingEngine` 并清空 `engine = nil`、`activeParameters = nil`，在 `supersedeOwnHolders()` / `release()` 之前以 `startGeneration` 守卫登记 `stopping.stop(completion:)`；
+  - 回调内先按对象引用清 `stoppingEngine = nil`，再校验 `self.startGeneration == generation` 决定是否 `publishManualStop()`；
+  - `isIdle` 增加 `stoppingEngine == nil` 守卫，避免后台服务在旧引擎退出收尾完成前提前空闲自退。
+- **四条保证**：
+  1. 断开后马上以相同或不同参数连接，均经 `startEngine` 等旧引擎退出后只登录一次（不多触发手机确认）；
+  2. 旧引擎迟到的 `onState` / `onTerminal` / `publishManualStop` 被对象引用与 `startGeneration` 拦截，绝不覆盖新连接状态；
+  3. 连续点击「断开 → 连接 → 断开」，被覆盖的中间连接返回 `false` 且不拉起新登录，最终收敛为断开并在 5 秒内恢复直连；
+  4. 断开后 5 秒内恢复直连不变。
+- **额外规则一致性校验**：已连接且开启断线保护时连续点击「关 → 开」，在 1 秒内恢复完整拦截规则且规则全文与关闭前完全一致（含 `<ac_direct>`、放行网段、隧道口与 `block drop out quick all`）。
+- **验证级别**：Swift 整环（`scripts/session-test.sh` 登记为 `OVL-01`、`OVL-02`：`disconnect-reconnect-same-server`、`disconnect-reconnect-switch-server`、`disconnect-connect-disconnect`、`drop-off-on-restores-identical-rules`），经 GitHub CI macOS 整环验证。

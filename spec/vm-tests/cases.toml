@@ -7292,6 +7292,51 @@ refs = ["DESIGN §一百四十四"]
 notes = "2026-12-30 慢 pfctl 重叠矩阵发现 0.7.34 提交 1a370500 的另一处退步（v0.7.33 对照 PASS）：HelperDaemon.setDropProtection(false) 在 engine != nil 时先调 release 再异步入队 Event::DropProtection(false)，排在前面的引擎事件会在释放后重新 pfctl -E / -f - 封网并写回 guard.json。改为在 NetworkGuard::state 锁内原子抑制当前代次并释放，引擎同锁跳过不报错，连续切换跳过陈旧事件并在开→关→开时重装 PF。"
 
 [[case]]
+id = "OVL-01"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh disconnect-reconnect-same-server"
+timeout_sec = 180
+title = "断开收尾期立即重连同/异服务器只登录一次且断连断收敛"
+run = [
+  "scripts/session-test.sh disconnect-reconnect-same-server",
+  "scripts/session-test.sh disconnect-reconnect-switch-server",
+  "scripts/session-test.sh disconnect-connect-disconnect",
+]
+expect = [
+  "断开收尾期立即以相同或不同参数连接，均只登录一次且旧引擎迟到的 disconnected 不覆盖新连接",
+  "连续点击断开→连接→断开，被覆盖的连接返回 false 且不拉起新登录，5 秒内恢复直连并收敛为断开",
+]
+refs = ["DESIGN §一百四十五"]
+notes = "2026-12-30 慢 pfctl 重叠矩阵（disconnect-slow-flush x connect-same）发现：releaseEverythingLocked 未把活跃引擎移交 stoppingEngine 导致立即同参重连被 activeParameters 去重吞掉、随后被旧引擎 onTerminal 置回 disconnected（v0.7.33 已存在）。改为立即移交 stoppingEngine 并按 startGeneration 守卫停止回调。"
+
+[[case]]
+id = "OVL-02"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh drop-off-on-restores-identical-rules"
+timeout_sec = 120
+title = "已连接时断线保护关开连点 1 秒内恢复与关前一致的完整拦截规则"
+run = ["scripts/session-test.sh drop-off-on-restores-identical-rules"]
+expect = [
+  "已连接开启断线保护并带分流直连与放行网段时，连续关→开后 1 秒内恢复完整拦截，且当前规则全文与关闭前完全一致",
+]
+refs = ["DESIGN §一百四十五"]
+notes = "核验断线保护快速关→开不只看 isHoldingLocked，还逐字比对恢复后的 PF 规则全文（含 <ac_direct>、放行网段、隧道口与 block drop out quick all）与关闭前完全一致，且在 1 秒内完成。"
+
+[[case]]
 id = "OBS-00"
 feature = "network-incidents"
 type = "functional"
