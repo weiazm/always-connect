@@ -84,3 +84,6 @@ pub fn reset_child_signals(cmd: &mut std::process::Command) {
 }
 
 pub mod on_demand;
+
+#[cfg(test)]
+mod boundary_input_tests;

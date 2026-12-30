@@ -7972,3 +7972,13 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 合法装载入口逐一确认无误伤：`adopt_at_start` 仅在启动时运行（`suppressed == 0`）；受保护登录（`startLoginHolder`）与带保护启动（`startEngineNow`）均先恢复允许并递增 `own_generation`；出口保护强制依赖 `dropProtection == true`；`take_over_held_set` 自身按 `drop_protection` 判定释放或接管；
   - `oc_engine::Shared` 同步记录最新开关代次，快速「开 → 关 → 开」与「关 → 开 → 关」连续切换时跳过被覆盖的中间事件，并在最终为「开」且当前未持锁拦截时重新装载 PF。
 - **验证级别**：Rust 单测（`disable_drop_protection_and_release_suppresses_queued_loads_without_error_and_enable_restores`、`drop_protection_off_mid_queued_loads_never_ghost_reloads_and_rapid_toggles_converge`）与 Swift 整环（`scripts/session-test.sh` `DROP-19`：`drop-off-queued-no-ghost-reload`、`drop-off-then-proxy-only`、`drop-off-crash-restart-clean`、`drop-protection-rapid-toggles`），并经慢 `pfctl` 190 组合矩阵与 100 次连续重跑验证。
+
+## 一百四十六、乙批测试覆盖：状态×事件表、落盘文件、升级、边界输入与显示一致（2026-12-30）
+
+### 146.4 C-07 边界输入测试矩阵（`EDGE-01`～`EDGE-04`）
+
+- **凭据与 Group 特殊字符（`EDGE-01`）**：`core/src/boundary_input_tests.rs` 覆盖 9 组特殊字符（双引号、单引号、空格、`&`/`<`/`>`、反斜杠、`DOMAIN\user`、`user@domain`、中文、表情、前后空白、shell 元字符、空 Group），经真实 `oc_engine` 送入模拟 openconnect，验证 argv 与 stdin 逐字节无损、空 Group 不传 `--authgroup`、`redact()` 零泄露。
+- **国际化域名（`EDGE-02`）**：验证 Punycode（`xn--...`）在 `SplitRules`、`egress_control::valid_rule`、`config_share`、`cisco_import` 中一致匹配，非 ASCII Unicode 域名被安全拒收或跳过不崩溃。
+- **上万条规则与 64KB+ 超长单行（`EDGE-03`）**：验证 12,000 条 `SplitRules` 构建与 1,000 次查询快速准确、超 `MAX_MATCHES`（20,000）出口规则与超 1 MiB 配置分享被安全拒绝、1,500 条 CIDR 经 `pf::generate` 正确去重、70KB 超长单行在规则/脱敏/XML 解析中无崩溃。
+- **命令行与控制套接字边界（`EDGE-04`）**：`core/src/control/mod.rs` 新增 `boundary_input_cli_and_wire_edges`，验证超 1 MiB 线消息、原始多行帧、`\0` / `\u0000` 空字节、200 层深嵌套 JSON 均安全拒绝，64KB 合法参数及含换行/引号/中文/表情的 CLI 参数单行 JSON 转义无损通过。
+- **验证级别**：Rust 单测（Linux + macOS CI，不触碰真实网络与系统状态）。同时记录待父线程评估的产品边界隐患（见汇报）：密码含 `\n` 经 openconnect stdin 可能残留给后续表单、跨行 `<password>` 的单行 `redact` 漏脱敏、以及 `oc_engine` 子进程无换行超长单行缓冲上限。

@@ -8502,3 +8502,83 @@ expect = [
 ]
 refs = ["DESIGN §139.5"]
 notes = "提前排查 F-30：代理网卡在本机终结 TCP，上游无保活且换网不重置导致空闲连接无限挂死"
+
+[[case]]
+id = "EDGE-01"
+feature = "own-connection"
+type = "edge"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test boundary_input_tests"
+timeout_sec = 180
+title = "用户名、密码、Group 含引号、空格、&、<、反斜杠、中文、表情、前后空白、域前缀与空 Group"
+run = ["cd core && cargo test boundary_input_tests"]
+expect = [
+  "全部 9 组特殊字符凭据与空 Group 经 oc_engine 完整无损送达 openconnect 参数数组与 stdin，无 shell 注入或空白裁剪丢失",
+  "redact() 对所有特殊字符密码的 <password> 与 webvpn= 均完全脱敏零泄露",
+]
+refs = ["DESIGN §146.4"]
+
+[[case]]
+id = "EDGE-02"
+feature = "split-direct"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test boundary_input_tests"
+timeout_sec = 180
+title = "国际化域名（Punycode 与非 ASCII Unicode）在规则、出口、配置分享与 Cisco 导入中的边界行为"
+run = ["cd core && cargo test boundary_input_tests"]
+expect = [
+  "Punycode（xn--...）在 SplitRules、出口规则、配置分享与 Cisco 导入中一致生效且大小写无关",
+  "非 ASCII Unicode 域名被安全拒收或跳过不崩溃，不误放行也不产生未处理异常",
+]
+refs = ["DESIGN §146.4"]
+
+[[case]]
+id = "EDGE-03"
+feature = "split-direct"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test boundary_input_tests"
+timeout_sec = 180
+title = "上万条规则（12,000 条）与 64KB+ 超长单行在规则引擎、出口保护、pf 生成与配置解析中的性能与上限保护"
+run = ["cd core && cargo test boundary_input_tests"]
+expect = [
+  "12,000 条 SplitRules 加载与 1,000 次匹配在 5 秒内准确完成；超过 MAX_MATCHES 的出口配置与超过 1 MiB 的分享文件被安全拒绝",
+  "64KB+ 超长单行经 SplitRules、pf::generate、redact()、cisco_import 处理均无栈溢出与崩溃",
+]
+refs = ["DESIGN §146.4"]
+
+[[case]]
+id = "EDGE-04"
+feature = "cli-control"
+type = "edge"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test control"
+timeout_sec = 180
+title = "命令行与控制套接字对超长参数（>1 MiB / 64KB）、换行符、空字节、深嵌套 JSON 的边界处理"
+run = ["cd core && cargo test control"]
+expect = [
+  "超 1 MiB 消息、原始多行帧、字符串/路径含 \\0 或 \\u0000、200 层深嵌套 JSON 均被安全拒绝且无栈溢出",
+  "64KB 合法参数与含换行/引号/中文/表情的 CLI 参数经单行 JSON 转义无损通过协议校验",
+]
+refs = ["DESIGN §146.4"]

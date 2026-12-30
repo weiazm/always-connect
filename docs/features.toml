@@ -32,6 +32,7 @@
 "111" = "来宾 DNS 夹具的首次启动等待与失败记录，属于仓库测试。"
 "118" = "低版本 macOS 界面布局、长服务器名截断与分组表单脚注对齐兼容修复，属于现有界面的兼容性修复。"
 "141" = "提前排查 F-01～F-06 的来宾回归用例与随机组合演练 CHAOS-01，属于仓库测试。"
+"146" = "乙批测试覆盖（C-04 状态×事件矩阵、C-05 落盘文件、C-06 升级兼容、C-07 边界输入、C-15 显示一致），属于仓库测试与门禁。"
 
 [[feature]]
 id = "network-incidents"
@@ -90,7 +91,7 @@ diagnostics_bundle = "split"
 share = "split.direct"
 uninstall = "清除直连设置与路由"
 cli = ["split.direct.set", "split.status"]
-tests = ["scripts/list-rules-test.sh", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh", "scripts/control-test.sh"]
+tests = ["scripts/list-rules-test.sh", "scripts/dns-forwarder-test.sh", "scripts/config-share-test.sh", "scripts/control-test.sh", "core/src/boundary_input_tests.rs"]
 mac_proof = "L40"
 
 [[feature]]
