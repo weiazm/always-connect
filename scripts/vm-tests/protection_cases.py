@@ -268,7 +268,7 @@ def network
   { interface: interface, gateway: gateway, mac: mac, lan: "#{lan}/#{lan.prefix}", address: address }
 end
 
-def restore_dhcp_service(account, route)
+def restore_dhcp_service(account, route, expect_custom_dns: true)
   guard!(account, 40)
   raise 'The protection anchor is still active' unless anchor.fetch(:rules).zero?
   interface = route.fetch(:interface)
@@ -278,7 +278,9 @@ def restore_dhcp_service(account, route)
   raise 'Expected one configured guest NAT service' unless services.one?
   service = services.first
   dns = read_command(tool, '-getdnsservers', service).split
-  raise 'Expected the guest DNS fixture on the original address' unless dns == [route.fetch(:address)]
+  if expect_custom_dns
+    raise 'Expected the guest DNS fixture on the original address' unless dns == [route.fetch(:address)]
+  end
   raise 'Expected the guest NAT service to be enabled' unless read_command(tool, '-getnetworkserviceenabled', service).strip == 'Enabled'
 
   begin
@@ -293,8 +295,8 @@ def restore_dhcp_service(account, route)
       nil
     end
     nameservers = read_command('/usr/sbin/scutil', '--dns').scan(/^\s*nameserver\[\d+\]\s*:\s*(\S+)\s*$/).flatten
-    current && current.values_at(:interface, :gateway, :address) == route.values_at(:interface, :gateway, :address) &&
-      (dns - nameservers).empty?
+    dns_ready = expect_custom_dns ? (dns - nameservers).empty? : !nameservers.empty?
+    current && current.values_at(:interface, :gateway, :address) == route.values_at(:interface, :gateway, :address) && dns_ready
   end
   { original_dhcp_route: true, configured_resolver_active: true }
 end
@@ -857,9 +859,10 @@ wait_for(observer_limit, 'The guest observer exceeded its deadline') do
         answer(directory, name, account, dhcp_renew(account, route))
       when 'restore-dhcp-service'
         allowed = (%w[DROP-05 DROP-06].include?(case_id) && File.file?(File.join(directory, 'capture-result.reply'))) ||
-          case_id == 'OFF-01'
+                  case_id == 'OFF-01' ||
+                  (case_id == 'DROP-02' && File.file?(File.join(directory, 'renew-dhcp.reply')))
         raise 'Unexpected DHCP cleanup request' unless allowed && route && !worker&.alive?
-        answer(directory, name, account, restore_dhcp_service(account, route))
+        answer(directory, name, account, restore_dhcp_service(account, route, expect_custom_dns: case_id != 'DROP-02'))
       end
     rescue StandardError => error
       answer(directory, name, account, { error: error.message })

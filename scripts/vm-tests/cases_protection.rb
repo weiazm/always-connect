@@ -142,11 +142,15 @@ def protection_cleanup(id, address)
   end
   protection_disconnect(id, 12)
   wait_until(8, 'The guest did not recover HTTPS for guarded rollback') { protection_https(address).zero? }
-  if (%w[DROP-05 DROP-06].include?(id) && File.file?(File.join(lifecycle_case_dir(id), 'capture-result.reply')) ||
-      id == 'OFF-01') && !https_probe('--head', '--max-time', '2').last.success?
+  needs_dhcp_restore =
+    ((%w[DROP-05 DROP-06].include?(id) && File.file?(File.join(lifecycle_case_dir(id), 'capture-result.reply')) ||
+      id == 'OFF-01') && !https_probe('--head', '--max-time', '2').last.success?) ||
+    (id == 'DROP-02' && File.file?(File.join(lifecycle_case_dir(id), 'renew-dhcp.reply')))
+  if needs_dhcp_restore
     # ipconfig restores an address, but it may leave a temporary service
-    # without the original system resolver. Restore the configured NAT service
-    # only after the packet capture and blocked-access assertions are done.
+    # without the original system resolver (or alter scutil --dns state).
+    # Restore the configured NAT service only after the packet capture and
+    # blocked-access assertions are done.
     protection_request(id, 'restore-dhcp-service', seconds: 28)
     wait_until(20, 'The guest system DNS and HTTPS did not recover for guarded rollback') do
       https_probe('--head', '--max-time', '2').last.success?

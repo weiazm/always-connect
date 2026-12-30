@@ -54,6 +54,19 @@ class FlowUI(GuestUI):
         row = self.label_in(kind, label, bottom=bottom)
         self.point(row["x"], row["y"])
 
+    def hover_click_in(self, kind, label, *, bottom=False):
+        """Move the pointer onto the button first, re-read its position, then click.
+
+        Matches a real user pointing at the bottom toolbar: once the pointer enters
+        the toolbar, PanelController locks window height (DESIGN §152.3) so async
+        panel growth cannot push the button away before the click lands.
+        """
+        row = self.label_in(kind, label, bottom=bottom)
+        with self.screen() as screen:
+            screen.move(round(row["x"] * screen.width), round(row["y"] * screen.height))
+        row = self.label_in(kind, label, bottom=bottom)
+        self.point(row["x"], row["y"])
+
     def pixel(self, x, y):
         with self.screen() as screen:
             screen.click(round(x), round(y))
@@ -446,10 +459,10 @@ def case_ui_07(guest, output):
         _phase(guest, output, "connected", seconds=110)
         ui.panel()
         ui.text("Cisco 已连接", read=ui.panel_rows)
-        ui.click_in("menu-panel", "恢复网络", bottom=True)
+        ui.hover_click_in("menu-panel", "恢复网络", bottom=True)
         ui.expect("恢复网络 did not ask first", lambda rows: len(rows) == 2,
                   read=lambda: ui.labels("恢复网络", ui.window("menu-panel")), seconds=5)
-        ui.click_in("menu-panel", "退出", bottom=True)
+        ui.hover_click_in("menu-panel", "退出", bottom=True)
         ui.text("断开并退出", read=ui.panel_rows)
         fits("two-questions")
         ui.cisco_switch("已连接", True)
