@@ -441,6 +441,36 @@ class GatewayTest(unittest.TestCase):
                 self.assertEqual(headers.get_all("X-CSTP-Split-Exclude", []), declared)
             (self.control / "split-exclude").touch()
 
+    def test_mtu_cap_header_and_oversized_packet_drop(self):
+        (self.control / "mtu-cap").write_text("1200\n", encoding="utf-8")
+        with self.connect_tls() as peer:
+            status, headers, _ = self.tunnel(peer, self.login(peer))
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("X-CSTP-MTU"), "1200")
+            # Oversized DATA frame (> 1200 bytes) is silently dropped; small DPD still answers.
+            oversized = frame(0, packet(TARGET, 1, b"\x08\x00" + b"\x00" * 1220))
+            peer[0].sendall(oversized + frame(3))
+            self.assertEqual(self.read_frame(peer), (4, b""))
+        dropped = self.events("mtu-dropped")
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual(dropped[0]["cap"], 1200)
+        self.assertGreater(dropped[0]["size"], 1200)
+
+    def test_session_timeout_disconnects_and_invalidates_cookie(self):
+        (self.control / "session-timeout").write_text("1\n", encoding="utf-8")
+        with self.connect_tls() as peer:
+            cookie = self.login(peer)
+            status, headers, _ = self.tunnel(peer, cookie)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("X-CSTP-Session-Timeout"), "1")
+            kind, payload = self.read_frame(peer)
+            self.assertEqual(kind, 5)  # CSTP DISCONNECT
+            self.assertIn(b"Session timeout", payload)
+        self.assertEqual(len(self.events("session-timeout")), 1)
+        # Reusing the expired cookie must be rejected with 401.
+        with self.connect_tls() as retry:
+            self.assertEqual(self.tunnel(retry, cookie)[0], 401)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

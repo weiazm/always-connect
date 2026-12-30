@@ -8476,3 +8476,441 @@ expect = [
 ]
 refs = ["DESIGN §139.5"]
 notes = "提前排查 F-30：代理网卡在本机终结 TCP，上游无保活且换网不重置导致空闲连接无限挂死"
+
+# ───────────────────────── C-08 网络环境（DESIGN §148） ─────────────────────────
+
+[[case]]
+id = "ENV-01"
+feature = "drop-protection"
+type = "complex"
+priority = "P1"
+method = "vm-approx"
+group = "network-faults"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["fault_worker", "tls_cert", "guarded_run"]
+entry = "py:env_time_soak_cases:case_env_01"
+timeout_sec = 260
+title = "纯 IPv6 环境（无 IPv4 地址与 DNS）下代理暂停、出口保护故障关闭、断线保护拦截且恢复 IPv4 后复原"
+actions = ["connect", "disconnect", "drop-protection.set", "egress.set", "split.proxy.set", "status"]
+steps = [
+  "在来宾内清掉 en0 的 IPv4 并配置文档 IPv6 地址、静态路由器与 IPv6 DNS（ipv6-only）",
+  "验证只开分流代理自动暂停并提示无可用 IPv4 DNS，打开出口保护保持故障关闭",
+  "打开断线保护尝试连接，验证防火墙规则保持拦截；随后断开并恢复 IPv4 验证直连与分流代理恢复",
+]
+expect = [
+  "无 IPv4 DNS 时分流代理自动暂停并给出中文提示；出口保护激活时保持故障关闭拦截",
+  "断线保护期间防火墙拦截规则有效，无静默放通；恢复 IPv4 后直连与代理恢复正常",
+]
+refs = ["DESIGN §148"]
+notes = "来宾内清掉 IPv4 并配置文档 IPv6 路由与 DNS 闭环验证暂停/故障关闭/拦网/复原；与真实运营商 NAT64 路由器的差别和风险见 DESIGN §148.2，并由 ENV-09 补充 NAT64 前缀不漏与断开必解封验证"
+
+[[case]]
+id = "ENV-02"
+feature = "own-connection"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "network-faults"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_env_02"
+timeout_sec = 280
+title = "小 MTU 与静默丢弃超长包环境下登录、8 KiB 隧道传输、分流代理、断线保护与断开恢复正常"
+actions = ["connect", "disconnect", "split.proxy.set", "status"]
+steps = [
+  "物理网卡 en0 设 MTU 1280，模拟网关下发 X-CSTP-MTU 1200 并静默丢弃超过 1200 字节的 DATA 帧",
+  "建立自建隧道并核对 utun MTU 为 1200，经隧道访问 8 KiB HTTPS 响应并验证分流代理与 DNS",
+  "触发隧道掉线核对断线保护零泄漏并重连，最后 5 秒内断开恢复直连",
+]
+expect = [
+  "协商 MTU 生效且 8 KiB 响应正常传输，分流代理与 DNS 可用",
+  "掉线期间物理口零公网泄漏，重连与 5 秒内断开恢复直连均通过",
+]
+refs = ["DESIGN §148"]
+
+[[case]]
+id = "ENV-03"
+feature = "route-ownership"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "network-faults"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_env_03"
+timeout_sec = 280
+title = "同一网络 DHCP 续租更换本端 IPv4 时不漏网，隧道、分流代理与 DNS 恢复且断开复原"
+actions = ["connect", "disconnect", "split.proxy.set", "status"]
+steps = [
+  "连着自建隧道并开启断线保护与分流代理，保持同一路由器将 en0 本端 IP 换成同网段新地址（dhcp-renew-ip）",
+  "全程在物理网卡抓包核对零泄漏，等待隧道与代理恢复后验证隧道 DNS、站点与代理 HTTPS",
+  "恢复原 DHCP 地址并主动断开，核对 5 秒内恢复直连",
+]
+expect = [
+  "换 IP 全程物理网卡零公网泄漏，隧道与分流代理自动恢复且状态无报错",
+  "断开后 5 秒内恢复直连，无残留规则",
+]
+refs = ["DESIGN §148"]
+
+[[case]]
+id = "ENV-04"
+feature = "own-connection"
+type = "complex"
+priority = "P1"
+method = "vm-approx"
+group = "network-faults"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_env_04"
+timeout_sec = 280
+title = "手机热点样式窄 /28 子网（网关兼 DNS）下登录、断线保护、分流代理与断开恢复正常"
+actions = ["connect", "disconnect", "split.proxy.set", "status"]
+steps = [
+  "在来宾内创建窄 /28 掩码（255.255.255.240）首选网络，路由器同时作为 DNS（second-interface hotspot）",
+  "完成登录并验证隧道 DNS、站点、分流代理与 DNS，再触发掉线核对物理口零泄漏并重连",
+  "主动断开核对 5 秒内恢复直连",
+]
+expect = [
+  "窄 /28 首选网段下登录、分流代理与 DNS 全部正常，断线保护零泄漏",
+  "断开后 5 秒内恢复直连",
+]
+refs = ["DESIGN §148"]
+notes = "来宾以用户态网络 /28 窄子网 + 网关兼 DNS 模拟手机热点路由与掩码，并由 ENV-09 用真实 172.20.10.0/28 闭环验证不越界放行与断开解封；与真实手机硬件热点的差别和风险见 DESIGN §148.2"
+
+[[case]]
+id = "ENV-05"
+feature = "split-proxy"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "network-faults"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = true
+requires = ["fault_worker", "tls_cert", "guarded_run"]
+entry = "py:env_time_soak_cases:case_env_05"
+timeout_sec = 260
+title = "另一张 utun 抢占默认路由与 DNS 时暂停代理并准确提示，断线保护仍拦截且撤销后自动恢复"
+actions = ["checkup", "connect", "disconnect", "drop-protection.set", "egress.set", "split.proxy.set", "status"]
+steps = [
+  "在来宾内创建真实竞争 utun 并抢占默认路由与 DNS（other-vpn）",
+  "核对只开分流代理暂停并提示别的 VPN 接管、体检发出邻居警告、开启出口保护时保持故障关闭",
+  "打开断线保护发起连接核对公网仍被拦截（不经竞争 utun 漏出）；撤销竞争 utun 后核对直连与代理自动恢复",
+]
+expect = [
+  "竞争 VPN 接管时分流代理暂停并清晰提示，出口保护开启时保持故障关闭",
+  "断线保护期间不经竞争 utun 漏网，撤销竞争 VPN 后直连与代理自动恢复",
+]
+refs = ["DESIGN §148"]
+
+[[case]]
+id = "ENV-06"
+feature = "diagnostics"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "network-faults"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_env_06"
+timeout_sec = 280
+title = "系统代理启用自动配置脚本（PAC）时登录、断线保护、分流代理与体检提示均正常"
+actions = ["checkup", "connect", "disconnect", "split.proxy.set", "status"]
+steps = [
+  "在来宾本地启动 PAC HTTP 服务并启用系统自动配置脚本（system-pac）",
+  "完成登录、核对隧道与分流代理/DNS、触发掉线保护零泄漏并 5 秒内断开恢复直连",
+  "在只开代理态下核对体检报告活动 PAC，再停掉本地 PAC 服务核对体检升级为失效警告",
+]
+expect = [
+  "启用 PAC 不影响登录、断线保护、分流代理、DNS 与断开恢复",
+  "体检对活跃本地 PAC 与失效本地 PAC 均给出准确中文提示",
+]
+refs = ["DESIGN §148"]
+
+[[case]]
+id = "ENV-07"
+feature = "lan"
+type = "complex"
+priority = "P1"
+method = "vm-approx"
+group = "network-faults"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_env_07"
+timeout_sec = 280
+title = "来宾开启 bridge100 共享私网与 IP 转发时登录、断线保护、分流代理与断开恢复正常"
+actions = ["connect", "disconnect", "split.proxy.set", "status"]
+steps = [
+  "仅在来宾内创建无路由器 bridge100（192.168.2.1/24）并开启来宾 net.inet.ip.forwarding=1（internet-sharing）",
+  "完成登录、验证隧道与分流代理/DNS，触发掉线保护零泄漏并重连",
+  "主动断开核对 5 秒内恢复直连且无残留规则",
+]
+expect = [
+  "开启来宾互联网共享样式配置下登录、分流代理、DNS 与断线保护均正常且零泄漏",
+  "断开后 5 秒内恢复直连，绝不触碰宿主机网络",
+]
+refs = ["DESIGN §148"]
+notes = "在来宾内构造无路由器 bridge100（192.168.2.1/24）与来宾 IP 转发闭环验证不漏与不断网；与系统互联网共享 PF NAT 锚点的差别和风险见 DESIGN §148.2，并由 ENV-09 验证 bridge100 掉线排除与断开解封"
+
+[[case]]
+id = "ENV-08"
+feature = "own-connection"
+type = "complex"
+priority = "P1"
+method = "vm"
+group = "network-faults"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_env_08"
+timeout_sec = 280
+title = "物理网卡屏蔽全部非 DHCP UDP 时仍经 TCP/TLS 登录、分流代理与 DNS 正常且断线保护不漏"
+actions = ["connect", "disconnect", "split.proxy.set", "status"]
+steps = [
+  "在来宾测试锚点丢弃 en0 上除 DHCP（67/68）外的全部出站 UDP（block-udp）",
+  "在 UDP 被屏蔽下建立自建隧道、验证隧道 DNS/站点与分流代理/DNS（TCP 回落）",
+  "触发隧道掉线核对断线保护零泄漏并重连，主动断开 5 秒内恢复直连",
+]
+expect = [
+  "UDP 被屏蔽时不因 DTLS 或 UDP 查询卡死，TCP/TLS 登录与分流代理正常工作",
+  "断线保护全程零泄漏，断开 5 秒内恢复直连",
+]
+refs = ["DESIGN §148"]
+
+[[case]]
+id = "ENV-09"
+feature = "drop-protection"
+type = "edge"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test env_soak_tests"
+timeout_sec = 120
+title = "Rust 核心在 NAT64 纯 IPv6、172.20.10.0/28 热点、竞争 utun 与 bridge100 共享私网下的规则与判定"
+run = [
+  "cd core && cargo test env_soak_tests",
+  "scripts/neighbors-test.sh",
+]
+expect = [
+  "NAT64/IPv6-only 返回 NoIpv4Dns 且 PF 规则拦截全部出站 IPv6；172.20.10.0/28 热点不越界放行",
+  "竞争 utun 返回 OtherVpn 且排除物理网卡；无路由器 bridge100 不进掉线放行列表；PAC 本地活/死与远端分类准确",
+]
+refs = ["DESIGN §148"]
+
+# ───────────────────────── C-09 时间与过期（DESIGN §148） ─────────────────────────
+
+[[case]]
+id = "TIME-01"
+feature = "own-connection"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "system-edge"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_time_01"
+timeout_sec = 280
+title = "连着 VPN 与分流代理时系统时钟回拨 1 小时不断线、掉线仍秒级重连且断开恢复直连"
+actions = ["connect", "disconnect", "split.proxy.set", "status"]
+steps = [
+  "连着自建隧道并开启断线保护与分流代理，将系统墙钟回拨 3600 秒（clock-jump -3600）",
+  "核对连接不断、status 1 秒内响应、隧道与分流代理可用",
+  "在回拨状态下触发隧道掉线，核对断线保护零泄漏且退避按单调时钟正常重连，最后 5 秒内断开恢复直连",
+]
+expect = [
+  "墙钟回拨 1 小时不导致误断线、status 卡顿或退避被拉长 1 小时",
+  "掉线零泄漏并按时重连，断开 5 秒内恢复直连且时钟恢复基线",
+]
+refs = ["DESIGN §148"]
+
+[[case]]
+id = "TIME-02"
+feature = "own-connection"
+type = "edge"
+priority = "P1"
+method = "vm"
+group = "system-edge"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_time_02"
+timeout_sec = 280
+title = "连接期间连续切换系统时区不断线、分流代理与状态查询正常且断开恢复直连"
+actions = ["connect", "disconnect", "split.proxy.set", "status"]
+steps = [
+  "连着自建隧道与分流代理时依次将来宾时区切至 America/New_York 与 Asia/Tokyo",
+  "每次切换后核对 status 1 秒内响应、隧道 DNS/站点与代理 HTTPS 均正常",
+  "还原时区并主动断开，核对 5 秒内恢复直连",
+]
+expect = [
+  "时区切换不影响连接、分流代理、DNS 与状态查询",
+  "断开 5 秒内恢复直连且时区还原",
+]
+refs = ["DESIGN §148"]
+
+[[case]]
+id = "TIME-03"
+feature = "own-connection"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "system-edge"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_time_03"
+timeout_sec = 280
+title = "会话到达网关时长上限被踢并作废旧会话后，断线保护全程不漏并自动重新认证恢复"
+actions = ["connect", "disconnect", "split.proxy.set", "status"]
+steps = [
+  "模拟网关配置 8 秒 X-CSTP-Session-Timeout，到期发送 CSTP DISCONNECT 并作废旧 cookie",
+  "全程在物理网卡抓包核对零泄漏，移除短上限后验证 App 重新认证并恢复连接、隧道 DNS 与分流代理",
+  "主动断开核对 5 秒内恢复直连",
+]
+expect = [
+  "会话超时踢下线与重新认证期间物理网卡零公网泄漏",
+  "重新认证完成后隧道、DNS 与分流代理恢复正常，断开 5 秒内恢复直连",
+]
+refs = ["DESIGN §148"]
+
+[[case]]
+id = "TIME-04"
+feature = "own-connection"
+type = "fault"
+priority = "P1"
+method = "vm"
+group = "system-edge"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_time_04"
+timeout_sec = 280
+title = "客户端证书在连着 VPN 期间过期，掉线重连时断线保护不漏、报证书过期停下且可手动恢复直连"
+actions = ["connect", "disconnect", "status"]
+steps = [
+  "签发 35 秒后过期的临时客户端证书导入来宾钥匙串并完成初始登录",
+  "在已连接状态下等待证书过期，随后模拟网关断开隧道触发重连",
+  "核对断线保护全程拦截且无公网泄漏、状态报告证书过期且无多余登录、主动断开 5 秒内恢复直连",
+]
+expect = [
+  "证书过期后触发重连时被 App 识别并明确报过期，不无限死重试也不漏网",
+  "用户主动断开后 5 秒内恢复直连",
+]
+refs = ["DESIGN §148", "I34"]
+
+[[case]]
+id = "TIME-05"
+feature = "network-recovery"
+type = "fault"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test network_fallback"
+timeout_sec = 120
+title = "时钟回拨与连续 10 次暗唤醒下兜底租约、网络闸门与出口保护不误重置、不漏且可解封"
+run = [
+  "cd core && cargo test network_fallback",
+  "cd core && cargo test env_soak_tests",
+]
+expect = [
+  "墙钟回拨 1 小时后兜底租约仍按清醒单调时间到期，不被推迟 1 小时",
+  "连续 10 轮睡眠-短暂暗唤醒（无物理网）期间绝不误触发 reset-network，断线保护全程无空档、出口保护缓存失效重建，断开立即解封不困住用户",
+]
+refs = ["DESIGN §148"]
+notes = "离线闭环覆盖连续暗唤醒下的兜底时钟、网络闸门与出口保护；来宾真实睡眠唤醒通知夹具由专责线程交付后可直接复用接入"
+
+# ───────────────────────── C-10 长时间运行资源稳定（DESIGN §148） ─────────────────────────
+
+[[case]]
+id = "SOAK-01"
+feature = "own-connection"
+type = "perf"
+priority = "P1"
+method = "vm"
+group = "system-edge"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_soak_01"
+timeout_sec = 540
+title = "短程长跑（20 轮反复连接/断开/换路由器/开关保护与代理）前后对比 V8 全部 7 项资源指标"
+actions = ["connect", "disconnect", "drop-protection.set", "egress.set", "split.proxy.set", "status"]
+steps = [
+  "先跑 3 轮预热后采集基线快照，再连续跑 20 轮连接、断开、换路由器、开关断线保护/代理/出口保护循环",
+  "循环结束后回到空闲断开态，经 root 观察器采集后台服务与 App 的 FD、线程、物理内存、空闲唤醒、日志总量、残留 PF 规则与残留路由/utun",
+  "核对两进程未中途崩溃重启，且全部 7 项增长均在允许上限内",
+]
+expect = [
+  "Helper/App 进程未重启，FD(<=+10/+12)、线程(<=+3/+4)、内存(<=+12/+20 MiB)、唤醒(<=+5/s) 与日志(<=25 MiB) 均不超限",
+  "残留防火墙规则、残留路由与泄漏 utun 接口均为 0",
+]
+refs = ["DESIGN §148"]
+
+[[case]]
+id = "SOAK-02"
+feature = "own-connection"
+type = "perf"
+priority = "P2"
+method = "vm"
+group = "system-edge"
+harness = "batch"
+isolation = "fresh-clone"
+cuts_network = false
+requires = ["own_cstp", "fault_worker", "tls_cert"]
+entry = "py:env_time_soak_cases:case_soak_02"
+timeout_sec = 3500
+title = "发版前长跑（默认 200 轮反复连接/断开/换网/开关保护与代理）前后对比 V8 资源增长上限"
+actions = ["connect", "disconnect", "drop-protection.set", "egress.set", "split.proxy.set", "status"]
+steps = [
+  "先跑 3 轮预热采集基线，再连续执行 200 轮（可由 --soak-cycles 调整）全动作循环并每 20 轮留存中间采样点",
+  "结束后核对后台服务与 App 的 FD、线程、内存（<=+16/+28 MiB）、空闲唤醒、日志总量、残留规则与路由均不超限",
+]
+expect = [
+  "200 轮长跑后两进程无重启、无资源泄漏、无残留规则与路由",
+]
+refs = ["DESIGN §148"]
+notes = "发版前单独执行 `python3 scripts/vm-tests/host.py batch --case SOAK-02 --slots 1`；平时回归使用 SOAK-01"
+
+[[case]]
+id = "SOAK-03"
+feature = "split-proxy"
+type = "perf"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test env_soak_tests"
+timeout_sec = 120
+title = "Rust 核心 300 轮高频启停转发器、出口保护控制器与 PF 规则生成无文件句柄泄漏"
+run = ["cd core && cargo test env_soak_tests"]
+expect = [
+  "预热 10 轮后连续运行 300 轮核心对象创建、上游更新与停止，打开文件句柄增长 <= 4",
+]
+refs = ["DESIGN §148"]
