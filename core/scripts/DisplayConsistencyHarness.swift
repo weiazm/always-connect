@@ -458,7 +458,25 @@ struct DisplayConsistencyHarness {
         NotificationCenter.default.removeObserver(noteToken)
         cancellable.cancel()
 
-        print("DisplayConsistencyHarness completed \(rows.count) state rows + ControlPrompt.changed, failures=\(failures)")
+        // R4-B2: Unprotected auto-connect offline retry (protectsDrops=false,
+        // protectedLoginRetryPending=true, detail="等待网络恢复", loginProtectionNotice=nil)
+        // must keep switchIsOn=true (matching panelConnectionState=.connecting and
+        // Settings remoteSnapshot) and surface "等待网络恢复" instead of "正在准备 Cisco 连接".
+        client.applyRemoteSnapshot("{\"state\":0,\"detail\":\"等待网络恢复\",\"helperAvailable\":true,\"preparingEngine\":false,\"networkHeld\":false}")
+        _ = client.protectedLoginRetry.wait(forNetwork: true, start: .automatic)
+        check(client.protectedLoginRetryPending && client.panelConnectionState == .connecting,
+              "[R4-B2] offline unprotected retry enters panelConnectionState=.connecting")
+        check(client.switchIsOn,
+              "[R4-B2] offline unprotected retry keeps switchIsOn=true so user can cancel via switch")
+        check(client.stateLine == "等待网络恢复",
+              "[R4-B2] offline unprotected retry stateLine surfaces 等待网络恢复 (got '\(client.stateLine)')")
+        let offlineSnapshot = client.remoteSnapshot()
+        client.protectedLoginRetry.reset()
+        client.applyRemoteSnapshot(offlineSnapshot)
+        check(client.switchIsOn && client.stateLine == "等待网络恢复",
+              "[R4-B2] Settings remoteSnapshot round-trip agrees on switchIsOn=\(client.switchIsOn) stateLine='\(client.stateLine)'")
+
+        print("DisplayConsistencyHarness completed \(rows.count) state rows + ControlPrompt.changed + R4-B2, failures=\(failures)")
         if failures > 0 { exit(1) }
     }
 }
