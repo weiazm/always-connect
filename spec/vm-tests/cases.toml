@@ -305,14 +305,14 @@ timeout_sec = 360
 harness = "batch"
 title = "断线保护关着时掉线：马上能用本地网络，连回后流量回到 VPN"
 steps = [
-  "断线保护关，连上后让网关拒绝重连，再 kill -9 openconnect",
-  "确认本地网络可用后解除拒绝，等它自己连回去",
+  "断线保护关，连上后先用 reject-session（401）让网关明确拒绝会话并 kill -9 openconnect，确认直连可用后解除并重连",
+  "连回后再用 reject-connect（503）模拟网关暂时不可用并 kill -9 openconnect，解除后确认保留会话连回",
 ]
 expect = [
-  "掉线后 15 秒内公网 HTTPS 可达，status 不报告拦截，没有拦截规则，同时仍在重试",
-  "连回后公网流量重新走 VPN 网卡；这次掉线记为已恢复，drops clear 后记录为空",
+  "掉线后 15 秒内公网 HTTPS 可达，status 不报告拦截，没有拦截规则；401 拒绝会话场景重连后登录次数为 1",
+  "503 暂时不可用场景保留会话重连，登录次数为 0；两次连回后公网流量均走 VPN 网卡，drops clear 后记录为空",
 ]
-refs = ["DESIGN §26.19", "I13"]
+refs = ["DESIGN §26.19", "DESIGN §151", "I13"]
 
 [[case]]
 id = "OWN-TUN-10"
@@ -8296,6 +8296,32 @@ expect = [
 ]
 refs = ["DESIGN §138.5"]
 notes = "F-22：门户拦截时原本只报连不上或证书校验失败。"
+
+[[case]]
+id = "DROP-22"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test oc_engine::transient_gateway_tests"
+timeout_sec = 180
+title = "重连遇 HTTP 503/502/504/429/500/未知码保留会话与 Retry-After 退避，401/403 才作废重登"
+run = [
+  "cd core && cargo test oc_engine::transient_gateway_tests",
+  "cd core && cargo test oc_engine::hand_back",
+  "python3 scripts/mock-cstp-gateway-test.py",
+]
+expect = [
+  "503/502/504/429/500 与未知状态码保留 session.json 重试并在界面显示「VPN 服务器暂时不可用，正在重试」，多次 503 后恢复登录次数为 0",
+  "带 Retry-After 时尊重延迟且不超过上限；持续 503 达 5 次或 3 分钟上限后仅密码重登一次，即使该次登录成功（拿回新 Cookie）但建隧道又遇 503 连续超上限也绝不再次要手机确认，断线保护全程持锁且随时可断开",
+  "401、403 及实测拒会话文案立即作废会话重登；无响应断开保留会话不误报服务器不可用；手动重新登录不受影响",
+]
+refs = ["DESIGN §151"]
+notes = "DROP-15 暴露：hand_back.rs 原把 503/暂时性错误与 401 同等判为 gateway_answered，导致删除 session.json 并多弹一次手机确认。"
 
 [[case]]
 id = "DNS-30"

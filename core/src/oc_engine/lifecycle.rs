@@ -1048,14 +1048,36 @@ impl Shared {
                 return;
             }
         }
-        if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost && !connect_hook_timed_out && !c.session_may_live() {
-            // Cookie refused before any tunnel: drop it, password once.
-            let _ = std::fs::remove_file(&c.config.cookie_store_path);
-            if !c.cookie_fallback_used {
-                c.cookie_fallback_used = true;
-                self.spawn_next(c);
-                return;
+        let mut transient_unavailable = false;
+        let retry_after_delay = c.gateway_retry_after;
+        if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost && !connect_hook_timed_out {
+            match c.evaluate_cookie_failure() {
+                hand_back::CookieOutcome::DropForRelogin { server_unavailable } => {
+                    // Explicit 401/403, silent timeout, or first transient cap:
+                    // drop cookie and fall back to password once (§125.1, §151).
+                    if server_unavailable {
+                        c.last_error = Some(LOGIN_SERVER_UNAVAILABLE.to_owned());
+                        self.report(c, LOGIN_SERVER_UNAVAILABLE);
+                    }
+                    if !c.cookie_fallback_used {
+                        let _ = std::fs::remove_file(&c.config.cookie_store_path);
+                        c.cookie_fallback_used = true;
+                        self.spawn_next(c);
+                        return;
+                    }
+                    if !server_unavailable {
+                        let _ = std::fs::remove_file(&c.config.cookie_store_path);
+                    }
+                }
+                hand_back::CookieOutcome::KeepTransient => {
+                    transient_unavailable = true;
+                }
+                hand_back::CookieOutcome::KeepSilent => {}
             }
+        } else if !c.hook_fired && !gate_lost && !connect_hook_timed_out
+            && c.gateway_reply == hand_back::GatewayReply::Transient
+        {
+            transient_unavailable = true;
         }
         c.tunnel_if = None;
         self.update_forwarder(c);
@@ -1123,6 +1145,9 @@ impl Shared {
         if connect_hook_timed_out {
             detail = if c.connect_hook_timeouts >= 2 { LOGIN_CONFIG_REPEATED } else { LOGIN_CONFIG_TIMEOUT };
             c.last_error = Some(detail.to_owned());
+        } else if transient_unavailable {
+            detail = LOGIN_SERVER_UNAVAILABLE;
+            c.last_error = Some(detail.to_owned());
         } else if !c.hook_fired && c.direct_certificate_error.is_none() && !gate_lost {
             detail = login_exit_detail(c.router_lost, c.captive_portal, c.transport_error);
             c.last_error = Some(detail.to_owned());
@@ -1132,7 +1157,11 @@ impl Shared {
         // From the first failed attempt (§116): a Mac that cannot find its
         // router should say so while the user is still watching.
         self.probe_gateway_path(c);
-        self.handle_post_auth_failure(c, detail);
+        self.handle_post_auth_failure_with_delay(
+            c,
+            detail,
+            transient_unavailable.then_some(retry_after_delay).flatten(),
+        );
     }
 
     pub(super) fn settle_tunnel_stability(&self, c: &mut Core) -> bool {
@@ -1167,15 +1196,24 @@ impl Shared {
     }
 
     fn handle_post_auth_failure(self: &Arc<Self>, c: &mut Core, detail: &str) {
+        self.handle_post_auth_failure_with_delay(c, detail, None);
+    }
+
+    fn handle_post_auth_failure_with_delay(
+        self: &Arc<Self>,
+        c: &mut Core,
+        detail: &str,
+        override_delay: Option<f64>,
+    ) {
         if c.in_drop_episode && !c.config.drop_protection {
             self.give_back_local_network(c);
         }
         if let DriverAction::Reauthenticate { delay } = c.driver.on_auth_outcome(AuthOutcome::Transient) {
             self.report(c, detail);
-            self.respawn_after(c, delay.as_secs_f64());
+            self.respawn_after(c, override_delay.unwrap_or_else(|| delay.as_secs_f64()));
         } else if let DriverAction::Reauthenticate { delay } = c.driver.on_drop(false) {
             self.report(c, detail);
-            self.respawn_after(c, delay.as_secs_f64());
+            self.respawn_after(c, override_delay.unwrap_or_else(|| delay.as_secs_f64()));
         } else {
             self.finish_terminal(c, Terminal::AttemptsExhausted, detail);
         }

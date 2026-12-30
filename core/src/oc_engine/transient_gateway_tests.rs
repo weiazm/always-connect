@@ -1,0 +1,618 @@
+//! Regression tests for keeping the saved session on transient HTTP errors
+//! (503/502/504/429/500/unknown) while still invalidating on explicit 401/403
+//! and respecting Retry-After + bounded fallback caps (DESIGN §151, DROP-22).
+
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::mpsc::Receiver;
+
+struct ProbeHarness {
+    engine: Engine,
+    guard: Arc<Guard>,
+    dir: PathBuf,
+    details: Arc<Mutex<Vec<(i32, String)>>>,
+    stopped: Receiver<()>,
+}
+
+const WAIT: Duration = Duration::from_secs(15);
+
+fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !cond() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+impl ProbeHarness {
+    fn new(tag: &str, script: &str, tune: impl FnOnce(&mut Config)) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ac-t503-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("openconnect");
+        std::fs::write(&cli, script).unwrap();
+        let pfctl = dir.join("pfctl");
+        std::fs::write(
+            &pfctl,
+            "#!/bin/sh\n\
+             D=$(dirname \"$0\")\n\
+             echo \"$*\" >> \"$D/pfctl.log\"\n\
+             case \"$*\" in\n\
+               -E) echo 'Token : 1001' >&2 ;;\n\
+               '-s info') echo 'Status: Enabled' ;;\n\
+               '-s rules') echo 'anchor \"com.apple/300.AlwaysConnect\" all' ;;\n\
+               '-s Interfaces -v') echo 'en0' ;;\n\
+               '-a com.apple -s Anchors') echo '  com.apple/300.AlwaysConnect' ;;\n\
+               *'-s rules') cat \"$D/current.rules\" 2>/dev/null || echo 'block drop out quick all' ;;\n\
+               *'-F rules') : > \"$D/current.rules\" ;;\n\
+               *'-f -') cat > \"$D/current.rules\" ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        for f in [&cli, &pfctl] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.clone(),
+            boot: Some("test-boot".into()),
+            grace: Duration::from_secs(120),
+            pfctl: Some(pfctl.to_string_lossy().into_owned()),
+        }));
+        guard.owner_attached();
+        let details = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&details);
+        let (stopped_tx, stopped) = mpsc::channel();
+        let mut config = Config {
+            no_routes: true,
+            test_active: true,
+            test_openconnect: Some(cli.to_string_lossy().into_owned()),
+            script_path: "/usr/bin/true".into(),
+            support_dir: dir.to_string_lossy().into_owned(),
+            cookie_store_path: dir.join("session.json").to_string_lossy().into_owned(),
+            physical_if: "en0".into(),
+            login_port: Some(443),
+            login_gateways: vec!["198.51.100.7".into()],
+            allow_networks: vec!["192.168.1.0/24".into()],
+            drop_protection: true,
+            password: "secret-password".into(),
+            username: "staff".into(),
+            server: "https://vpn.example".into(),
+            boot_session: "test-boot".into(),
+            ..Config::default()
+        };
+        tune(&mut config);
+        let engine = Engine::new(
+            config,
+            Hooks {
+                state: Box::new(move |code, detail| {
+                    seen.lock().unwrap().push((code, detail.to_owned()));
+                }),
+                terminal: Box::new(|_| {}),
+                network_available: Box::new(|| true),
+                physical_network: Box::new(|_| Some(("192.168.1.1".into(), "en0".into()))),
+                local_dns: Box::new(|_| vec!["192.168.1.1".into()]),
+                system_roots: Box::new(|| None),
+                verify_bundled_code: Box::new(|_| true),
+                stopped: Box::new(move || {
+                    let _ = stopped_tx.send(());
+                }),
+            },
+            Arc::clone(&guard),
+        );
+        Self { engine, guard, dir, details, stopped }
+    }
+
+    fn seed_session(&self, cookie: &str) {
+        let json = format!(
+            r#"{{"cookie":"{cookie}","gateway":"https://vpn.example","serverFingerprint":"","savedAtUnix":1}}"#
+        );
+        std::fs::write(self.dir.join("session.json"), json).unwrap();
+    }
+
+    fn arm_login_hold(&self) {
+        let inputs = Inputs {
+            physical_if: "en0".into(),
+            gateway_ips: vec!["198.51.100.7".into()],
+            allow_networks: vec!["192.168.1.0/24".into()],
+            login_port: Some(443),
+            ..Inputs::default()
+        };
+        self.guard.install_login(&self.engine.holder(), &inputs).unwrap();
+    }
+
+    fn starts(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("starts.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn pf_flushes(&self) -> usize {
+        std::fs::read_to_string(self.dir.join("pfctl.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("-F rules"))
+            .count()
+    }
+
+    fn saw_detail(&self, text: &str) -> bool {
+        self.details.lock().unwrap().iter().any(|(_, d)| d == text)
+    }
+
+    fn stop_and_cleanup(self) {
+        self.engine.stop(false, true);
+        let _ = self.stopped.recv_timeout(Duration::from_secs(5));
+        drop(self.engine);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// 1. Three transient 503 responses ("VPN service unavailable; reason: <unknown>",
+/// what real openconnect 9.21 prints on HTTP 503) followed by recovery MUST keep
+/// the saved session with ZERO password logins, keep drop protection held, and
+/// show "VPN 服务器暂时不可用，正在重试".
+#[test]
+fn transient_503_recovers_without_password_relogin() {
+    let script = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+n=$(wc -l < "$D/starts.log" | tr -d ' ')
+if [ "$n" -le 3 ]; then
+    echo 'VPN service unavailable; reason: <unknown>' >&2
+    echo 'Creating SSL connection failed' >&2
+    exit 1
+fi
+echo 'Got CONNECT response: HTTP/1.1 200 CONNECTED'
+echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+while :; do sleep 0.05; done
+"#;
+    let h = ProbeHarness::new("503-recover", script, |_| {});
+    h.seed_session("SESSION1");
+    h.arm_login_hold();
+    h.engine.start();
+    assert!(
+        wait_for(WAIT, || h.details.lock().unwrap().iter().any(|(c, _)| *c == 4)),
+        "expected recovery after 3 transient 503s; starts={:?} details={:?}",
+        h.starts(),
+        h.details.lock().unwrap()
+    );
+    let starts = h.starts();
+    let password_logins = starts.iter().filter(|s| s.starts_with("password ")).count();
+    assert_eq!(password_logins, 0, "transient 503 must NOT trigger password login: {starts:?}");
+    assert_eq!(
+        starts,
+        vec!["cookie SESSION1", "cookie SESSION1", "cookie SESSION1", "cookie SESSION1"]
+    );
+    assert!(
+        h.saw_detail(LOGIN_SERVER_UNAVAILABLE),
+        "expected transient server-unavailable UI message; details={:?}",
+        h.details.lock().unwrap()
+    );
+    assert_eq!(h.pf_flushes(), 0, "drop protection must never flush during 503 recovery");
+    assert!(h.guard.is_holding_locked(), "pf must remain active while connected");
+    h.stop_and_cleanup();
+}
+
+/// 2. All transient HTTP status codes (500, 502, 503 both forms, 504, 429, and
+/// unrecognized 520) keep the saved session and report LOGIN_SERVER_UNAVAILABLE.
+#[test]
+fn transient_status_codes_500_502_503_504_429_and_unknown_keep_session() {
+    let cases = [
+        ("500", "Got inappropriate HTTP CONNECT response: HTTP/1.1 500 Internal Server Error"),
+        ("502", "Got inappropriate HTTP CONNECT response: HTTP/1.1 502 Bad Gateway"),
+        ("503-oc", "VPN service unavailable; reason: <unknown>"),
+        ("503-http", "Got inappropriate HTTP CONNECT response: HTTP/1.1 503 Service Unavailable"),
+        ("504", "Got inappropriate HTTP CONNECT response: HTTP/1.1 504 Gateway Timeout"),
+        ("429", "Got inappropriate HTTP CONNECT response: HTTP/1.1 429 Too Many Requests"),
+        ("520-unknown", "Got inappropriate HTTP CONNECT response: HTTP/1.1 520 Unknown Error"),
+    ];
+    for (tag, err_line) in cases {
+        let script = format!(
+            r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+n=$(wc -l < "$D/starts.log" | tr -d ' ')
+if [ "$n" -le 2 ]; then
+    echo '{err_line}' >&2
+    exit 1
+fi
+echo 'Got CONNECT response: HTTP/1.1 200 CONNECTED'
+echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+while :; do sleep 0.05; done
+"#
+        );
+        let h = ProbeHarness::new(tag, &script, |_| {});
+        h.seed_session("SESSION1");
+        h.arm_login_hold();
+        h.engine.start();
+        assert!(
+            wait_for(WAIT, || h.details.lock().unwrap().iter().any(|(c, _)| *c == 4)),
+            "[{tag}] expected recovery with saved session; starts={:?}",
+            h.starts()
+        );
+        assert_eq!(
+            h.starts(),
+            vec!["cookie SESSION1", "cookie SESSION1", "cookie SESSION1"],
+            "[{tag}] must keep cookie without password re-login"
+        );
+        assert!(
+            h.saw_detail(LOGIN_SERVER_UNAVAILABLE),
+            "[{tag}] must surface server-unavailable notice"
+        );
+        assert_eq!(h.pf_flushes(), 0, "[{tag}] drop protection must stay held");
+        h.stop_and_cleanup();
+    }
+}
+
+/// 3. 503 with `Retry-After` respects the requested delay AND clamps huge values to cap.
+#[test]
+fn transient_503_with_retry_after_respects_delay_and_cap() {
+    // Part A: Retry-After: 1 delays attempt 2 by ~1s instead of immediate retry.
+    let script_1s = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+n=$(wc -l < "$D/starts.log" | tr -d ' ')
+if [ "$n" -eq 1 ]; then
+    echo '< Retry-After: 1'
+    echo 'VPN service unavailable; reason: busy' >&2
+    exit 1
+fi
+echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+while :; do sleep 0.05; done
+"#;
+    let h1 = ProbeHarness::new("ra-1s", script_1s, |_| {});
+    h1.seed_session("SESSION1");
+    let t0 = Instant::now();
+    h1.engine.start();
+    assert!(wait_for(WAIT, || h1.details.lock().unwrap().iter().any(|(c, _)| *c == 4)));
+    let elapsed_1s = t0.elapsed();
+    assert!(
+        elapsed_1s >= Duration::from_millis(800),
+        "Retry-After: 1 must delay reconnect (~1s), got {elapsed_1s:?}"
+    );
+    assert_eq!(h1.starts(), vec!["cookie SESSION1", "cookie SESSION1"]);
+    h1.stop_and_cleanup();
+
+    // Part B: Huge Retry-After (86400s) is clamped to cap (configured to 0.25s in test).
+    let script_cap = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+n=$(wc -l < "$D/starts.log" | tr -d ' ')
+if [ "$n" -eq 1 ]; then
+    echo '< Retry-After: 86400'
+    echo 'VPN service unavailable; reason: maintenance' >&2
+    exit 1
+fi
+echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+while :; do sleep 0.05; done
+"#;
+    let h2 = ProbeHarness::new("ra-cap", script_cap, |c| {
+        c.test_retry_after_cap = Some(0.25);
+    });
+    h2.seed_session("SESSION1");
+    let t1 = Instant::now();
+    h2.engine.start();
+    assert!(wait_for(WAIT, || h2.details.lock().unwrap().iter().any(|(c, _)| *c == 4)));
+    let elapsed_cap = t1.elapsed();
+    assert!(
+        elapsed_cap < Duration::from_secs(3),
+        "huge Retry-After must be capped, got {elapsed_cap:?}"
+    );
+    assert_eq!(h2.starts(), vec!["cookie SESSION1", "cookie SESSION1"]);
+    h2.stop_and_cleanup();
+}
+
+/// 4. Persistent 503 hits the 5-attempt cap, re-logs in with password ONCE
+/// (saving SESSION2), and NEVER triggers a second password login even if 503
+/// continues; drop protection stays held and user disconnect works anytime.
+#[test]
+fn persistent_503_hits_attempt_cap_and_relogins_only_once() {
+    let script = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+if [ "$fed" = "password" ]; then
+    # Auth POST succeeds and issues SESSION2, then CONNECT still returns 503.
+    echo 'Cookie: webvpn=SESSION2; webvpncontext=ok'
+fi
+echo 'VPN service unavailable; reason: <unknown>' >&2
+exit 1
+"#;
+    let h = ProbeHarness::new("503-cap-count", script, |c| {
+        c.test_transient_max_attempts = Some(5);
+        c.test_retry_after_cap = Some(0.05);
+    });
+    h.seed_session("SESSION1");
+    h.arm_login_hold();
+    // Drive fast deterministic retries by also emitting Retry-After: 1 clamped to 0.05s?
+    // Even simpler: override script with Retry-After: 1 + cap 0.05s so 12 attempts run in ~1s!
+    let fast_script = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+if [ "$fed" = "password" ]; then
+    echo 'Cookie: webvpn=SESSION2; webvpncontext=ok'
+fi
+echo '< Retry-After: 1'
+echo 'VPN service unavailable; reason: <unknown>' >&2
+exit 1
+"#;
+    std::fs::write(h.dir.join("openconnect"), fast_script).unwrap();
+    h.engine.start();
+    assert!(
+        wait_for(WAIT, || h.starts().len() >= 12),
+        "expected >=12 attempts under persistent 503; starts={:?}",
+        h.starts()
+    );
+    let starts = h.starts();
+    let pw_indices: Vec<usize> = starts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.starts_with("password ").then_some(i))
+        .collect();
+    assert_eq!(
+        pw_indices,
+        vec![5],
+        "503 cap=5 must keep SESSION1 for attempts 0..5, re-login ONCE at index 5, then keep SESSION2 forever: {starts:?}"
+    );
+    assert!(starts[..5].iter().all(|s| s == "cookie SESSION1"), "{starts:?}");
+    assert!(starts[6..].iter().all(|s| s == "cookie SESSION2"), "{starts:?}");
+    assert!(h.saw_detail(LOGIN_SERVER_UNAVAILABLE));
+    assert_eq!(h.pf_flushes(), 0, "drop protection must stay held throughout persistent 503");
+    assert!(h.guard.is_holding_locked(), "pf must remain held before user disconnects");
+
+    // User can disconnect at any time and immediately release pf.
+    let stop_t0 = Instant::now();
+    h.engine.stop(false, true);
+    assert!(
+        h.stopped.recv_timeout(Duration::from_secs(3)).is_ok(),
+        "manual disconnect during persistent 503 must complete promptly"
+    );
+    assert!(stop_t0.elapsed() < Duration::from_secs(3));
+    assert!(!h.guard.is_holding_locked(), "manual disconnect must release pf");
+    drop(h.engine);
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
+
+/// 5. Persistent 503 hitting the time window cap (3 min in prod, 150ms in test)
+/// before reaching the attempt count cap falls back to password ONCE.
+#[test]
+fn persistent_503_hits_time_window_cap_before_attempt_cap() {
+    let script = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+if [ "$fed" = "password" ]; then
+    echo 'Cookie: webvpn=SESSION2; webvpncontext=ok'
+fi
+echo '< Retry-After: 1'
+echo 'VPN service unavailable; reason: <unknown>' >&2
+exit 1
+"#;
+    let h = ProbeHarness::new("503-cap-window", script, |c| {
+        c.test_transient_max_attempts = Some(100);
+        c.test_transient_window = Some(Duration::from_millis(120));
+        c.test_retry_after_cap = Some(0.08);
+    });
+    h.seed_session("SESSION1");
+    h.engine.start();
+    assert!(
+        wait_for(WAIT, || h.starts().len() >= 6),
+        "expected time-window fallback + continued cookie retries; starts={:?}",
+        h.starts()
+    );
+    let starts = h.starts();
+    let pw_count = starts.iter().filter(|s| s.starts_with("password ")).count();
+    assert_eq!(pw_count, 1, "time window cap must trigger password re-login exactly once: {starts:?}");
+    assert_eq!(starts[0], "cookie SESSION1");
+    assert!(h.saw_detail(LOGIN_SERVER_UNAVAILABLE));
+    h.stop_and_cleanup();
+}
+
+/// 6. Explicit 401, 403, and repo-verified cookie rejection lines immediately
+/// invalidate session.json and fall back to password on attempt 2.
+#[test]
+fn explicit_401_403_and_verified_cookie_rejections_invalidate_immediately() {
+    let cases = [
+        ("401", "Got inappropriate HTTP CONNECT response: HTTP/1.1 401 Unauthorized"),
+        ("403", "Got inappropriate HTTP CONNECT response: HTTP/1.1 403 Forbidden"),
+        ("cookie-invalid", "Cookie is no longer valid, ending session"),
+        ("ocserv-503-cookie", "VPN service unavailable; reason: Cookie is not acceptable"),
+    ];
+    for (tag, err_line) in cases {
+        let script = format!(
+            r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+if [ "$fed" = "cookie" ]; then
+    echo '{err_line}' >&2
+    exit 1
+fi
+echo 'Cookie: webvpn=FRESH; webvpncontext=ok'
+echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+while :; do sleep 0.05; done
+"#
+        );
+        let h = ProbeHarness::new(tag, &script, |_| {});
+        h.seed_session("OLD_SESSION");
+        h.engine.start();
+        assert!(
+            wait_for(WAIT, || h.details.lock().unwrap().iter().any(|(c, _)| *c == 4)),
+            "[{tag}] expected immediate password fallback and connect; starts={:?}",
+            h.starts()
+        );
+        assert_eq!(
+            h.starts(),
+            vec!["cookie OLD_SESSION", "password secret-password"],
+            "[{tag}] explicit session rejection must fall back to password immediately"
+        );
+        h.stop_and_cleanup();
+    }
+}
+
+/// 7. Gateway disconnect with NO HTTP response keeps the saved session without
+/// emitting LOGIN_SERVER_UNAVAILABLE and without falling back to password.
+#[test]
+fn silent_no_response_disconnect_keeps_session_without_unavailable_notice() {
+    let script = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+n=$(wc -l < "$D/starts.log" | tr -d ' ')
+if [ "$n" -le 2 ]; then
+    echo 'SSL connection failure: Error in the pull function.' >&2
+    exit 1
+fi
+echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+while :; do sleep 0.05; done
+"#;
+    let h = ProbeHarness::new("silent-eof", script, |_| {});
+    h.seed_session("SESSION1");
+    h.engine.start();
+    assert!(
+        wait_for(WAIT, || h.details.lock().unwrap().iter().any(|(c, _)| *c == 4)),
+        "expected recovery after silent disconnects; starts={:?}",
+        h.starts()
+    );
+    assert_eq!(
+        h.starts(),
+        vec!["cookie SESSION1", "cookie SESSION1", "cookie SESSION1"]
+    );
+    assert!(
+        !h.saw_detail(LOGIN_SERVER_UNAVAILABLE),
+        "silent disconnect must not misreport server unavailable"
+    );
+    h.stop_and_cleanup();
+}
+
+/// 8. Manual re-login (fresh Engine without session.json after stopping a 503
+/// retry loop) is completely unaffected and uses password on attempt 1.
+#[test]
+fn manual_relogin_after_503_stop_is_unaffected() {
+    let script = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+if [ "$fed" = "cookie" ]; then
+    echo 'VPN service unavailable; reason: <unknown>' >&2
+    exit 1
+fi
+echo 'Cookie: webvpn=MANUAL_FRESH; webvpncontext=ok'
+echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+while :; do sleep 0.05; done
+"#;
+    let h = ProbeHarness::new("manual-relogin", script, |_| {});
+    h.engine.start();
+    assert!(
+        wait_for(WAIT, || h.details.lock().unwrap().iter().any(|(c, _)| *c == 4)),
+        "manual login without cookie must connect on attempt 1; starts={:?}",
+        h.starts()
+    );
+    assert_eq!(h.starts(), vec!["password secret-password"]);
+    h.stop_and_cleanup();
+}
+
+/// 9. Cap reached -> single fallback login asks phone ONCE and succeeds (saving
+/// SESSION2 from `> Cookie: webvpn=SESSION2`), then tunnel CONNECT hits 503
+/// again for 7+ more attempts before recovering: MUST reuse SESSION2 without
+/// asking for a second phone confirmation or sending password again.
+#[test]
+fn fallback_login_succeeds_then_tunnel_503_never_asks_phone_again() {
+    let script = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+n=$(wc -l < "$D/starts.log" | tr -d ' ')
+if [ "$fed" = "password" ]; then
+    # Simulate phone confirmation wait (enters state 3 AwaitingApproval once),
+    # then auth POST succeeds issuing SESSION2, then CSTP CONNECT gets 503.
+    printf '> <config-auth client="vpn" type="auth-reply"><auth><username>staff</username><password>%s</password></auth></config-auth>\n' "$cred"
+    sleep 0.12
+    echo 'Got HTTP response: HTTP/1.1 200 OK'
+    echo '> CONNECT /CSCOSSLC/tunnel HTTP/1.1'
+    echo '> Cookie: webvpn=SESSION2'
+    echo '< Retry-After: 1'
+    echo 'VPN service unavailable; reason: <unknown>' >&2
+    exit 1
+fi
+if [ "$n" -le 13 ]; then
+    echo '< Retry-After: 1'
+    echo 'VPN service unavailable; reason: <unknown>' >&2
+    exit 1
+fi
+echo 'Got CONNECT response: HTTP/1.1 200 CONNECTED'
+echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+while :; do sleep 0.05; done
+"#;
+    let h = ProbeHarness::new("503-after-fallback-login", script, |c| {
+        c.approval_quiet_secs = 0.04;
+        c.test_transient_max_attempts = Some(5);
+        c.test_retry_after_cap = Some(0.05);
+    });
+    h.seed_session("SESSION1");
+    h.arm_login_hold();
+    h.engine.start();
+    assert!(
+        wait_for(WAIT, || h.details.lock().unwrap().iter().any(|(c, _)| *c == 4)),
+        "expected recovery on SESSION2 after post-login 503 burst; starts={:?} details={:?}",
+        h.starts(),
+        h.details.lock().unwrap()
+    );
+    let starts = h.starts();
+    let pw_indices: Vec<usize> = starts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.starts_with("password ").then_some(i))
+        .collect();
+    assert_eq!(
+        pw_indices,
+        vec![5],
+        "must re-login with password exactly ONCE at cap=5 and NEVER again when post-login CONNECT hits 503: {starts:?}"
+    );
+    assert!(starts[..5].iter().all(|s| s == "cookie SESSION1"), "{starts:?}");
+    assert!(starts[6..].iter().all(|s| s == "cookie SESSION2"), "{starts:?}");
+    let mut prev_code = -1;
+    let phone_episodes = h
+        .details
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(code, _)| {
+            let entered = *code == 3 && prev_code != 3;
+            prev_code = *code;
+            entered
+        })
+        .count();
+    assert_eq!(
+        phone_episodes, 1,
+        "must ask for phone confirmation at most ONCE even when post-login CONNECT hits 503 repeatedly"
+    );
+    assert!(h.saw_detail(LOGIN_SERVER_UNAVAILABLE));
+    assert_eq!(h.pf_flushes(), 0, "drop protection must never flush");
+    h.stop_and_cleanup();
+}

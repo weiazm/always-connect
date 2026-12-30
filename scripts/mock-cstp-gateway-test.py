@@ -416,7 +416,17 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(len(self.events("tunnel-dropped")), 2)
         with self.connect_tls() as rejected:
             self.assertEqual(self.tunnel(rejected, cookie)[0], 503)
+        (self.control / "reject-connect").write_text("15\n", encoding="utf-8")
+        with self.connect_tls() as retry_after:
+            status, headers, _ = self.tunnel(retry_after, cookie)
+            self.assertEqual(status, 503)
+            self.assertEqual(headers.get("Retry-After"), "15")
         (self.control / "reject-connect").unlink()
+        (self.control / "reject-session").touch()
+        with self.connect_tls() as denied:
+            self.assertEqual(self.tunnel(denied, cookie)[0], 401)
+        self.assertEqual(len(self.events("session-rejected")), 1)
+        (self.control / "reject-session").unlink()
         with self.connect_tls() as recovered:
             self.assertEqual(self.tunnel(recovered, cookie)[0], 200)
             recovered[0].sendall(dns)

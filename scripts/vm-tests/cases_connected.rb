@@ -318,12 +318,17 @@ end
 
 # Drop protection off: when the tunnel process ends, the direct network is
 # usable at once, and the traffic goes back into the VPN when that returns.
+# Exercises BOTH gateway rejection modes (DESIGN §151):
+#   1. reject-session (HTTP 401): gateway explicitly turned the saved session
+#      down -> fresh password login expected (logins: 1).
+#   2. reject-connect (HTTP 503): gateway temporarily unavailable -> saved
+#      session must survive and reconnect without re-login (logins: 0).
 def case_own_tun_09(scratch)
   connected_case(scratch, 'OWN-TUN-09', protection: false) do |session|
     before = connected_counts(session.directory)
     check(protection_https(session.address) != 0, 'A public site opened outside the VPN while connected')
-    reject = File.join(session.directory, 'reject-connect')
-    FileUtils.touch(reject)
+    reject_session = File.join(session.directory, 'reject-session')
+    FileUtils.touch(reject_session)
     started = lifecycle_now
     protection_request(session.id, 'kill-openconnect-1')
     wait_until(15, 'The direct network was not usable after the VPN dropped with drop protection off') do
@@ -333,14 +338,29 @@ def case_own_tun_09(scratch)
     status = cli_json('status').fetch('drop_protection')
     check(status == { 'on' => false, 'holding' => false }, 'The App reported a hold with drop protection off')
     check(protection_anchor(session.id, 'sample-0').fetch('block_rules').zero?, 'Rules blocked the network with drop protection off')
-    wait_until(20, 'The App did not keep trying to reconnect') do
-      own_tun_events(session.directory, 'connect-rejected').any?
+    wait_until(20, 'The App did not hit the 401 session rejection during reconnect') do
+      own_tun_events(session.directory, 'session-rejected').any?
     end
-    File.unlink(reject)
-    # The gateway turned the saved session down, so this login is due.
+    File.unlink(reject_session)
+    # The gateway explicitly turned the saved session down (401), so one fresh login is due.
     back = connected_again(session, before, logins: 1)
     check(own_tun_route(CONNECTED_UNLISTED).last == own_tun_interface && protection_https(session.address) != 0,
-          'Public traffic stayed on the local network after the VPN came back')
+          'Public traffic stayed on the local network after the VPN came back from 401')
+
+    # Phase 2: transient HTTP 503 (reject-connect) must keep the saved session (logins: 0).
+    before_503 = connected_counts(session.directory)
+    rejected_before = own_tun_events(session.directory, 'connect-rejected').size
+    reject_503 = File.join(session.directory, 'reject-connect')
+    FileUtils.touch(reject_503)
+    protection_request(session.id, 'kill-openconnect-1')
+    wait_until(20, 'The App did not hit the transient 503 during reconnect') do
+      own_tun_events(session.directory, 'connect-rejected').size > rejected_before
+    end
+    File.unlink(reject_503)
+    back_503 = connected_again(session, before_503, logins: 0)
+    check(own_tun_route(CONNECTED_UNLISTED).last == own_tun_interface && protection_https(session.address) != 0,
+          'Public traffic stayed on the local network after the VPN came back from transient 503')
+
     # The drop is on record as recovered, and clearing the history works on a
     # history that has something in it.
     records = wait_until(8, 'The recovered drop was not recorded') do
@@ -349,7 +369,8 @@ def case_own_tun_09(scratch)
     end
     cli('drops', 'clear')
     check(cli_json('drops').dig('result', 'drops') == [], 'Clearing the drop history left records')
-    { direct_after: direct_after, back_after: back, recorded_drops: records.size, recorded_outcome: 'recovered' }
+    { direct_after: direct_after, back_after: back, back_after_503: back_503,
+      recorded_drops: records.size, recorded_outcome: 'recovered' }
   end
 end
 
