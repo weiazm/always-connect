@@ -588,6 +588,8 @@ jobs:
         run: scripts/session-test.sh
       - name: State x event orchestration matrix (C-04, DESIGN §146.1)
         run: scripts/state-matrix-test.sh
+      - name: State x event remaining matrix (C-04 rest, DESIGN §146.1)
+        run: scripts/state-matrix-rest-test.sh
       - name: Save the Cargo cache (macos-debug)
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v6

@@ -34,7 +34,7 @@ install-policy dns-forwarder dns-picker rust-notices app-notices"
 # the dumped vpnc-script, ports 4463/4464 (relay), and the harnesses that
 # measure waits (process sweep, session, approval wait).
 SERIAL="gateway drop-episode internal-reconnect pf pfctl-parse vpnc-script vpnc-route-plan process-sweep
-session state-matrix helper-uid relay approval-wait control proxy-engine"
+session state-matrix state-matrix-rest helper-uid relay approval-wait control proxy-engine"
 
 check_proxy-engine() {
   PROXY_ENGINE_RUN_TESTS=1 "$REPO/scripts/proxy-engine-interop-test.sh" > "$WORK/ac-proxy-engine.log" 2>&1 \
@@ -187,6 +187,7 @@ check_install-policy() { "$REPO/scripts/install-policy-test.sh" && pass install-
 # 4d4 background-service lifecycle: disconnect / release paths (§二十五)
 check_session() { "$REPO/scripts/session-test.sh" > "$WORK/ac-session.log" 2>&1 && pass session || { fail session; grep -E "^FAIL|^==" "$WORK/ac-session.log" || true; }; }
 check_state-matrix() { "$REPO/scripts/state-matrix-test.sh" > "$WORK/ac-state-matrix.log" 2>&1 && pass state-matrix || { fail state-matrix; grep -E "^FAIL|^==" "$WORK/ac-state-matrix.log" || true; }; }
+check_state-matrix-rest() { "$REPO/scripts/state-matrix-rest-test.sh" > "$WORK/ac-state-matrix-rest.log" 2>&1 && pass state-matrix-rest || { fail state-matrix-rest; grep -E "^FAIL|^==" "$WORK/ac-state-matrix-rest.log" || true; }; }
 check_helper-uid() { "$REPO/scripts/helper-uid-test.sh" && pass helper-uid || fail helper-uid; }
 # 4f DNS forwarder for the domain split (DESIGN.md §26.4), loopback fake upstreams
 check_dns-forwarder() { "$REPO/scripts/dns-forwarder-test.sh" > "$WORK/ac-dns-forwarder.log" 2>&1 && pass dns-forwarder || { fail dns-forwarder; grep -E "^FAIL" "$WORK/ac-dns-forwarder.log"; }; }
