@@ -225,14 +225,17 @@ fn round2_direct_routes_helpers_astray_and_table_mutants_killed() {
     // astray() returns entries left pending after a failed repoint.
     let dir_a = tempfile::tempdir().unwrap();
     let r_astray = DirectRoutes::new(dir_a.path().join("direct-routes"), "B1".into(), false);
+    let fail_cmds = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_cmds_cb = std::sync::Arc::clone(&fail_cmds);
     r_astray.test_commands(
-        Box::new(|args| if args.contains(&"change") { 1 } else { 0 }),
+        Box::new(move |_| if fail_cmds_cb.load(std::sync::atomic::Ordering::SeqCst) { 1 } else { 0 }),
         crate::network_check::Output {
             ok: true,
             text: "Destination Gateway Flags Netif Expire\n203.0.113.10 198.51.100.1 UGHS en0\n".into(),
         },
     );
     assert!(r_astray.add_via(&["203.0.113.10".into()], "198.51.100.1", Some("en0")));
+    fail_cmds.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(!r_astray.repoint_via("198.51.100.2", Some("en0")));
     assert_eq!(r_astray.astray(), vec!["203.0.113.10".to_string()]);
 }

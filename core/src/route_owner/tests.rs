@@ -949,28 +949,31 @@ fn round2_check_paths_direct_moves_and_failure_accounting_mutants_killed() {
     use crate::network_check::Output;
     use crate::route_health::Role;
 
-    // 1. direct_moves > 0 with failing repoint_via (router=None) accounts failed += direct_moves and healthy=false.
+    // 1. direct_moves > 0 with failing repoint_via accounts failed += direct_moves and healthy=false.
     let dir = tempfile::tempdir().unwrap();
     let direct = DirectRoutes::new(dir.path().join(LEDGER), "B1".into(), false);
+    let fail_repoint = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_repoint_cb = std::sync::Arc::clone(&fail_repoint);
     direct.test_commands(
-        Box::new(|_| 0),
+        Box::new(move |_| if fail_repoint_cb.load(std::sync::atomic::Ordering::SeqCst) { 1 } else { 0 }),
         Output {
             ok: true,
             text: "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n203.0.113.77 198.51.100.9 UGHS en0\n".into(),
         },
     );
     assert!(direct.add_via(&["203.0.113.77".into()], "198.51.100.9", Some("en0")));
+    fail_repoint.store(true, std::sync::atomic::Ordering::SeqCst);
     let out_fail = check_paths(
         &direct,
         dir.path(),
         "B1",
         &[(Role::Proxy, Ipv4Addr::new(203, 0, 113, 77))],
-        None,
+        Some("198.51.100.1"),
         "en0",
         "换网",
         false,
     );
-    assert!(!out_fail.healthy, "missing router with failing repoint must stay unhealthy: {out_fail:?}");
+    assert!(!out_fail.healthy, "failing repoint_via must stay unhealthy: {out_fail:?}");
     assert_eq!(out_fail.repaired, 0);
     assert_eq!(out_fail.failed, 1);
 

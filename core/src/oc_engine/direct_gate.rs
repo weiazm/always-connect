@@ -298,7 +298,7 @@ mod tests {
             .next()
             .expect("test host has at least one assigned non-loopback IPv4");
         let gate = DirectGate::default();
-        open(&gate, &[own_ip], &[own_ip]);
+        open(&gate, &[], &[]);
         assert!(gate.commit(answer("self.example", own_ip, true), &|| true, || ()));
         let (wanted, _) = gate.wanted();
         assert!(

@@ -734,6 +734,7 @@ fn round2_lifecycle_child_exited_reinitiate_and_flags_killed() {
 
         // 3. child_exited cookie fallback once (lifecycle.rs:1054 delete !).
         std::fs::write(&cookie_path, r#"{"cookie":"tok","gateway":"https://vpn.example","serverFingerprint":"","savedAtUnix":1}"#).unwrap();
+        c.finished = false;
         c.driver.start();
         c.saw_stdin_eof = false;
         c.fed = Credential::Cookie;
@@ -754,6 +755,7 @@ fn round2_lifecycle_child_exited_reinitiate_and_flags_killed() {
 
         // With cookie_fallback_used already true, child_exited falls through instead of calling spawn_next immediately.
         std::fs::write(&cookie_path, r#"{"cookie":"tok2","gateway":"https://vpn.example","serverFingerprint":"","savedAtUnix":1}"#).unwrap();
+        c.finished = false;
         c.driver.start();
         c.fed = Credential::Cookie;
         c.hook_fired = false;
@@ -864,7 +866,7 @@ fn round2_process_spawn_next_and_handle_line_killed() {
         args_out.display()
     );
     let pf_script = format!(
-        "#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 123' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  *'-s rules') cat '{}' 2>/dev/null || true ;;\n  *'-f -') cat > '{}' ;;\nesac\n",
+        "#!/bin/sh\ncase \"$*\" in\n  -E) echo 'Token : 123' >&2 ;;\n  '-s info') echo 'Status: Enabled' ;;\n  '-s rules') echo 'anchor \"com.apple/300.AlwaysConnect\" all' ;;\n  '-s Interfaces -v') echo 'en0' ;;\n  '-a com.apple -s Anchors') echo '  com.apple/300.AlwaysConnect' ;;\n  *'-s rules') cat '{}' 2>/dev/null || true ;;\n  *'-f -') cat > '{}' ;;\nesac\n",
         pf_rules.display(),
         pf_rules.display()
     );
