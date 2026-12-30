@@ -616,3 +616,71 @@ while :; do sleep 0.05; done
     assert_eq!(h.pf_flushes(), 0, "drop protection must never flush");
     h.stop_and_cleanup();
 }
+
+/// 10. When the login endpoint ITSELF returns 503 (no new cookie issued), the
+/// old `session.json` must NOT be deleted ahead of time; retries keep using the
+/// old session under backoff, password login is attempted at most once per 10
+/// minutes (never every retry), UI keeps showing LOGIN_SERVER_UNAVAILABLE, and
+/// manual disconnect works anytime (review-a #1).
+#[test]
+fn persistent_503_on_login_endpoint_keeps_old_session_and_caps_password_retries() {
+    let script = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+case " $* " in *" --cookie-on-stdin "*) fed=cookie ;; *) fed=password ;; esac
+echo "$fed $cred" >> "$D/starts.log"
+n=$(wc -l < "$D/starts.log" | tr -d ' ')
+if [ "$n" -le 11 ]; then
+    echo '< Retry-After: 1'
+    if [ "$fed" = "password" ]; then
+        echo 'Got HTTP response: HTTP/1.1 503 Service Unavailable' >&2
+    else
+        echo 'VPN service unavailable; reason: <unknown>' >&2
+    fi
+    exit 1
+fi
+# Server recovers on attempt 12: old SESSION1 must still be intact and connect!
+if [ "$fed" = "cookie" ] && [ "$cred" = "SESSION1" ]; then
+    echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+    while :; do sleep 0.05; done
+fi
+echo 'Got HTTP response: HTTP/1.1 503 Service Unavailable' >&2
+exit 1
+"#;
+    let h = ProbeHarness::new("503-login-endpoint", script, |c| {
+        c.test_transient_max_attempts = Some(5);
+        c.test_retry_after_cap = Some(0.05);
+    });
+    h.seed_session("SESSION1");
+    h.arm_login_hold();
+    h.engine.start();
+    assert!(
+        wait_for(WAIT, || h.starts().len() >= 12),
+        "expected >=12 attempts under persistent login-endpoint 503; starts={:?}",
+        h.starts()
+    );
+    let starts = h.starts();
+    let pw_indices: Vec<usize> = starts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.starts_with("password ").then_some(i))
+        .collect();
+    assert_eq!(
+        pw_indices,
+        vec![5],
+        "login-endpoint 503 must NOT delete old session or re-send password on every retry: {starts:?}"
+    );
+    assert!(starts[..5].iter().all(|s| s == "cookie SESSION1"), "{starts:?}");
+    assert!(
+        starts[6..12].iter().all(|s| s == "cookie SESSION1"),
+        "retries after login-endpoint 503 must keep reusing old SESSION1: {starts:?}"
+    );
+    assert!(
+        wait_for(Duration::from_secs(5), || h.details.lock().unwrap().iter().any(|(c, _)| *c == 4)),
+        "old SESSION1 must recover immediately once server is back; starts={:?}",
+        h.starts()
+    );
+    assert!(h.saw_detail(LOGIN_SERVER_UNAVAILABLE));
+    assert_eq!(h.pf_flushes(), 0, "drop protection must never flush");
+    h.stop_and_cleanup();
+}
