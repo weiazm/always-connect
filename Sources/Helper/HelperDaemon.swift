@@ -445,6 +445,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
                 proxyOnlyNetwork = PhysicalNetworkChanges { [weak self] in
                     self?.queue.async { self?.proxyOnly?.networkChanged() }
                 }
+                if session.pausedReason != nil { session.networkChanged() }
             }
         } else if !run {
             stopProxyOnly(handover: false)
