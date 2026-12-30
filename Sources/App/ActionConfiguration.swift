@@ -633,6 +633,9 @@ extension ActionDispatcher {
     }
 
     static func exportSnapshot(path: String) -> Reply {
+        guard !HelperClient.shared.resettingNetwork else {
+            return .failure("busy", "正在恢复网络，请等待恢复完成或取消系统密码框后再运行。")
+        }
         let snapshot = ActionSnapshot()
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys

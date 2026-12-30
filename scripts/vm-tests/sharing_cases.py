@@ -227,6 +227,44 @@ class _ShareImportConsole:
                      and row["x"] > cancel["x"]), None)
 
 
+def _select_dns_replacement(host, ui, output, badge, frame, *, timeout=12, retry_interval=1.5, max_retries=3, monotonic=None):
+    """Click the DNS replacement switch on the already-open import sheet.
+
+    Never runs `open -a /Applications/AlwaysConnect.app`: the Settings window
+    runs in the `--settings` child process, so reopening the menu-bar process
+    steals focus and can drop clicks on the attached modal sheet (CFG-12).
+    Instead, re-click the switch center up to `max_retries` times if the first
+    click only activated the sheet.
+    """
+    import time
+
+    now = monotonic or time.monotonic
+
+    def click_once(point):
+        ui.click(point)
+        with ui.connect() as screen:
+            screen.move(60, 1000)
+
+    switch_point = _switch_center_beside(frame, badge)
+    click_once(switch_point)
+    last_click = now()
+    retries = 0
+
+    def selected():
+        nonlocal last_click, retries
+        observed = ui.capture_badge(output / "import-sheet-after.png" if output is not None else None)
+        if observed and observed[1] >= 16:
+            return observed
+        if retries < max_retries and (now() - last_click) >= retry_interval:
+            retries += 1
+            point = _switch_center_beside(observed[2], observed[0]) if observed else switch_point
+            click_once(point)
+            last_click = now()
+        return None
+
+    return host.await_condition(timeout, "The DNS replacement did not become selected", selected)
+
+
 def case_cfg_12(guest, output):
     from lifecycle_cases import _await_file, _guest_result, _host, _observe_detached_case, _require
 
@@ -257,12 +295,7 @@ def case_cfg_12(guest, output):
 
         badge, unchecked, frame = host.await_condition(12, "The import sheet did not show the DNS replacement", steady_badge)
         _require(unchecked == 0, "The DNS replacement started selected")
-        switch_point = _switch_center_beside(frame, badge)
-        ui.click(switch_point)
-        with ui.connect() as screen:
-            screen.move(60, 1000)
-        host.await_condition(10, "The DNS replacement did not become selected",
-                             lambda: (observed := ui.capture_badge(None)) and observed[1] >= 16)
+        _select_dns_replacement(host, ui, output, badge, frame)
         (output / "preview-selected").touch()
         host.wait_for_guest_case(guest, case_id, done, ready=output / "tunnel-ready", timeout=115)
         _await_file(output, "tunnel-ready", 1)

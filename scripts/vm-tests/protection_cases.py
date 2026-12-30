@@ -856,8 +856,9 @@ wait_for(observer_limit, 'The guest observer exceeded its deadline') do
         raise 'Unexpected DHCP renewal request' unless case_id == 'DROP-02' && worker&.alive? && route
         answer(directory, name, account, dhcp_renew(account, route))
       when 'restore-dhcp-service'
-        raise 'Unexpected DHCP cleanup request' unless %w[DROP-05 DROP-06].include?(case_id) &&
-          route && !worker&.alive? && File.file?(File.join(directory, 'capture-result.reply'))
+        allowed = (%w[DROP-05 DROP-06].include?(case_id) && File.file?(File.join(directory, 'capture-result.reply'))) ||
+          case_id == 'OFF-01'
+        raise 'Unexpected DHCP cleanup request' unless allowed && route && !worker&.alive?
         answer(directory, name, account, restore_dhcp_service(account, route))
       end
     rescue StandardError => error

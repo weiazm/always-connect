@@ -771,7 +771,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 guard let self, let (reason, retries) = info else { return }
                 self.terminalReasonCode = reason
                 self.dropRetryCount = retries
-                if reason == 7 { self.onDemand.credentialsRefused() }
+                if reason == 7 {
+                    self.loginIntentActive = false
+                    self.onDemand.credentialsRefused()
+                }
                 self.applyTerminalToDrop(reason, retries: retries)
                 Notifier.shared.notifyTerminal(reasonCode: reason, detail: self.lastError ?? self.detail)
             }

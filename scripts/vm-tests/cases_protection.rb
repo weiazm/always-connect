@@ -142,8 +142,8 @@ def protection_cleanup(id, address)
   end
   protection_disconnect(id, 12)
   wait_until(8, 'The guest did not recover HTTPS for guarded rollback') { protection_https(address).zero? }
-  if %w[DROP-05 DROP-06].include?(id) && !https_probe('--head', '--max-time', '2').last.success? &&
-     File.file?(File.join(lifecycle_case_dir(id), 'capture-result.reply'))
+  if (%w[DROP-05 DROP-06].include?(id) && File.file?(File.join(lifecycle_case_dir(id), 'capture-result.reply')) ||
+      id == 'OFF-01') && !https_probe('--head', '--max-time', '2').last.success?
     # ipconfig restores an address, but it may leave a temporary service
     # without the original system resolver. Restore the configured NAT service
     # only after the packet capture and blocked-access assertions are done.
