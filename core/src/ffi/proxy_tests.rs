@@ -14,10 +14,9 @@ fn process_thread_count() -> Option<usize> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("/bin/ps")
-            .args(["-M", "-p", &std::process::id().to_string()])
-            .output()
-            .ok()?;
+        let mut cmd = std::process::Command::new("/bin/ps");
+        cmd.args(["-M", "-p", &std::process::id().to_string()]);
+        let out = crate::child_io::output(&mut cmd).ok()?;
         if !out.status.success() {
             return None;
         }

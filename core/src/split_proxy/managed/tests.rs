@@ -746,16 +746,15 @@ fn r4_5_empty_fingerprints_drops_manager_lock_before_terminating_child() {
     // Spawn a real child that confirms `trap '' TERM` is armed before reconcile runs,
     // so `terminate_now()` sleeps ~2 s before SIGKILL.
     let ready_file = dir.path().join("term-trapped");
-    let child = std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            &format!(
-                "trap '' TERM; touch '{}'; while :; do sleep 0.2; done",
-                ready_file.display()
-            ),
-        ])
-        .spawn()
-        .unwrap();
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        &format!(
+            "trap '' TERM; touch '{}'; while :; do sleep 0.2; done",
+            ready_file.display()
+        ),
+    ]);
+    let child = crate::child_io::spawn(&mut cmd).unwrap();
     let ready_deadline = Instant::now() + Duration::from_secs(2);
     while !ready_file.exists() && Instant::now() < ready_deadline {
         std::thread::sleep(Duration::from_millis(10));
