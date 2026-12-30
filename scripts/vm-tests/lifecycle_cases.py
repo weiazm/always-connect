@@ -262,6 +262,18 @@ def _seed_hold_account(guest):
                          "-a", "vm-fixture@account", "-w", "synthetic-vm-password", "-T", APP_EXEC)
 
 
+@contextmanager
+def _seeded_hold_account(guest):
+    _seed_hold_account(guest)
+    try:
+        yield
+    finally:
+        guest.graphical_call(
+            "/bin/sh", "-c",
+            '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vm-fixture@account >/dev/null 2>&1 || true',
+        )
+
+
 # Start this observer over SSH before arming the hold. It checks the firewall
 # and performs the authorized disruption even if the guest's SSH link drops.
 _HOLD_OBSERVER = r"""

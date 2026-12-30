@@ -181,7 +181,7 @@ def case_ui_02(guest, output):
 
 def case_ui_03(guest, output):
     """Out of a hold with the panel's red button, then with 恢复网络."""
-    _seed_hold_account(guest)
+    from lifecycle_cases import _seeded_hold_account
     host = _host()
     ui = FlowUI(guest, output)
     evidence = {}
@@ -218,7 +218,7 @@ def case_ui_03(guest, output):
         evidence[way] = {"seconds_to_direct": elapsed, "https_status": http, "protection_rules": rules}
         _ui_report(output, evidence)
 
-    with _observe_ui(guest, output, ui):
+    with _seeded_hold_account(guest), _observe_ui(guest, output, ui):
         evidence["caption"], _ = blocked("blocked")
         # 「断开 Cisco，恢复直连网络」. Vision may drop the space or the comma.
         ui.click_steady("恢复直连网络", region=ui.window("menu-panel"))
@@ -495,7 +495,7 @@ def case_nq_03(guest, output):
         _ui_report(output, evidence)
         _ack(output, phase)
 
-    with _observe_ui(guest, output, ui):
+    with _seeded_hold_account(guest), _observe_ui(guest, output, ui):
         _phase(guest, output, "healthy")
         ui.answer_network_prompt()
         ui.panel()
@@ -510,7 +510,7 @@ def case_nq_03(guest, output):
 def case_upd_07(guest, output):
     """The menu-bar panel shows the cross-version update highlights in the signed guest."""
     ui = FlowUI(guest, output)
-    with _observe_ui(guest, output, ui):
+    with _seeded_hold_account(guest), _observe_ui(guest, output, ui):
         _phase(guest, output, "notes_ready", seconds=90)
         ui.answer_network_prompt()
         ui.panel()

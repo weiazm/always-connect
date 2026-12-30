@@ -130,11 +130,16 @@ def case_own_tun_16(guest, output):
     focus = {}
 
     def frontmost_app():
-        return guest.graphical_call(
-            "/usr/bin/osascript", "-e",
-            'tell application "System Events" to get name of first application process whose frontmost is true',
-            timeout=10,
+        # Query LaunchServices directly without System Events Automation prompts.
+        out = guest.graphical_call(
+            "/bin/sh", "-c",
+            '/usr/bin/lsappinfo info -only name "$(/usr/bin/lsappinfo front)" | /usr/bin/head -n 1',
+            timeout=8,
         ).stdout.strip()
+        # Line format: '"TextEdit" ASN:0x0-...:'
+        if out.startswith('"') and '"' in out[1:]:
+            return out[1:out.index('"', 1)]
+        return out
 
     def bubble():
         connection, secret = guest.console()
@@ -169,7 +174,7 @@ def case_own_tun_16(guest, output):
                 _require(not bubble(), "A login that needed no phone showed the approval bubble")
             (output / "no-bubble").touch()
         finally:
-            guest.graphical_call("/usr/bin/osascript", "-e", 'tell application "TextEdit" to quit saving no', timeout=8)
+            guest.graphical_call("/bin/sh", "-c", "/usr/bin/pkill -x TextEdit >/dev/null 2>&1 || true", timeout=8)
 
     observed = _run(guest, output, "OWN-TUN-16", during=watch)
     return {**observed, "focus": focus}

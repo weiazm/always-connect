@@ -198,67 +198,84 @@ def case_route_01(guest, output):
                 host.await_condition(18, "The App was still running after its quit", lambda: _app_pid(guest) is None)
                 _open_app(guest)
             (output / f"{action}-clean").touch()
-        return {**_guest_result(output, 15), "route_cleanup": observed}
+        result = {**_guest_result(output, 15), "route_cleanup": observed}
+        host.await_condition(10, "The guarded guest run left a fallback registration", lambda: _fallback_clean(guest))
+        return result
 
 
 def case_rcv_02(guest, output):
+    from lifecycle_cases import _seeded_hold_account
     host = _host()
-    _seed_hold_account(guest)
     baseline = _idle_recovery_network(guest)
     _require_idle_recovery_network(guest, baseline)
     dns_key = "State:/Network/Service/utun999/DNS"
     reset = f"{SUPPORT}/network-fallback/reset-network.sh"
+    cfg_dir = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-rcv02.XXXXXXXX",
+                         capture_output=True, timeout=8).stdout.strip()
+    cfg_snap = f"{cfg_dir}/settings.json"
+    guest.call(guest.cli, "config", "export", cfg_snap, "--snapshot", timeout=12)
 
     def scutil(script):
         return subprocess.run(guest.root_args("/usr/sbin/scutil"), input=host.password() + "\n" + script,
                               capture_output=True, check=True, text=True, timeout=8).stdout.strip()
 
-    with _observe_detached_case(guest, output, "RCV-02"):
-        ready = _guest_marker(output, "ready", 60)
-        _require(ready["holding"] and _anchor_count(guest) > 0, "Guest never entered a firewall hold")
-        project_routes = _synthetic_routes(_routes(guest))
-        _require(bool(project_routes), "The held guest had no proxy routes to recover")
-        _lease(guest, _boot(guest))
-        _require(scutil(f"show {dns_key}\nquit\n") == "No such key", "The injected DNS key was already present")
-        try:
-            scutil(f"open\nd.init\nd.add ServerAddresses * 192.0.2.53\nset {dns_key}\nclose\nquit\n")
-            _require("192.0.2.53" in scutil(f"show {dns_key}\nquit\n"), "The stale project DNS entry was not installed")
-            old_app = _app_pid(guest)
-            _require(old_app is not None, "The App exited before the standalone reset")
-            # A paused App cannot answer the standalone script or clean the
-            # fault itself. Always unpause it if the reset didn't terminate it.
-            guest.root("/bin/kill", "-STOP", str(old_app))
+    try:
+        with _seeded_hold_account(guest), _observe_detached_case(guest, output, "RCV-02"):
+            ready = _guest_marker(output, "ready", 60)
+            _require(ready["holding"] and _anchor_count(guest) > 0, "Guest never entered a firewall hold")
+            project_routes = _synthetic_routes(_routes(guest))
+            _require(bool(project_routes), "The held guest had no proxy routes to recover")
+            _lease(guest, _boot(guest))
+            _require(scutil(f"show {dns_key}\nquit\n") == "No such key", "The injected DNS key was already present")
             try:
-                result = guest.root("/bin/bash", reset, timeout=65)
+                scutil(f"open\nd.init\nd.add ServerAddresses * 192.0.2.53\nset {dns_key}\nclose\nquit\n")
+                _require("192.0.2.53" in scutil(f"show {dns_key}\nquit\n"), "The stale project DNS entry was not installed")
+                old_app = _app_pid(guest)
+                _require(old_app is not None, "The App exited before the standalone reset")
+                # A paused App cannot answer the standalone script or clean the
+                # fault itself. Always unpause it if the reset didn't terminate it.
+                guest.root("/bin/kill", "-STOP", str(old_app))
+                try:
+                    result = guest.root("/bin/bash", reset, timeout=65)
+                finally:
+                    if _app_pid(guest) == old_app:
+                        guest.root("/bin/kill", "-CONT", str(old_app))
+                clean = _idle_recovery_network(guest)
+                _require_idle_recovery_network(guest, clean, after_reset=True)
+                _require(_no_route_residue(guest, baseline["routes_v4"], project_routes), "Standalone reset left project routes")
+                _require(scutil(f"show {dns_key}\nquit\n") == "No such key", "Standalone reset left the stale DNS entry")
+                after = _app_pid(guest)
+                host.batch.write_report(output / "route-observation.json", {
+                    "old_app_pid": old_app, "app_pid_after_reset": after,
+                    "reset_logged_app_stop": "stop AlwaysConnect App" in result.stdout,
+                    "pf_route_dns_clean": True, "https_status": _https(guest),
+                })
+                _require(after is None, "The standalone reset left the paused App running or started a new one")
+                public = _https(guest)
+                (output / "standalone-reset-complete").touch()
+                offline = _guest_result(output, 20)
             finally:
-                if _app_pid(guest) == old_app:
-                    guest.root("/bin/kill", "-CONT", str(old_app))
-            clean = _idle_recovery_network(guest)
-            _require_idle_recovery_network(guest, clean, after_reset=True)
-            _require(_no_route_residue(guest, baseline["routes_v4"], project_routes), "Standalone reset left project routes")
-            _require(scutil(f"show {dns_key}\nquit\n") == "No such key", "Standalone reset left the stale DNS entry")
-            after = _app_pid(guest)
-            host.batch.write_report(output / "route-observation.json", {
-                "old_app_pid": old_app, "app_pid_after_reset": after,
-                "reset_logged_app_stop": "stop AlwaysConnect App" in result.stdout,
-                "pf_route_dns_clean": True, "https_status": _https(guest),
-            })
-            _require(after is None, "The standalone reset left the paused App running or started a new one")
-            public = _https(guest)
-            (output / "standalone-reset-complete").touch()
-            offline = _guest_result(output, 20)
-        finally:
-            with suppress(subprocess.SubprocessError):
-                scutil(f"open\nremove {dns_key}\nclose\nquit\n")
-        _open_app(guest)
-        status = _status(guest)
-        _require(status["connection"]["state"] == "disconnected" and not status["drop_protection"]["holding"],
-                 "The restarted App did not reflect the recovered network")
-        panel = _open_panel(guest)
-        host.await_condition(10, "The panel did not report an inactive connection after the reset",
-                             lambda: any("未连接" in "".join(row["text"].split()) for row in panel()))
-        return {**offline, "https_status": public, "pf_clean": True, "routes_clean": True, "dns_clean": True,
-                "panel_disconnected": True}
+                with suppress(subprocess.SubprocessError):
+                    scutil(f"open\nremove {dns_key}\nclose\nquit\n")
+            _open_app(guest)
+            status = _status(guest)
+            _require(status["connection"]["state"] == "disconnected" and not status["drop_protection"]["holding"],
+                     "The restarted App did not reflect the recovered network")
+            panel = _open_panel(guest)
+            host.await_condition(10, "The panel did not report an inactive connection after the reset",
+                                 lambda: any("未连接" in "".join(row["text"].split()) for row in panel()))
+            # Restore baseline settings (turns off fixture proxy/egress left saved before reset).
+            guest.call(guest.cli, "egress", "set", "off", timeout=12)
+            guest.call(guest.cli, "split", "proxy", "off", timeout=12)
+            guest.call(guest.cli, "config", "import", cfg_snap, "--snapshot", timeout=12)
+            host.await_condition(10, "RCV-02 cleanup did not restore idle proxy/egress state",
+                                 lambda: (st := _status(guest)) and not st["split"]["proxy_running"] and not st["egress"]["active"])
+            host.await_condition(8, "RCV-02 cleanup left an active fallback", lambda: _fallback_clean(guest))
+            return {**offline, "https_status": public, "pf_clean": True, "routes_clean": True, "dns_clean": True,
+                    "panel_disconnected": True}
+    finally:
+        with suppress(subprocess.SubprocessError):
+            guest.call("/bin/rm", "-rf", cfg_dir, timeout=8)
 
 
 def case_flt_05(guest, output):

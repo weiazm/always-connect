@@ -1658,6 +1658,9 @@ def smoke_with_dns(guest, output):
 
 @contextmanager
 def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
+    if getattr(guest, "hysteria_vault_active", False):
+        yield
+        return
     guest.root("/usr/bin/sudo", "-u", "nobody", "/bin/test", "-x",
                "/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy")
     # Match HYSTERIA_TEST_ROUTE and the fixture server's synthetic password.
@@ -1670,9 +1673,11 @@ def hysteria_vault(guest, *, include_rejections=False, allow_uninstalled=False):
     # Omit -U so a clone with an existing vault fails setup without replacing it.
     guest.graphical_call("/usr/bin/security", "add-generic-password", *item, "-w", json.dumps(vault),
                          "-T", batch.APP_EXECUTABLE)
+    guest.hysteria_vault_active = True
     try:
         yield
     finally:
+        guest.hysteria_vault_active = False
         # Uninstall removes this synthetic vault along with the App.
         if not allow_uninstalled or not lifecycle_cases._file_absent(guest, lifecycle_cases.APP):
             guest.graphical_call("/usr/bin/security", "delete-generic-password", *item)

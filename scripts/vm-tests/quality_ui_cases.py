@@ -22,7 +22,9 @@ def _normalize(text):
 
 
 def _has_local_network_prompt(rows):
-    text = _normalize("".join(row["text"] for row in rows)).casefold()
+    if not isinstance(rows, list):
+        return False
+    text = _normalize("".join(row["text"] for row in rows if isinstance(row, dict) and "text" in row)).casefold()
     return "alwaysconnect" in text and ("devicesonlocalnetworks" in text or "本地网络" in text)
 
 
@@ -360,7 +362,7 @@ def _synchronized_change(guest, ui, *, action, panel_title, panel_caption, setti
 
 
 def case_drop_13(guest, output):
-    _seed_hold_account(guest)
+    from lifecycle_cases import _seeded_hold_account
     host = _host()
     ui = GuestUI(guest)
 
@@ -379,7 +381,7 @@ def case_drop_13(guest, output):
                   lambda rows: rows and _repeated_sentence(rows) is None, seconds=6, read=ui.panel_rows)
         return caption
 
-    with _observe_ui(guest, output, ui):
+    with _seeded_hold_account(guest), _observe_ui(guest, output, ui):
         _phase(guest, output, "held")
         evidence = {"before_crash": verify("before the crash")}
         evidence["before_crash"]["panel"] = caption(True)
