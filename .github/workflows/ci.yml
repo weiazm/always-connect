@@ -95,6 +95,10 @@ jobs:
         env:
           VM_TEST_CASES_BASE: ${{ github.event.pull_request.base.sha }}
         run: python3 -I scripts/test-cases-check-test.py
+      - name: Test coverage matrix registry (spec/test-matrix.toml)
+        run: |
+          python3 -I scripts/test-matrix-check.py --summary
+          python3 -I scripts/test-matrix-check-test.py
       - name: Regression selection, scheduled patrol, supervisor and guest worker (offline)
         run: |
           python3 -B -m unittest discover -s scripts/vm-tests -p 'test_*.py'
