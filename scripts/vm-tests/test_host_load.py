@@ -24,28 +24,90 @@ class HostLoadTests(unittest.TestCase):
         self.assertEqual(parsed_g["swap_total_mb"], 8192.0)
         self.assertAlmostEqual(parsed_g["swap_used_pct"], 93.8, places=1)
 
+    def test_high_swap_with_pressure_level_2_and_load_10_does_not_wait(self):
+        # macOS grows swap lazily on demand: 97% swap with vm_pressure=2 and load1=10 is normal.
+        sample = {
+            "load1": 10.0,
+            "vm_pressure_level": 2,
+            "swap_total_mb": 12288.0,
+            "swap_used_mb": 11919.0,
+            "swap_free_mb": 369.0,
+            "swap_used_pct": 97.0,
+        }
+        sleeps = []
+        logs = []
+        monitor = host_load.HostLoadMonitor(
+            probe=lambda: dict(sample),
+            sleep_fn=lambda s: sleeps.append(s),
+            log_fn=logs.append,
+        )
+        self.assertEqual(monitor.max_wait_seconds, 120.0)
+        self.assertFalse(monitor.is_busy(sample))
+        self.assertFalse(monitor.is_spike(sample))
+        waited = monitor.wait_until_calm(case_id="PRX-06")
+        self.assertEqual(waited, 0.0)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(logs, [])
+        self.assertEqual(monitor.snapshot()["wait_count"], 0)
+        self.assertFalse(monitor.snapshot()["cumulative_wait_warning"])
+
+        # Only kernel critical pressure (level 4) triggers busy/spike.
+        critical = dict(sample, vm_pressure_level=4)
+        self.assertTrue(monitor.is_busy(critical))
+        self.assertTrue(monitor.is_spike(critical))
+        self.assertEqual(host_load.parse_vm_pressure_level("4\n"), 4)
+        self.assertEqual(host_load.parse_vm_pressure_level("2\n"), 2)
+
+    def test_wait_until_calm_caps_at_120s_and_warns_after_10_min_cumulative(self):
+        mono = [0.0]
+        logs = []
+
+        def fake_sleep(seconds):
+            mono[0] += seconds
+
+        monitor = host_load.HostLoadMonitor(
+            probe=lambda: {"load1": 10.0, "vm_pressure_level": 4, "swap_used_pct": 95.0},
+            mono_fn=lambda: mono[0],
+            sleep_fn=fake_sleep,
+            log_fn=logs.append,
+        )
+        # 6 waits x 120s = 720s > 600s threshold -> prominent warning logged & reported.
+        for i in range(6):
+            waited = monitor.wait_until_calm(case_id=f"CASE-{i}")
+            self.assertEqual(waited, 120.0)
+        snap = monitor.snapshot()
+        self.assertEqual(snap["total_wait_seconds"], 720.0)
+        self.assertTrue(snap["cumulative_wait_warning"])
+        self.assertIn("720.0s", snap["cumulative_wait_warning_message"])
+        self.assertTrue(any("[WARN]" in line for line in logs))
+
     def test_wait_until_calm_tracks_wait_separately(self):
         samples = iter([
-            {"load1": 28.0, "swap_total_mb": 9216.0, "swap_used_mb": 5000.0, "swap_free_mb": 4216.0, "swap_used_pct": 54.3},
-            {"load1": 26.5, "swap_total_mb": 9216.0, "swap_used_mb": 5000.0, "swap_free_mb": 4216.0, "swap_used_pct": 54.3},
-            {"load1": 9.2, "swap_total_mb": 9216.0, "swap_used_mb": 5000.0, "swap_free_mb": 4216.0, "swap_used_pct": 54.3},
+            {"load1": 28.0, "vm_pressure_level": 1},
+            {"load1": 26.5, "vm_pressure_level": 2},
+            {"load1": 9.2, "vm_pressure_level": 2},
         ])
         sleeps = []
+        logs = []
+        mono = [0.0]
         monitor = host_load.HostLoadMonitor(
             probe=lambda: next(samples),
-            max_wait_seconds=600.0,
-            poll_interval=0.01,
-            sleep_fn=lambda s: sleeps.append(s),
+            max_wait_seconds=120.0,
+            poll_interval=10.0,
+            mono_fn=lambda: mono[0],
+            sleep_fn=lambda s: (sleeps.append(s), mono.__setitem__(0, mono[0] + s)),
+            log_fn=logs.append,
         )
         waited = monitor.wait_until_calm(case_id="ENV-07")
         self.assertEqual(len(sleeps), 2)
-        self.assertGreaterEqual(waited, 0.0)
+        self.assertEqual(waited, 20.0)
         snap = monitor.snapshot()
         self.assertEqual(snap["wait_count"], 1)
         self.assertEqual(snap["waits"][0]["case_id"], "ENV-07")
         self.assertFalse(snap["waits"][0]["timed_out"])
         self.assertEqual(snap["waits"][0]["initial_load1"], 28.0)
         self.assertEqual(snap["waits"][0]["final_load1"], 9.2)
+        self.assertFalse(snap["cumulative_wait_warning"])
 
     def test_is_timeout_failure_distinguishes_timeout_from_leak_and_dirty(self):
         self.assertTrue(host_load.is_timeout_failure({

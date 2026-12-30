@@ -1,14 +1,19 @@
-"""Read-only host load & swap monitor for VM test batches.
+"""Read-only host load & memory-pressure monitor for VM test batches.
 
-Checks 1-minute load average and macOS swap pressure (``sysctl vm.swapusage``)
-before each guest case starts: when the host is busy (e.g. another heavy local
-test is running), waits up to 10 minutes before starting the case and tracks
-wait time separately so case durations stay accurate.
+Checks 1-minute load average and macOS kernel VM pressure level
+(``sysctl -n kern.memorystatus_vm_pressure_level``: 1=normal, 2=warn, 4=critical)
+before each guest case starts. Swap usage percentage is NOT used as a busy
+signal because macOS grows swap files lazily on demand.
+
+When the host is genuinely overloaded (``load1 >= 24`` or ``vm_pressure >= 4``),
+waits up to 120 seconds before starting the case and tracks wait time separately
+from case durations. If cumulative wait across the run exceeds 10 minutes
+(600 s), emits a prominent warning to logs and reports.
 
 Also samples host load in the background during execution: if a case fails with
-a timeout-class error while host load or swap spiked, marks that attempt as
-``宿主机繁忙`` (preserving the original first attempt record) so the runner can
-defer the case to the end of the batch for a clean rerun.
+a timeout-class error while host load or critical memory pressure spiked, marks
+that attempt as ``宿主机繁忙`` (preserving the original first attempt record) so
+the runner can defer the case to the end of the batch for a clean rerun.
 """
 
 from contextlib import contextmanager
@@ -16,6 +21,7 @@ from datetime import datetime, timezone
 import os
 import re
 import subprocess
+import sys
 from threading import Event, Lock, Thread
 import time
 
@@ -23,12 +29,11 @@ import time
 HOST_BUSY_LABEL = "宿主机繁忙"
 HOST_SLEEP_LABEL = "宿主机睡眠"
 DEFAULT_MAX_LOAD1 = 24.0
-DEFAULT_MAX_SWAP_PCT = 90.0
-DEFAULT_MIN_SWAP_FREE_MB = 512.0
+DEFAULT_BUSY_PRESSURE_LEVEL = 4
 DEFAULT_SPIKE_LOAD1 = 24.0
-DEFAULT_SPIKE_SWAP_PCT = 92.0
-DEFAULT_SPIKE_SWAP_FREE_MB = 384.0
-DEFAULT_MAX_WAIT_SECONDS = 600.0
+DEFAULT_SPIKE_PRESSURE_LEVEL = 4
+DEFAULT_MAX_WAIT_SECONDS = 120.0
+CUMULATIVE_WAIT_WARN_SECONDS = 600.0
 DEFAULT_POLL_INTERVAL = 10.0
 DEFAULT_SAMPLE_INTERVAL = 5.0
 SPIKE_MARGIN_SECONDS = 15.0
@@ -106,12 +111,34 @@ def parse_swapusage(text):
     }
 
 
+def parse_vm_pressure_level(text):
+    """Parse ``sysctl -n kern.memorystatus_vm_pressure_level`` into an int (1/2/4)."""
+    raw = (text or "").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return 1
+
+
 def default_probe():
-    """Read-only sample of macOS 1-minute load average and swap usage."""
+    """Read-only sample of macOS 1-minute load average and kernel VM pressure level."""
     try:
         load1 = round(float(os.getloadavg()[0]), 2)
     except OSError:
         load1 = 0.0
+    vm_pressure_level = 1
+    try:
+        reply = subprocess.run(
+            ("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        if reply.returncode == 0:
+            vm_pressure_level = parse_vm_pressure_level(reply.stdout)
+    except (OSError, subprocess.SubprocessError):
+        pass
     swap = {"swap_total_mb": 0.0, "swap_used_mb": 0.0, "swap_free_mb": 0.0, "swap_used_pct": 0.0}
     try:
         reply = subprocess.run(
@@ -125,7 +152,7 @@ def default_probe():
             swap = parse_swapusage(reply.stdout)
     except (OSError, subprocess.SubprocessError):
         pass
-    return {"load1": load1, **swap}
+    return {"load1": load1, "vm_pressure_level": vm_pressure_level, **swap}
 
 
 def active():
@@ -165,13 +192,13 @@ def is_timeout_failure(attempt):
 
 
 def annotate_host_busy(attempt, spike):
-    """Mark a timeout failure attempt as caused by high host load/swap pressure."""
+    """Mark a timeout failure attempt as caused by high host load/critical memory pressure."""
     annotated = dict(attempt)
     annotated["env_reason"] = HOST_BUSY_LABEL
     annotated["host_busy"] = True
     annotated["host_load_spike"] = dict(spike)
     original = (annotated.get("notes") or "").strip()
-    detail = f"load1={spike['peak_load1']:.1f}, swap={spike['peak_swap_used_pct']:.1f}%"
+    detail = f"load1={spike['peak_load1']:.1f}, vm_pressure={spike.get('peak_vm_pressure_level', 1)}"
     if original and not original.startswith(HOST_BUSY_LABEL):
         annotated["notes"] = f"{HOST_BUSY_LABEL}（{detail}；原失败信息：{original}）"
     elif not original:
@@ -195,19 +222,18 @@ def annotate_host_sleep(attempt, event):
 
 
 class HostLoadMonitor:
-    """Background read-only host load, swap & sleep monitor with pre-case throttling."""
+    """Background read-only host load, memory-pressure & sleep monitor with pre-case throttling."""
 
     def __init__(
         self,
         *,
         probe=default_probe,
         max_load1=DEFAULT_MAX_LOAD1,
-        max_swap_pct=DEFAULT_MAX_SWAP_PCT,
-        min_swap_free_mb=DEFAULT_MIN_SWAP_FREE_MB,
+        busy_pressure_level=DEFAULT_BUSY_PRESSURE_LEVEL,
         spike_load1=DEFAULT_SPIKE_LOAD1,
-        spike_swap_pct=DEFAULT_SPIKE_SWAP_PCT,
-        spike_swap_free_mb=DEFAULT_SPIKE_SWAP_FREE_MB,
+        spike_pressure_level=DEFAULT_SPIKE_PRESSURE_LEVEL,
         max_wait_seconds=DEFAULT_MAX_WAIT_SECONDS,
+        cumulative_wait_warn_seconds=CUMULATIVE_WAIT_WARN_SECONDS,
         poll_interval=DEFAULT_POLL_INTERVAL,
         sample_interval=DEFAULT_SAMPLE_INTERVAL,
         margin_seconds=SPIKE_MARGIN_SECONDS,
@@ -216,15 +242,15 @@ class HostLoadMonitor:
         now_fn=_utc_now,
         mono_fn=time.monotonic,
         sleep_fn=None,
+        log_fn=None,
     ):
         self._probe = probe
         self.max_load1 = float(max_load1)
-        self.max_swap_pct = float(max_swap_pct)
-        self.min_swap_free_mb = float(min_swap_free_mb)
+        self.busy_pressure_level = int(busy_pressure_level)
         self.spike_load1 = float(spike_load1)
-        self.spike_swap_pct = float(spike_swap_pct)
-        self.spike_swap_free_mb = float(spike_swap_free_mb)
+        self.spike_pressure_level = int(spike_pressure_level)
         self.max_wait_seconds = float(max_wait_seconds)
+        self.cumulative_wait_warn_seconds = float(cumulative_wait_warn_seconds)
         self.poll_interval = float(poll_interval)
         self.sample_interval = float(sample_interval)
         self.margin_seconds = float(margin_seconds)
@@ -233,6 +259,7 @@ class HostLoadMonitor:
         self._now = now_fn
         self._mono = mono_fn
         self._sleep = sleep_fn
+        self._log = log_fn if log_fn is not None else (lambda msg: print(msg, file=sys.stderr, flush=True))
         self._lock = Lock()
         self._stop = Event()
         self._thread = None
@@ -240,8 +267,10 @@ class HostLoadMonitor:
         self._checks = 0
         self._busy_samples = 0
         self._peak_load1 = 0.0
+        self._peak_vm_pressure_level = 1
         self._peak_swap_pct = 0.0
         self._total_wait_seconds = 0.0
+        self._wait_warn_emitted = False
         self._waits = []
         self._busy_reruns = []
         self._sleep_events = []
@@ -252,22 +281,14 @@ class HostLoadMonitor:
     def is_busy(self, sample):
         if sample.get("load1", 0.0) >= self.max_load1:
             return True
-        total = sample.get("swap_total_mb", 0.0)
-        if total > 0 and (
-            sample.get("swap_used_pct", 0.0) >= self.max_swap_pct
-            or sample.get("swap_free_mb", total) < self.min_swap_free_mb
-        ):
+        if int(sample.get("vm_pressure_level", 1)) >= self.busy_pressure_level:
             return True
         return False
 
     def is_spike(self, sample):
         if sample.get("load1", 0.0) >= self.spike_load1:
             return True
-        total = sample.get("swap_total_mb", 0.0)
-        if total > 0 and (
-            sample.get("swap_used_pct", 0.0) >= self.spike_swap_pct
-            or sample.get("swap_free_mb", total) < self.spike_swap_free_mb
-        ):
+        if int(sample.get("vm_pressure_level", 1)) >= self.spike_pressure_level:
             return True
         return False
 
@@ -303,13 +324,14 @@ class HostLoadMonitor:
         try:
             raw = dict(self._probe())
         except Exception:
-            raw = {"load1": 0.0, "swap_total_mb": 0.0, "swap_used_mb": 0.0, "swap_free_mb": 0.0, "swap_used_pct": 0.0}
+            raw = {"load1": 0.0, "vm_pressure_level": 1, "swap_total_mb": 0.0, "swap_used_mb": 0.0, "swap_free_mb": 0.0, "swap_used_pct": 0.0}
         stamp = self._now()
         mono = float(self._mono())
         entry = {
             "at": _iso(stamp),
             "ts": stamp.timestamp(),
             "load1": round(float(raw.get("load1", 0.0)), 2),
+            "vm_pressure_level": int(raw.get("vm_pressure_level", 1)),
             "swap_total_mb": round(float(raw.get("swap_total_mb", 0.0)), 2),
             "swap_used_mb": round(float(raw.get("swap_used_mb", 0.0)), 2),
             "swap_free_mb": round(float(raw.get("swap_free_mb", 0.0)), 2),
@@ -335,6 +357,7 @@ class HostLoadMonitor:
             if self.is_busy(entry):
                 self._busy_samples += 1
             self._peak_load1 = max(self._peak_load1, entry["load1"])
+            self._peak_vm_pressure_level = max(self._peak_vm_pressure_level, entry["vm_pressure_level"])
             self._peak_swap_pct = max(self._peak_swap_pct, entry["swap_used_pct"])
             self._samples.append(entry)
             # Retain recent 3 hours at 5s interval (~2160 samples).
@@ -343,10 +366,11 @@ class HostLoadMonitor:
         return entry
 
     def wait_until_calm(self, *, case_id=None, max_wait_seconds=None, poll_interval=None, cancelled=None):
-        """Wait before starting a case while host load or swap is over threshold.
+        """Wait before starting a case while host load or critical VM pressure is over threshold.
 
         Returns the waited duration in seconds (0.0 if already calm). Wait time
-        is recorded separately from case durations.
+        is recorded separately from case durations. Emits a prominent warning if
+        cumulative wait exceeds ``cumulative_wait_warn_seconds`` (default 600 s).
         """
         sample = self.sample_now()
         if not self.is_busy(sample):
@@ -355,13 +379,17 @@ class HostLoadMonitor:
         step = self.poll_interval if poll_interval is None else float(poll_interval)
         if limit <= 0:
             return 0.0
-        started = time.monotonic()
+        started = float(self._mono())
         initial = sample
         timed_out = False
+        self._log(
+            f"[host-load] waiting before {case_id or 'case'} "
+            f"(load1={initial['load1']:.1f}, vm_pressure={initial['vm_pressure_level']}, limit={limit:.0f}s)"
+        )
         while True:
             if cancelled and cancelled():
                 break
-            elapsed = time.monotonic() - started
+            elapsed = max(0.0, float(self._mono()) - started)
             remaining = limit - elapsed
             if remaining <= 0:
                 timed_out = True
@@ -374,7 +402,8 @@ class HostLoadMonitor:
             sample = self.sample_now()
             if not self.is_busy(sample):
                 break
-        waited = round(max(0.0, time.monotonic() - started), 2)
+        waited = round(max(0.0, float(self._mono()) - started), 2)
+        warn_msg = None
         with self._lock:
             self._total_wait_seconds = round(self._total_wait_seconds + waited, 2)
             if len(self._waits) < 200:
@@ -383,14 +412,29 @@ class HostLoadMonitor:
                     "waited_seconds": waited,
                     "initial_load1": initial["load1"],
                     "final_load1": sample["load1"],
-                    "initial_swap_used_pct": initial["swap_used_pct"],
-                    "final_swap_used_pct": sample["swap_used_pct"],
+                    "initial_vm_pressure_level": initial["vm_pressure_level"],
+                    "final_vm_pressure_level": sample["vm_pressure_level"],
                     "timed_out": timed_out,
                 })
+            if self._total_wait_seconds > self.cumulative_wait_warn_seconds:
+                self._wait_warn_emitted = True
+                warn_msg = (
+                    f"[WARN] [host-load] 整轮过载等待累计已达 {self._total_wait_seconds:.1f}s "
+                    f"（超过 {self.cumulative_wait_warn_seconds:.0f}s 阈值，共 {len(self._waits)} 次，"
+                    f"当前 {case_id or 'case'} load1={sample['load1']:.1f}, "
+                    f"vm_pressure={sample['vm_pressure_level']}）"
+                )
+        self._log(
+            f"[host-load] resumed {case_id or 'case'} after {waited:.1f}s "
+            f"(timed_out={timed_out}, load1={sample['load1']:.1f}, vm_pressure={sample['vm_pressure_level']}, "
+            f"cumulative_wait={self._total_wait_seconds:.1f}s)"
+        )
+        if warn_msg:
+            self._log(warn_msg)
         return waited
 
     def spike_during(self, started_at, ended_at, *, margin_seconds=None):
-        """Return spike summary if host load or swap spiked during [started_at, ended_at]."""
+        """Return spike summary if host load or critical VM pressure spiked during [started_at, ended_at]."""
         margin = self.margin_seconds if margin_seconds is None else float(margin_seconds)
         start_dt = _parse_iso(started_at)
         end_dt = _parse_iso(ended_at) or start_dt
@@ -409,8 +453,7 @@ class HostLoadMonitor:
             return None
         return {
             "peak_load1": round(max(item["load1"] for item in spiking), 2),
-            "peak_swap_used_pct": round(max(item["swap_used_pct"] for item in spiking), 1),
-            "min_swap_free_mb": round(min(item["swap_free_mb"] for item in spiking), 2),
+            "peak_vm_pressure_level": max(int(item.get("vm_pressure_level", 1)) for item in spiking),
             "samples": len(spiking),
         }
 
@@ -463,15 +506,23 @@ class HostLoadMonitor:
 
     def snapshot(self):
         with self._lock:
+            over_warn = self._total_wait_seconds > self.cumulative_wait_warn_seconds
             return {
                 "max_load1": self.max_load1,
-                "max_swap_pct": self.max_swap_pct,
+                "busy_pressure_level": self.busy_pressure_level,
                 "spike_load1": self.spike_load1,
-                "spike_swap_pct": self.spike_swap_pct,
+                "spike_pressure_level": self.spike_pressure_level,
                 "max_wait_seconds": self.max_wait_seconds,
+                "cumulative_wait_warn_seconds": self.cumulative_wait_warn_seconds,
+                "cumulative_wait_warning": over_warn,
+                "cumulative_wait_warning_message": (
+                    f"整轮过载等待累计 {self._total_wait_seconds:.1f}s，已超过 {self.cumulative_wait_warn_seconds:.0f}s 阈值（共 {len(self._waits)} 次）"
+                    if over_warn else None
+                ),
                 "checks": self._checks,
                 "busy_samples": self._busy_samples,
                 "peak_load1": self._peak_load1,
+                "peak_vm_pressure_level": self._peak_vm_pressure_level,
                 "peak_swap_used_pct": self._peak_swap_pct,
                 "total_wait_seconds": self._total_wait_seconds,
                 "wait_count": len(self._waits),

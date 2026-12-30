@@ -141,9 +141,9 @@ def case_chaos_01(guest, output):
     for index, config in enumerate(plans, 1):
         seed_dir = output / f"seed-{config['seed']}"
         seed_dir.mkdir(parents=True, exist_ok=True)
-        for stale in ("result.json", "exit-code", "heartbeat", "observer-stop",
-                      "observer-finished.reply", "root-observer.json"):
-            (output / stale).unlink(missing_ok=True)
+        for stale in list(output.iterdir()):
+            if stale.is_file() or stale.is_symlink():
+                stale.unlink(missing_ok=True)
         batch.write_report(output / "chaos-config.json", config)
         batch.write_report(seed_dir / "chaos-config.json", config)
         with host.own_tunnel_fixture(guest, output, "CHAOS-01"), root_observer(guest, output, "CHAOS-01"):

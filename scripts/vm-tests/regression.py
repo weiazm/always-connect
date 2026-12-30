@@ -230,6 +230,8 @@ def _summarize(state):
         "dirty_cleanup_ids": [case_id for case_id, row in current_rows.items() if row.get("dirty_cleanup")],
         "order_seed": state.get("options", {}).get("order_seed"),
         "host_load_wait_seconds": load_snap.get("total_wait_seconds", 0.0),
+        "host_load_wait_warning": bool(load_snap.get("cumulative_wait_warning")),
+        "host_load_wait_warning_message": load_snap.get("cumulative_wait_warning_message"),
         "host_busy_rerun_ids": list(load_snap.get("host_busy_rerun_ids", [])),
         "host_sleep_rerun_ids": list(load_snap.get("host_sleep_rerun_ids", [])),
         "host_sleep_events": list(load_snap.get("sleep_events", [])),
@@ -263,6 +265,7 @@ def machine_summary(state):
         "order_seed": summary.get("order_seed"),
         "dirty_cleanup_ids": summary.get("dirty_cleanup_ids", []),
         "host_load_wait_seconds": summary.get("host_load_wait_seconds", 0.0),
+        "host_load_wait_warning": bool(summary.get("host_load_wait_warning")),
         "host_busy_rerun_ids": summary.get("host_busy_rerun_ids", []),
         "host_sleep_rerun_ids": summary.get("host_sleep_rerun_ids", []),
         "exit_code": state["exit_code"],
@@ -317,6 +320,12 @@ def _markdown(state):
     ]
     if summary.get("dirty_cleanup_ids"):
         lines.append(f"收拾不干净的用例（已判定失败并换克隆）：{ids(summary['dirty_cleanup_ids'])}。")
+    if summary.get("host_load_wait_warning"):
+        wait_sec = summary.get("host_load_wait_seconds", 0.0)
+        warn_text = summary.get("host_load_wait_warning_message") or f"整轮宿主机过载等待累计 {wait_sec:.1f} 秒（已超 10 分钟）"
+        lines.append(f"**[警告] {warn_text}**")
+    elif summary.get("host_load_wait_seconds", 0.0) > 0:
+        lines.append(f"宿主机过载等待累计 {summary['host_load_wait_seconds']:.1f} 秒（不计入用例耗时）。")
     if request["no_op_reason"]:
         lines.append("本次未启动来宾。")
     if boots["started"]:
