@@ -8348,3 +8348,10 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **现象与根因**：`SEC-01` 连续 20 次以未签名客户端连控制套接字时，第 13 次偶发返回 `unavailable`（「菜单栏 App 未运行，或控制通道不可用」）而非 `rejected`，但 App 与控制服务并未退出或重启。`ControlClient.swift:170` 已对对端挂断后的 `setsockopt` `EINVAL` 做了容忍，但 `core/src/control/socket.rs` 的 `connect()` 在 `connect_timeout()` 之后调用 `socket.set_write_timeout(Some(5s))?`；当服务端在 `acceptReady()` 里校验签名失败并立即写回拒绝报文后挂断时，macOS 对已挂断 Unix 套接字的 `setsockopt(SO_SNDTIMEO)` 返回 `EINVAL`（`os error 22`），导致 `ac_control_connect` 返回 `-EINVAL`，上层误判为「App 未运行」。
 - **修复契约**：在 `connect()` 中将 `socket.set_write_timeout(Some(5s))?` 移到 `socket.connect_timeout(...)` 之前，确保无论服务端多快拒绝并挂断，客户端都能拿到有效描述符并读出缓冲区里的 `rejected` 报文。
 - **验证级别**：Rust 确定性并发单测（`core/src/control/socket.rs::tests::connect_survives_immediate_peer_rejection_and_hangup`），修复前稳定在 300 次内复现 `os error 22 (EINVAL)` 失败，修复后连续 5×500=2500 次全过。
+
+### 152.3 鼠标在底部工具栏上时锁定面板窗口高度（`UI-07` 根因修复）
+- **实测测量**：打开菜单栏面板时，`PanelPathCard` 初始 `pending` 面板高 `502.0 pt`，`NetworkQuality` 首轮探测（最长 2.5 s，后每 2 s 复测）、更新提示或报错出现后，面板向下拉伸（2 行建议 `+34 pt`、`UI-07` 2 行建议 + 2 行提示 `+72 pt`、3 行建议 + 链接 + 2 行提示 `+87 pt`），把底部工具栏（「设置」「诊断包」「恢复网络」「退出」）在鼠标底下推走。
+- **修复契约**：
+  - 正常状态面板保持原有紧凑高度（`502 pt`，底部不预留空白）。
+  - 在 `PanelHostingView` 通过单个 AppKit `NSTrackingArea`（无计时器，绑定底部 `56 pt` 工具栏区域并在 `mouseEntered`/`mouseExited` 校验 `trackingArea === toolbarTracking`）配合 `PanelController.place` / `nextFrame`：鼠标位于底部工具栏上时，忽略增量 `setFrame` 并记 `deferredResize`，多出的网络卡、更新提示或报错内容留在上方 `ScrollView` 内，底部工具栏纵坐标位移为 `0.0 pt`；鼠标移出底部工具栏后立即按最新 `fittingSize` 调整窗口高度。
+- **验证级别**：Swift 离屏 `NSHostingView` 回归测试（`core/scripts/ConnectionsUITest.swift` / `scripts/connections-ui-test.sh`），覆盖正常态 `502 pt` 基线、鼠标在工具栏上时网络卡最长建议加提示 / 更新提示 / 报错三种变高场景（按钮纵坐标 0 pt 偏移且溢出留在滚动区）及移出后恢复自然高度；并离屏输出 `normal.png`、`longest-notice.png`、`hovered-locked.png` 供目检；待集成后经虚拟机 `UI-07`（先悬停按钮再读位置点击，无重试）复验。

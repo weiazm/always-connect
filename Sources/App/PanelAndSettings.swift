@@ -991,9 +991,15 @@ final class MenuPanel: NSPanel {
 
 /// Tells the panel when its SwiftUI content wants another size (a
 /// confirm row appeared), so the window follows with its top fixed.
+/// Also tracks when the pointer rests over the bottom toolbar band so
+/// async card/banner/error growth does not move the buttons under the cursor
+/// (DESIGN §152.3; zero timers).
 final class PanelHostingView<Content: View>: NSHostingView<Content> {
     var onResize: (() -> Void)?
+    var onToolbarHoverExit: (() -> Void)?
     private var pending = false
+    private var toolbarTracking: NSTrackingArea?
+    private(set) var pointerInToolbar = false
 
     override func invalidateIntrinsicContentSize() {
         super.invalidateIntrinsicContentSize()
@@ -1004,12 +1010,51 @@ final class PanelHostingView<Content: View>: NSHostingView<Content> {
             self?.onResize?()
         }
     }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateTrackingAreas()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let toolbarTracking { removeTrackingArea(toolbarTracking) }
+        toolbarTracking = nil
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let rect = PanelController.toolbarTrackingRect(in: bounds, isFlipped: isFlipped)
+        let inside = window.map { rect.contains(convert($0.mouseLocationOutsideOfEventStream, from: nil)) } ?? false
+        pointerInToolbar = inside
+        var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways]
+        if inside { options.insert(.assumeInside) }
+        let area = NSTrackingArea(rect: rect, options: options, owner: self, userInfo: nil)
+        addTrackingArea(area)
+        toolbarTracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        guard event.trackingArea === toolbarTracking else { return }
+        pointerInToolbar = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        guard event.trackingArea === toolbarTracking else { return }
+        pointerInToolbar = false
+        onToolbarHoverExit?()
+    }
 }
 
 final class PanelController: NSObject, NSWindowDelegate {
+    /// Height from the bottom edge of the panel covering the toolbar buttons
+    /// and bottom padding (16 pt padding + ~28 pt button row + 12 pt spacing).
+    static let toolbarBandHeight: CGFloat = 56
+
     private var panel: MenuPanel?
     private weak var anchor: NSStatusBarButton?
     private var outsideClicks: Any?
+    private var placed = false
+    private var deferredResize = false
     /// When a click elsewhere last closed the panel. A click on the icon counts
     /// as elsewhere and closes it first; the icon's own action follows within
     /// a moment and opened it again (§132).
@@ -1061,7 +1106,13 @@ final class PanelController: NSObject, NSWindowDelegate {
         host.sizingOptions = .intrinsicContentSize
         host.onResize = { [weak self, weak host] in
             guard let self, let host, let panel = self.panel else { return }
-            self.place(panel, size: host.fittingSize)
+            let hovering = host.pointerInToolbar || Self.toolbarFrame(in: panel.frame).contains(NSEvent.mouseLocation)
+            self.place(panel, size: host.fittingSize, pointerOverToolbar: hovering)
+        }
+        host.onToolbarHoverExit = { [weak self, weak host] in
+            guard let self, let host, let panel = self.panel, self.deferredResize else { return }
+            self.deferredResize = false
+            self.place(panel, size: host.fittingSize, pointerOverToolbar: false)
         }
         // A window kept inside the screen wins over the content's height.
         host.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(100), for: .vertical)
@@ -1077,8 +1128,10 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.delegate = self
         self.panel = panel
         anchor = button
+        placed = false
+        deferredResize = false
         effect.layoutSubtreeIfNeeded()
-        place(panel, size: host.fittingSize)
+        place(panel, size: host.fittingSize, pointerOverToolbar: false)
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         // A click anywhere else closes it, as a popover's would.
@@ -1093,14 +1146,50 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel?.close()
     }
 
-    private func place(_ panel: NSPanel, size: NSSize) {
+    private func place(_ panel: NSPanel, size: NSSize, pointerOverToolbar: Bool? = nil) {
         guard let button = anchor, let window = button.window else { return }
         let icon = window.convertToScreen(button.convert(button.bounds, to: nil))
-        let frame = Self.frame(size: size, under: icon, in: (window.screen ?? NSScreen.main)?.visibleFrame ?? icon)
-        let old = panel.frame
-        guard abs(frame.minX - old.minX) > 0.5 || abs(frame.minY - old.minY) > 0.5
-                || abs(frame.width - old.width) > 0.5 || abs(frame.height - old.height) > 0.5 else { return }
-        panel.setFrame(frame, display: true)
+        let bounds = (window.screen ?? NSScreen.main)?.visibleFrame ?? icon
+        let hovering = placed && (pointerOverToolbar ?? Self.toolbarFrame(in: panel.frame).contains(NSEvent.mouseLocation))
+        if hovering {
+            deferredResize = true
+            return
+        }
+        deferredResize = false
+        let next = Self.nextFrame(size: size, current: panel.frame, placed: placed,
+                                  under: icon, in: bounds, pointerOverToolbar: false)
+        placed = true
+        if let next { panel.setFrame(next, display: true) }
+    }
+
+    /// Screen-space rectangle of the bottom toolbar band (bottom-left origin).
+    static func toolbarFrame(in panelFrame: NSRect) -> NSRect {
+        NSRect(x: panelFrame.minX,
+               y: panelFrame.minY,
+               width: panelFrame.width,
+               height: min(toolbarBandHeight, panelFrame.height))
+    }
+
+    /// View-space rectangle of the bottom toolbar band for `NSTrackingArea`.
+    static func toolbarTrackingRect(in bounds: NSRect, isFlipped: Bool) -> NSRect {
+        let band = min(toolbarBandHeight, bounds.height)
+        return isFlipped
+            ? NSRect(x: 0, y: bounds.height - band, width: bounds.width, height: band)
+            : NSRect(x: 0, y: 0, width: bounds.width, height: band)
+    }
+
+    /// Computes the next window frame, or nil when unchanged or deferred while
+    /// the pointer rests on the bottom toolbar (§152.3).
+    static func nextFrame(size: NSSize, current: NSRect, placed: Bool,
+                          under icon: NSRect, in bounds: NSRect,
+                          pointerOverToolbar: Bool) -> NSRect? {
+        if placed && pointerOverToolbar { return nil }
+        let frame = Self.frame(size: size, under: icon, in: bounds)
+        guard abs(frame.minX - current.minX) > 0.5 || abs(frame.minY - current.minY) > 0.5
+                || abs(frame.width - current.width) > 0.5 || abs(frame.height - current.height) > 0.5 else {
+            return nil
+        }
+        return frame
     }
 
     /// Under the menu-bar icon, top edge fixed (the panel grows and shrinks
@@ -1129,6 +1218,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         guard let closing = notification.object as? MenuPanel, closing === panel else { return }
         if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
         outsideClicks = nil
+        placed = false
+        deferredResize = false
         closing.delegate = nil
         DispatchQueue.main.async { [weak self] in
             closing.contentView = nil

@@ -626,6 +626,129 @@ struct ConnectionsUITest {
                   "the scrolling part keeps the panel's margins (\(area.sides))")
         }
         print("PASS the panel stays on a small screen with its switches and toolbar in place")
+
+        // §152.3: when the pointer rests over the bottom toolbar, async growth
+        // (network card advice+note, update banner, error text) keeps the panel
+        // window height locked so buttons never shift under the cursor; extra
+        // content stays in the ScrollView and resizes once the pointer leaves.
+        let originalSettings = ProfileStore.loadAppSettings()
+        defer {
+            ProfileStore.saveAppSettings(originalSettings, updatingEgress: true)
+            client.applyRemoteSnapshot(#"{"state":0}"#)
+        }
+        var cleanSettings = originalSettings
+        cleanSettings.proxyRoutes = []
+        ProfileStore.saveAppSettings(cleanSettings, updatingEgress: true)
+        client.applyRemoteSnapshot(#"{"state":4}"#)
+
+        let seg = { (level: String, name: String, text: String) in NetVerdict.Seg(level: level, name: name, text: text, help: "") }
+        let baseTotals = PanelSpeed.Totals(ready: true, total: [1, 1], vpn: [1, 1], direct: [0, 0], proxy: [0, 0])
+        let okVerdict = NetVerdict(
+            level: "ok", root: nil, headline: "网络良好", advice: nil, action: nil, note: nil,
+            local: seg("ok", "有线", "5 ms"), exit: seg("ok", "直连", "6 ms"),
+            tunnel: seg("ok", "Cisco", "20 ms"), proxy: nil)
+        let longestVerdict = NetVerdict(
+            level: "down", root: "exit", headline: "外网不通",
+            advice: "Wi-Fi 正常，但出不去外网，不是 VPN 的问题。换个网络（比如手机热点）试试；只有这里不通的话，找网络管理员。",
+            action: NetVerdict.Action(kind: "wifi", title: "换个网络"),
+            note: "刚才 www.baidu.com 查询失败：VPN DNS 返回域名不存在 (NXDOMAIN)",
+            local: seg("ok", "Wi-Fi", "5 ms"), exit: seg("down", "直连", "不通"),
+            tunnel: seg("unreached", "Cisco", "到不了"), proxy: nil)
+        let sampleUpdate = UpdateChecker.Available(
+            version: "0.7.37", tag: "v0.7.37",
+            url: URL(string: "https://example.com/releases/v0.7.37")!,
+            prerelease: false,
+            panelItems: ["网络断线后更快恢复连接", "修复切换代理时偶发卡顿"])
+
+        func makePanelHost(_ preview: PanelPreview) -> PanelHostingView<PanelView> {
+            let h = PanelHostingView(rootView: PanelView(
+                manager: client, profile: Profile(), onStart: {}, onStop: {}, preview: preview))
+            h.sizingOptions = .intrinsicContentSize
+            h.layoutSubtreeIfNeeded()
+            return h
+        }
+        func measureScroll(_ h: NSView, at height: CGFloat) -> (visible: CGFloat, content: CGFloat, below: CGFloat) {
+            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: height),
+                               styleMask: [.borderless], backing: .buffered, defer: false)
+            win.isReleasedWhenClosed = false
+            win.contentView = h
+            defer { win.close() }
+            h.frame = NSRect(x: 0, y: 0, width: 340, height: height)
+            h.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            h.layoutSubtreeIfNeeded()
+            func find(_ view: NSView) -> NSScrollView? { (view as? NSScrollView) ?? view.subviews.lazy.compactMap(find).first }
+            guard let scroll = find(h) else { fail("panel missing ScrollView") }
+            let area = scroll.convert(scroll.bounds, to: h)
+            let top = h.isFlipped ? area.minY : h.bounds.height - area.maxY
+            return (area.height, scroll.documentView?.frame.height ?? 0, height - top - area.height)
+        }
+
+        let pendingHost = makePanelHost(PanelPreview(speed: baseTotals, quality: nil))
+        let okHost = makePanelHost(PanelPreview(speed: baseTotals, quality: okVerdict))
+        let pendingSize = pendingHost.fittingSize
+        let okSize = okHost.fittingSize
+        check(abs(pendingSize.height - 502.0) <= 1.0 && abs(okSize.height - pendingSize.height) <= 0.5,
+              "normal connected panel must keep pre-change 502 pt height (pending=\(pendingSize.height) ok=\(okSize.height))")
+
+        let normalFrame = PanelController.frame(size: pendingSize, under: icon, in: screen)
+        let baselineBelow = measureScroll(pendingHost, at: normalFrame.height).below
+        let baselineToolbarY = normalFrame.minY + baselineBelow
+        let band = PanelController.toolbarFrame(in: normalFrame)
+        check(band.minY == normalFrame.minY && band.height == PanelController.toolbarBandHeight,
+              "toolbar hit band covers the bottom of the panel (\(band))")
+
+        let triggers: [(String, () -> PanelPreview)] = [
+            ("longest network card", { client.applyRemoteSnapshot(#"{"state":4}"#); return PanelPreview(speed: baseTotals, quality: longestVerdict) }),
+            ("update banner", { client.applyRemoteSnapshot(#"{"state":4}"#); return PanelPreview(speed: baseTotals, quality: okVerdict, update: sampleUpdate) }),
+            ("error notice", { client.applyRemoteSnapshot(#"{"state":4,"lastError":"网关连接失败，请检查网络或重新连接"}"#); return PanelPreview(speed: baseTotals, quality: okVerdict) }),
+        ]
+        for (label, buildPreview) in triggers {
+            let preview = buildPreview()
+            let grownHost = makePanelHost(preview)
+            let grownSize = grownHost.fittingSize
+            check(grownSize.height > normalFrame.height + 15,
+                  "\(label) should want a taller panel (normal=\(normalFrame.height) grown=\(grownSize.height))")
+            // While pointer rests on bottom toolbar: window frame stays locked.
+            check(PanelController.nextFrame(size: grownSize, current: normalFrame, placed: true,
+                                            under: icon, in: screen, pointerOverToolbar: true) == nil,
+                  "\(label): panel frame must stay locked while pointer is over toolbar")
+            let locked = measureScroll(grownHost, at: normalFrame.height)
+            let lockedToolbarY = normalFrame.minY + locked.below
+            check(abs(lockedToolbarY - baselineToolbarY) <= 0.5,
+                  "\(label): toolbar Y shifted while locked (before=\(baselineToolbarY) after=\(lockedToolbarY))")
+            check(locked.content > locked.visible + 10,
+                  "\(label): overflow must stay in ScrollView while locked (\(locked))")
+            // Once pointer leaves toolbar: window expands to fit full content.
+            guard let expanded = PanelController.nextFrame(size: grownSize, current: normalFrame, placed: true,
+                                                           under: icon, in: screen, pointerOverToolbar: false) else {
+                fail("\(label): panel did not restore height after pointer left toolbar")
+            }
+            check(abs(expanded.height - grownSize.height) <= 1.0 && abs(expanded.maxY - normalFrame.maxY) <= 0.5,
+                  "\(label): restored frame mismatch (got=\(expanded) expectedH=\(grownSize.height))")
+            let restored = measureScroll(grownHost, at: expanded.height)
+            check(abs(restored.content - restored.visible) <= 1.5,
+                  "\(label): restored panel should fit without scrolling (\(restored))")
+        }
+        client.applyRemoteSnapshot(#"{"state":4}"#)
+
+        if let outDir = ProcessInfo.processInfo.environment["AC_UI07_RENDER_DIR"], !outDir.isEmpty {
+            try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+            func savePanel(_ name: String, _ preview: PanelPreview, height: CGFloat) {
+                let view = PanelView(manager: client, profile: Profile(), onStart: {}, onStop: {}, preview: preview)
+                    .frame(width: 340, height: height)
+                let rep = NetworkCardTest.image(view, dark: false)
+                let path = URL(fileURLWithPath: outDir).appendingPathComponent(name)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: path)
+                }
+            }
+            let longestSize = makePanelHost(PanelPreview(speed: baseTotals, quality: longestVerdict)).fittingSize
+            savePanel("normal.png", PanelPreview(speed: baseTotals, quality: okVerdict), height: okSize.height)
+            savePanel("longest-notice.png", PanelPreview(speed: baseTotals, quality: longestVerdict), height: longestSize.height)
+            savePanel("hovered-locked.png", PanelPreview(speed: baseTotals, quality: longestVerdict), height: okSize.height)
+        }
+        print("PASS toolbar hover keeps panel height locked across card/update/error growth and restores on exit")
     }
 
     /// One source for the panel and Settings, and no sentence twice (§94.4).
