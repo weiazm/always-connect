@@ -521,10 +521,13 @@ def case_egr_17(guest, output):
         _phase(guest, output, "exception")
         ui.scroll_to("vm-egress-other.example")
         ui.click_scrolled("加入例外…")
-        # macOS 27 wraps this title, and Vision reads the page behind between
-        # the two lines. The name and the button identify the dialog.
-        ui.text("跳过 vm-egress-other.example")
+        # Vision OCR occasionally misreads the bold CJK+ASCII title prefix "跳过"
+        # as Latin ("tid vm-egress-other.example f"). Verify the dialog-only body
+        # copy, the dialog-only secondary button, and the target hostname so the
+        # check still fails if the confirmation dialog never opens.
+        ui.text("将这个域名加入当前规则")
         ui.text("继续拦着")
+        ui.text("vm-egress-other.example")
         ui.click("加入例外", bottom=True)
         _ack(output, "exception")
         _phase(guest, output, "persisted")

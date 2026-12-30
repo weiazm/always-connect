@@ -419,7 +419,7 @@ def case_own_tun_09(scratch)
     rejected_before = own_tun_events(session.directory, 'connect-rejected').size
     reject_503 = File.join(session.directory, 'reject-connect')
     FileUtils.touch(reject_503)
-    protection_request(session.id, 'kill-openconnect-1')
+    protection_request(session.id, 'kill-openconnect-2')
     wait_until(20, 'The App did not hit the transient 503 during reconnect') do
       own_tun_events(session.directory, 'connect-rejected').size > rejected_before
     end

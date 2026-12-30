@@ -18,6 +18,21 @@ def with_update_feed(scratch)
       # The peer has already exited.
     end
     Process.wait(peer)
+    # Clear the fixture update banner (99.0.0) and test-only feed env so later
+    # cases on a shared clone (e.g. DIAG-11) see a clean App panel.
+    begin
+      quit_app
+      %w[updateLastAttempt updateLastSuccess updateLastFailed updateFound
+         updateSkippedVersion updateETag updateETagContext updateLastOutcome].each do |key|
+        Open3.capture3('/usr/bin/defaults', 'delete', 'com.alwaysconnect.app', key)
+      end
+      open_app
+      wait_until(25, 'The signed App did not reopen cleanly after update fixture') do
+        Open3.capture3(CLI, '--json', 'status').last.success?
+      end
+    rescue StandardError
+      nil
+    end
   end
 end
 

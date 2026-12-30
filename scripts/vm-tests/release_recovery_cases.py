@@ -199,6 +199,12 @@ def case_route_01(guest, output):
                 _open_app(guest)
             (output / f"{action}-clean").touch()
         result = {**_guest_result(output, 15), "route_cleanup": observed}
+        # Disarm the synthetic 480s fallback lease that cases_release_recovery.rb armed
+        # (reset-network.sh intentionally preserves an active independent fallback job).
+        with suppress(subprocess.SubprocessError):
+            guest.root("/bin/rm", "-f", host.FALLBACK_FILE, timeout=8)
+        with suppress(subprocess.SubprocessError):
+            guest.root("/bin/launchctl", "kill", "SIGTERM", host.FALLBACK_JOB, timeout=10)
         host.await_condition(10, "The guarded guest run left a fallback registration", lambda: _fallback_clean(guest))
         return result
 

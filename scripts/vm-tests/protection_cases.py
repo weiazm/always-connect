@@ -147,6 +147,11 @@ def ipv6_network(interface, present)
     read_command(*route, 'add', '-inet6', 'default', router)
   else
     system(*route, 'delete', '-inet6', 'default', router, out: File::NULL, err: File::NULL)
+    system(*route, 'delete', '-inet6', 'default', '-ifscope', interface, out: File::NULL, err: File::NULL)
+    system(*route, 'delete', '-inet6', 'default', out: File::NULL, err: File::NULL)
+    system(*route, 'delete', '-inet6', '2001:db8:5::/64', out: File::NULL, err: File::NULL)
+    system(*route, 'delete', '-inet6', '2001:db8:5::2', out: File::NULL, err: File::NULL)
+    system(*route, 'delete', '-inet6', router, out: File::NULL, err: File::NULL)
     system('/usr/sbin/ndp', '-d', router, out: File::NULL, err: File::NULL)
     system('/sbin/ifconfig', interface, 'inet6', '2001:db8:5::2', '-alias', out: File::NULL, err: File::NULL)
   end

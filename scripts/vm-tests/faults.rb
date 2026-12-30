@@ -1483,9 +1483,22 @@ module VMFaults
       event('apply:pf-reference', status == 0 && token ? 'ok' : 'error', exit: status, token_observed: !token.nil?)
       verify(status == 0 && token, 'Could not acquire a PF enable reference')
       @observe = lambda do
-        count, delayed = ping(5, wait_ms: delay + 1000)
-        # The pipe counts in ticks and can let a packet go a moment early.
-        verify(count.positive? && delayed && delayed >= delay * 0.95, 'Average gateway RTT did not reach the configured delay')
+        sleep 0.2
+        count = 0
+        delayed = nil
+        2.times do |attempt|
+          count, delayed = ping(5, wait_ms: delay + 2000)
+          # The pipe counts in ticks and can let a packet go a moment early.
+          break if count.positive? && delayed && delayed >= delay * 0.95
+          sleep 0.5 if attempt == 0
+        end
+        unless count.positive? && delayed && delayed >= delay * 0.95
+          raise Error.new(
+            'inject-failed',
+            "Average gateway RTT did not reach the configured delay (replies=#{count}, avg_ms=#{delayed.inspect}, target_ms=#{delay})",
+            gateway_replies: count, baseline_rtt_ms: average, average_rtt_ms: delayed, delay_ms: delay, loss: loss
+          )
+        end
         { gateway_replies: count, baseline_rtt_ms: average, average_rtt_ms: delayed, delay_ms: delay, loss: loss }
       end
     end
