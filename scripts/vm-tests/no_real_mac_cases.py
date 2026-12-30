@@ -254,8 +254,15 @@ def case_sys_01(guest, output):
     _require(power_cut["boot_changed"] and guest.boot_session != boot_before,
              "Boot session UUID did not change across hard power cut")
     _require(_anchor_count(guest) == 0, "Reboot after hard power cut still had active PF blocking rules")
-    http_code = _https(guest)
-    _require(200 <= http_code < 400, f"Direct HTTPS failed after hard power cut (HTTP {http_code})")
+
+    def reachable():
+        try:
+            code = _https(guest)
+            return code if 200 <= code < 400 else None
+        except (subprocess.SubprocessError, OSError):
+            return None
+
+    http_code = host.await_condition(30, "Direct HTTPS failed after hard power cut", reachable)
     return {**power_cut, "pf_rules_after_boot": 0, "https_status_after_boot": http_code}
 
 
