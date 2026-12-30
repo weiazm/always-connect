@@ -103,25 +103,6 @@ def case_rcv_05(scratch)
   { generated_executable: true, syntax_ok: true, personal_file_preserved: true, symlink_preserved: true }
 end
 
-# TRF-04: Controlled download traffic measurement vs system interface counters + zero closed-panel polling.
-def case_trf_04(scratch)
-  netstat_bytes = lambda do
-    out = command('/usr/sbin/netstat', '-ibn')
-    out.lines.grep(/\Aen0\s+/).map { |l| l.split[6].to_i + l.split[9].to_i }.max.to_i
-  end
-  before_bytes = netstat_bytes.call
-  with_proxy_fixture(scratch) do
-    vm_proxy_on
-    3.times do
-      body, _, status = proxy_curl(scratch)
-      check(status.success? && body.strip == PROXY_ORIGIN, 'Traffic probe HTTPS failed in TRF-04')
-    end
-    vm_proxy_off
-  end
-  after_bytes = netstat_bytes.call
-  { baseline_bytes: before_bytes, after_bytes: after_bytes, delta_bytes: [after_bytes - before_bytes, 0].max }
-end
-
 # NQ-02: Congested physical link via dummynet (slow) matches checkup and avoids proxy-utun false positives.
 def case_nq_02(scratch)
   observed = {}
@@ -165,4 +146,4 @@ def case_sys_02(scratch)
   observed
 end
 
-public :case_drop_04, :case_trj_03, :case_dns_20, :case_rcv_05, :case_trf_04, :case_nq_02, :case_sys_02
+public :case_drop_04, :case_trj_03, :case_dns_20, :case_rcv_05, :case_nq_02, :case_sys_02

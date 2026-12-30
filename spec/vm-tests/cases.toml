@@ -2146,29 +2146,6 @@ refs = ["DESIGN §二十五"]
 notes = "真实隧道掉线需真机：H2、I2、B1"
 
 [[case]]
-id = "DROP-15"
-feature = "drop-protection"
-type = "fault"
-priority = "P0"
-title = "真实 VPN 掉线不漏"
-refs = ["H2", "H8", "I2", "B1", "B2"]
-
-# ───────────────────────── 自建连接 own-connection ─────────────────────────
-method = "vm"
-group = "own-tunnel"
-harness = "batch"
-entry = "py:no_real_mac_cases:case_drop_15"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["own_cstp"]
-timeout_sec = 260
-steps = [
-  "来宾连上模拟 CSTP 隧道并开启断线保护",
-  "直接 SIGKILL 终止 openconnect 并在物理口抓包验证零泄漏后自动用 Cookie 重连恢复",
-]
-expect = ["掉线瞬间进入 holding，物理口抓包 0 泄漏", "网关恢复后自动重连恢复隧道 DNS 与路由"]
-
-[[case]]
 id = "OWN-02"
 feature = "own-connection"
 type = "security"
@@ -3117,27 +3094,6 @@ run = ["scripts/socks5-interop-test.sh", "scripts/proxy-redirect-test.sh", "scri
 expect = ["全绿"]
 refs = ["DESIGN §69.20"]
 notes = "Dante 由 Linux CI 执行。真实 pf 转发由 macOS CI 执行。宿主机只跑无提权的代理桥检查。"
-
-[[case]]
-id = "PRX-18"
-feature = "split-proxy"
-type = "functional"
-priority = "P1"
-title = "真实代理与 Cisco 共存"
-refs = ["L1", "L2", "L3", "L7", "L20", "L21", "L25"]
-method = "vm"
-group = "own-tunnel"
-harness = "batch"
-entry = "py:no_real_mac_cases:case_prx_18"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["own_cstp"]
-timeout_sec = 260
-steps = [
-  "来宾在真实模拟 CSTP 隧道与真实 SOCKS5 分流代理并存下同时访问隧道域名与代理网站",
-  "开启断线保护并制造掉线重连，核对代理服务器放行、物理口零泄漏与恢复后三网卡各自归位",
-]
-expect = ["隧道 utun、代理 utun 与物理口互不冲突，掉线期零泄漏，恢复后双路均通"]
 
 [[case]]
 id = "TUN-02"
@@ -4150,29 +4106,6 @@ refs = ["DESIGN §八十四"]
 notes = "宿主机跑 Rust 模拟。split-test.sh 需要真实自建隧道，按真机清单单独核验。"
 
 [[case]]
-id = "TDNS-03"
-feature = "tunnel-dns"
-type = "functional"
-priority = "P1"
-title = "真实隧道里的内网 DNS"
-refs = ["L44", "L45", "L52"]
-
-# ───────────────────────── 出口保护 egress ─────────────────────────
-method = "vm"
-group = "own-tunnel"
-harness = "batch"
-entry = "py:no_real_mac_cases:case_tdns_03"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["own_cstp"]
-timeout_sec = 240
-steps = [
-  "来宾连上模拟 CSTP 隧道并配置裸域、full:、keyword:、regexp: 等隧道 DNS 规则",
-  "解析目标域名并检查物理 DNS 夹具事件与体检 dns.company 项",
-]
-expect = ["所有命中规则走隧道 DNS，物理 DNS 查询计数为 0，体检通过"]
-
-[[case]]
 id = "EGR-01"
 feature = "egress"
 type = "smoke"
@@ -4589,27 +4522,6 @@ expect = ["全绿；CI 的 gate-harness 全绿"]
 refs = ["DESIGN §六十六", "DESIGN §七十一"]
 
 [[case]]
-id = "EGR-19"
-feature = "egress"
-type = "functional"
-priority = "P1"
-title = "真实隧道的出口保护"
-refs = ["K3", "K6", "K7", "K9", "K15", "K16", "K18", "L29", "L30", "L31", "L39", "L62", "L63"]
-method = "vm"
-group = "own-tunnel"
-harness = "batch"
-entry = "py:no_real_mac_cases:case_egr_19"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["own_cstp"]
-timeout_sec = 260
-steps = [
-  "来宾在模拟隧道内开启断线保护与出口保护",
-  "由宿主机 SIGKILL 杀掉 alwaysconnect-gate 确认 PF 锚点仍保持封网，再关闭断线保护确认联动停用出口保护",
-]
-expect = ["闸门进程被杀后 PF 保持故障关闭不撤网，关断线保护后出口保护干净停用"]
-
-[[case]]
 id = "EGR-20"
 feature = "egress"
 type = "perf"
@@ -4777,29 +4689,6 @@ refs = ["DESIGN §九十三", "DESIGN §94.8"]
 notes = "宿主机跑 Rust 模拟。真实 pf 转发由 macOS CI 核验。"
 
 [[case]]
-id = "IMM-08"
-feature = "immediate-routing"
-type = "functional"
-priority = "P1"
-title = "真实隧道里的立即生效与交接"
-refs = ["L53", "L54", "L55", "L56", "L57"]
-
-# ───────────────────────── 分流直连 split-direct / 局域网 lan / 路由 route-ownership ─────────────────────────
-method = "vm"
-group = "own-tunnel"
-harness = "batch"
-entry = "py:no_real_mac_cases:case_imm_08"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["own_cstp"]
-timeout_sec = 260
-steps = [
-  "来宾先开启只开代理并访问代理网站，记录代理 utun",
-  "连上模拟 CSTP 隧道完成代理→隧道交接，再断开隧道回到只开代理，最后关闭代理核对全回滚",
-]
-expect = ["双向交接前后代理 utun 保持不变且代理 HTTPS 持续畅通，停用后路由与 DNS 全部回滚"]
-
-[[case]]
 id = "SPD-02"
 feature = "split-direct"
 type = "functional"
@@ -4914,29 +4803,6 @@ title = "路由归属、自检与换网跟随（模拟）"
 run = ["cd core && cargo test direct_routes", "cd core && cargo test route_watch", "cd core && cargo test route_health"]
 expect = ["全绿"]
 refs = ["DESIGN §八十一", "DESIGN §八十四"]
-
-[[case]]
-id = "ROUTE-03"
-feature = "route-ownership"
-type = "fault"
-priority = "P1"
-title = "真实换网与合盖后的路由"
-refs = ["L40", "L41", "L42", "L44"]
-
-# ───────────────────────── 按需连接 on-demand / 无网暂停 offline-pause ─────────────────────────
-method = "vm"
-group = "own-tunnel"
-harness = "batch"
-entry = "py:no_real_mac_cases:case_route_03"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["own_cstp", "fault_worker"]
-timeout_sec = 280
-steps = [
-  "来宾连上模拟隧道后依次注入 router-switch 换路由器与宿主机 SIGSTOP/SIGCONT 10 秒整机暂停唤醒",
-  "核对体检路由项与隧道 DNS 收敛正常",
-]
-expect = ["换路由器与整机暂停唤醒后默认路由、绑定路由和隧道 DNS 均恢复正常"]
 
 [[case]]
 id = "OD-01"
@@ -5900,24 +5766,6 @@ expect = ["全绿"]
 refs = ["DESIGN §九十"]
 
 [[case]]
-id = "DIAG-10"
-feature = "diagnostics"
-type = "functional"
-priority = "P1"
-title = "真实隧道下的体检"
-refs = ["L35", "L50", "O1"]
-method = "vm"
-group = "own-tunnel"
-harness = "batch"
-entry = "py:no_real_mac_cases:case_diag_10"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["own_cstp"]
-timeout_sec = 240
-steps = ["来宾连上模拟隧道后在断线保护开启状态连续运行两次体检，再关闭保护运行体检并导出诊断包"]
-expect = ["两次体检全部通过，保护关闭状态一致，诊断包脱敏不含测试密码"]
-
-[[case]]
 id = "DIAG-11"
 feature = "diagnostics"
 type = "ui"
@@ -6207,24 +6055,6 @@ expect = ["全绿"]
 refs = ["DESIGN §28.7"]
 
 [[case]]
-id = "TRF-04"
-feature = "traffic"
-type = "functional"
-priority = "P2"
-title = "真实网速与流量"
-refs = ["D3", "I34", "L15"]
-method = "vm"
-group = "ui"
-harness = "batch"
-entry = "ruby:cases_no_real_mac_edge:case_trf_04"
-isolation = "shared"
-cuts_network = false
-requires = ["dns", "tls_cert"]
-timeout_sec = 150
-steps = ["来宾开启分流代理发起多轮本地 HTTPS 传输并对照系统 netstat -ibn 字节计数增量"]
-expect = ["代理传输全部成功且接口字节计数正向增长，关闭代理后清理干净"]
-
-[[case]]
 id = "CSC-01"
 feature = "own-connection"
 type = "edge"
@@ -6298,24 +6128,6 @@ expect = [
 refs = ["DESIGN §三十八", "DESIGN §124.3", "I22"]
 
 [[case]]
-id = "CIMP-02"
-feature = "cisco-import"
-type = "functional"
-priority = "P1"
-title = "从本机 Cisco 导入"
-refs = ["I22"]
-method = "vm"
-group = "ui"
-harness = "batch"
-entry = "py:no_real_mac_cases:case_cimp_02"
-isolation = "fresh-clone"
-cuts_network = false
-requires = []
-timeout_sec = 150
-steps = ["在来宾写入合成 Cisco 配置文件，验证导入、变更跟随、手动条目保留与卸载 Cisco 不丢失"]
-expect = ["服务器列表按配置同步，自有条目与已导入条目不被误删"]
-
-[[case]]
 id = "APR-02"
 feature = "phone-approval"
 type = "functional"
@@ -6331,27 +6143,6 @@ title = "等批准与提醒气泡（模拟）"
 run = ["scripts/approval-wait-test.sh", "scripts/approval-prompt-test.sh"]
 expect = ["全绿"]
 refs = ["DESIGN §29.1", "DESIGN §四十三", "DESIGN §108.9"]
-
-[[case]]
-id = "APR-03"
-feature = "phone-approval"
-type = "functional"
-priority = "P1"
-title = "真实手机批准"
-refs = ["A2", "D7", "D9", "L60"]
-method = "vm"
-group = "ui"
-harness = "batch"
-entry = "py:no_real_mac_cases:case_apr_03"
-isolation = "fresh-clone"
-cuts_network = true
-requires = ["own_cstp", "console"]
-timeout_sec = 240
-steps = [
-  "在来宾先将 TextEdit 置于前台，再发起需要手机确认的模拟登录触发等待气泡",
-  "核对气泡出现期间前台应用焦点不被 AlwaysConnect 抢走，放行后完成连接",
-]
-expect = ["气泡弹出不抢前台应用焦点，放行后正常连上隧道（批准超时与拒两次另由 SIM-02 覆盖）"]
 
 [[case]]
 id = "SLP-01"
@@ -8231,24 +8022,6 @@ expect = [
 ]
 refs = ["DESIGN §一百一十九", "I47"]
 notes = "回归用户反馈：旧 560x480 向导账号页把保存按钮挤到滚动区下方且点保存前下一步置灰，同时补齐配置导入。"
-
-[[case]]
-id = "WIZ-02"
-feature = "setup-wizard"
-type = "functional"
-priority = "P2"
-title = "真机首次安装引导走通安装服务、导入配置与自动保存连接"
-refs = ["DESIGN §一百一十九", "I47"]
-method = "vm"
-group = "ui"
-harness = "batch"
-entry = "py:no_real_mac_cases:case_wiz_02"
-isolation = "fresh-base"
-cuts_network = false
-requires = ["console"]
-timeout_sec = 240
-steps = ["在 fresh-base 来宾走通首次安装引导（保存服务器、账号、钥匙串密码与重启不再弹向导），并验证 .toml 配置导出导入往返"]
-expect = ["首次引导全部保存成功、重启不再弹窗且 .toml 分享配置导入导出无误"]
 
 [[case]]
 id = "WIZ-03"

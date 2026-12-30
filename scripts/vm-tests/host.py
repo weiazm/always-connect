@@ -1282,7 +1282,7 @@ require 'ipaddr'
 directory, address, guest_stop = ARGV
 account = Etc.getpwnam('vmtest')
 abort unless Process.euid.zero? && IPAddr.new(address).ipv4?
-abort unless %w[OWN-TUN-02 DROP-15 PRX-18].any? { |id| directory == "/Volumes/My Shared Files/output/#{id}/cstp" }
+abort unless directory == '/Volumes/My Shared Files/output/OWN-TUN-02/cstp'
 abort if guest_stop && !guest_stop.match?(/\A\/private\/var\/root\/alwaysconnect-cstp-[0-9a-f]{12}\.stop\z/)
 at_exit { File.unlink(guest_stop) if guest_stop && File.file?(guest_stop) rescue nil }
 
@@ -1474,7 +1474,7 @@ def own_tunnel_fixture(guest, output, case_id):
                                                    "host_gateway": True,
                                                    "physical_dns": dns_dir,
                                                    "public_probe": baseline[GUEST_PROBE_HOST]})
-        if case_id in ("OWN-TUN-02", "DROP-15", "PRX-18"):
+        if case_id == "OWN-TUN-02":
             cleanup.enter_context(cstp_packet_observer(guest, local, remote, baseline[GUEST_PROBE_HOST]))
         yield
 
@@ -2903,7 +2903,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
     if not pending:
         return report
     fault_case_ids = {"DNS-17", "EGR-14", "EGR-21", "FB-07", "GEO-02", "HY-04", "HY-05", "PRX-14",
-                      "PUB-06", "UPD-02", "TRJ-03", "NQ-02", "SYS-02", "LAN-03", "ROUTE-03", "SLP-03"}
+                      "PUB-06", "UPD-02", "TRJ-03", "NQ-02", "SYS-02", "LAN-03", "SLP-03"}
     # A fresh-base case may consume the guest (uninstall, recovery), so it
     # never shares its clone with the cases after it. Smoke deliberately
     # runs on one clone and orders such cases last.

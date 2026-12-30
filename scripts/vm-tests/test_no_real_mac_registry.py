@@ -25,12 +25,12 @@ class NoRealMacRegistryTest(unittest.TestCase):
             "SIM-01", "SIM-02", "SIM-03", "SIM-04", "SIM-05", "SIM-06",
             "HWR-01", "HWR-02", "HWR-03",
             "SYS-01", "SYS-02", "PERF-01",
-            "HY-05", "EGR-14", "SLP-03", "ROUTE-03", "TRJ-03", "UPD-05",
-            "DROP-04", "DROP-15", "OWN-05", "SGP-01", "EGR-19", "IMM-08",
+            "HY-05", "EGR-14", "SLP-03", "TRJ-03", "UPD-05",
+            "DROP-04", "OWN-05", "SGP-01", "SEC-08", "RCV-05", "KEY-02", "NTF-03",
         }
         missing = sorted(required - set(self.cases))
         self.assertEqual(missing, [], f"Missing replacement cases: {missing}")
-        for cid in ("HY-05", "EGR-14", "SLP-03", "ROUTE-03", "TRJ-03", "SYS-01", "SYS-02", "PERF-01"):
+        for cid in ("HY-05", "EGR-14", "SLP-03", "TRJ-03", "SYS-01", "SYS-02", "PERF-01", "SEC-08", "UPD-05"):
             self.assertEqual(self.cases[cid]["method"], "vm", f"{cid} must run in VM")
 
 

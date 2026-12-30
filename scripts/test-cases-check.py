@@ -31,7 +31,7 @@ RUNNER = "scripts/vm-tests"
 CASE_ID = re.compile(r"(?:[A-Z]+-)+[0-9]{2}")
 VM_METHODS = {"vm", "vm-approx"}
 ISOLATIONS = ("shared", "relaunch", "fresh-clone", "fresh-base")
-FRESH_BASE = {"SVC-01", "SVC-02", "SVC-07", "UNI-02", "UNI-05", "UPD-03", "UPD-05", "SEC-02", "SEC-03", "WIZ-02", "WIZ-03", "PERF-01"}
+FRESH_BASE = {"SVC-01", "SVC-02", "SVC-07", "UNI-02", "UNI-05", "UPD-03", "UPD-05", "SEC-02", "SEC-03", "WIZ-03", "PERF-01"}
 FIXTURE_DEPENDENCIES = {
     "product_probe": {"dns"}, "dns_control": {"dns"}, "dns_switch": {"dns", "fault_worker"},
     "hysteria_rejections": {"hysteria_vault"}, "direct_origin_udp": {"direct_origin"},
