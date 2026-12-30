@@ -196,6 +196,27 @@ fn time_repeated_dark_wakes_guard_and_egress_invariants() {
 
 #[test]
 fn soak_300_cycles_core_components_do_not_leak_fds_or_state() {
+    // Measure `/dev/fd` in an isolated single-test subprocess so parallel
+    // sibling tests (e.g. proxy_tests holding 24 live sessions) cannot skew
+    // process-wide FD counts while still strictly catching any real leak.
+    if std::env::var_os("AC_SOAK_FD_ISOLATED").is_none() {
+        let exe = std::env::current_exe().expect("current test binary");
+        let mut cmd = std::process::Command::new(exe);
+        cmd.env("AC_SOAK_FD_ISOLATED", "1").args([
+            "--exact",
+            "env_soak_tests::soak_300_cycles_core_components_do_not_leak_fds_or_state",
+            "--nocapture",
+        ]);
+        let out = crate::child_io::output(&mut cmd).expect("isolated soak subprocess");
+        assert!(
+            out.status.success(),
+            "isolated 300-cycle soak failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
     let base_input = PfInput {
         physical_if: "en0".into(),
         tunnel_if: "utun4".into(),
