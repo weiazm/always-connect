@@ -35,7 +35,8 @@ launchctl() {
     esac
 }
 codesign() {
-    [ "$*" = "--verify --strict --deep -R=certificate leaf exists $fallback_stage/AlwaysConnect.app" ]
+    [ "$*" = "--verify --strict --deep -R=certificate leaf[subject.CN] exists $fallback_stage/AlwaysConnect.app" ]
+    /usr/bin/csreq -r='certificate leaf[subject.CN] exists' -t >/dev/null
     touch "$WORK/verified"
 }
 eval "$(sed -n '/^# >>> network-fallback/,/^# <<< network-fallback/p' "$ROOT/scripts/dev-helper.sh")"
