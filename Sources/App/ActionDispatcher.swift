@@ -244,13 +244,13 @@ enum ActionDispatcher {
             NetworkReset.run(cleanupOnly: cleanupOnly, timeout: cliTimeout) { outcome in
                 switch outcome {
                 case .restored(let text):
-                    client.networkResetFinished()
+                    client.networkResetFinished(persistDisabled: true, confirmedCleared: true)
                     notifyPreferencesChanged()
                     if !cleanupOnly { Observability.record(.restoreComplete, source == .cli ? .cli : .panel) }
                     finish(.success(["message": text]))
                 case .failed(let text, let executed):
                     if executed {
-                        client.networkResetFinished()
+                        client.networkResetFinished(persistDisabled: true, confirmedCleared: false)
                         notifyPreferencesChanged()
                         Observability.record(.restoreFailed, source == .cli ? .cli : .panel)
                         finish(.failure("failed", source == .ui ? "没有完全恢复：\(text)" : "网络没有完全恢复。"))
@@ -288,7 +288,7 @@ enum ActionDispatcher {
                 switch outcome {
                 case .restored(let text):
                     Observability.record(.restoreComplete, .panel)
-                    client.forcedRestoreDone()
+                    client.forcedRestoreDone(confirmedCleared: true)
                     finish(.success(["message": text]))
                 case .cancelled:
                     Observability.record(.restoreCancelled, .panel)
@@ -297,7 +297,7 @@ enum ActionDispatcher {
                 case .failed(let text, let executed):
                     if executed {
                         Observability.record(.restoreFailed, .panel)
-                        client.forcedRestoreDone()
+                        client.forcedRestoreDone(confirmedCleared: false)
                         finish(.failure("failed", "强制恢复未完成：\(text)"))
                     } else {
                         Observability.record(.restoreCancelled, .panel)

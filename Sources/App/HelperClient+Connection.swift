@@ -408,6 +408,7 @@ extension HelperClient {
     func shutdownForQuit(completion: @escaping (Bool) -> Void) {
         let wasHolding = networkHeld || rejectedLoginHeld || (switchIsOn && protectsDrops)
         endingApp = true
+        cancelServiceSync()
         cancelProtectedLoginRetry()
         watchLogin("stopped")
         // Quit = nothing of ours keeps running, the proxies included (§69.20).
@@ -1339,6 +1340,7 @@ extension HelperClient {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, generation == self.restartRecoveryGeneration, !self.resettingNetwork else { return }
             if attempt > 0, !self.restartRecoveryPending { return }
+            if attempt > 0 { self.resetConnection() }
             self.recoverAfterInterruption(wasActive: wasActive)
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                 guard let self, generation == self.restartRecoveryGeneration,

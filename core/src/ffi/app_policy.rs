@@ -185,3 +185,62 @@ pub extern "C" fn ac_protected_login_retry_pending(
 pub extern "C" fn ac_test_env_overrides_allowed() -> u32 {
     u32::from(crate::test_env::overrides_allowed())
 }
+
+/// Service-restart state re-read state machine (DESIGN §162).
+#[no_mangle]
+pub extern "C" fn ac_service_sync_new() -> *mut crate::service_sync::ServiceSync {
+    Box::into_raw(Box::new(crate::service_sync::ServiceSync::default()))
+}
+
+#[no_mangle]
+pub extern "C" fn ac_service_sync_free(state: *mut crate::service_sync::ServiceSync) {
+    if !state.is_null() {
+        unsafe { drop(Box::from_raw(state)) };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ac_service_sync_begin(state: *mut crate::service_sync::ServiceSync) -> u32 {
+    unsafe { state.as_mut() }
+        .map(crate::service_sync::ServiceSync::begin)
+        .unwrap_or(0)
+}
+
+/// 0 = ignore, 1 = synced, 2 = exhausted, >= 100 = retry delay in milliseconds.
+#[no_mangle]
+pub extern "C" fn ac_service_sync_result(
+    state: *mut crate::service_sync::ServiceSync,
+    generation: u32,
+    status_ok: u32,
+    held_ok: u32,
+) -> u32 {
+    use crate::service_sync::SyncDecision;
+    match unsafe { state.as_mut() }
+        .map(|s| s.on_result(generation, status_ok != 0, held_ok != 0))
+    {
+        Some(SyncDecision::Synced) => 1,
+        Some(SyncDecision::Exhausted) => 2,
+        Some(SyncDecision::RetryAfterMs(ms)) => ms,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ac_service_sync_cancel(state: *mut crate::service_sync::ServiceSync) {
+    if let Some(state) = unsafe { state.as_mut() } {
+        state.cancel();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ac_service_sync_note_synced(state: *mut crate::service_sync::ServiceSync) {
+    if let Some(state) = unsafe { state.as_mut() } {
+        state.note_synced();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ac_service_sync_active(state: *const crate::service_sync::ServiceSync) -> u32 {
+    unsafe { state.as_ref() }
+        .is_some_and(crate::service_sync::ServiceSync::active) as u32
+}
