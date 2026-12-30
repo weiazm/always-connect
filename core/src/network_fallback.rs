@@ -993,7 +993,7 @@ mod tests {
         let modes = ["corrupt", "truncated", "empty", "legacy", "future", "ro", "powerloss"];
         for mode in modes {
             let dir = fixture();
-            let store = Store { root: dir.path(), boot: "boot-1" };
+            let store = Store { directory: dir.path(), boot: "boot-1" };
             let pending = store.pending();
             std::fs::create_dir_all(&pending).unwrap();
             std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o700)).unwrap();

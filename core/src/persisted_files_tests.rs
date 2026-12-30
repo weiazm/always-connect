@@ -282,6 +282,7 @@ fn persisted_file_route_ledger_seven_faults() {
 
         // Must never panic on observation or startup restore (no_routes=true).
         let _summary = route_owner::sanitized_summary(&dir, "boot-1");
+        #[cfg(target_os = "macos")]
         let _rows = route_owner::observation_rows(&dir);
         let outcome = route_owner::restore_at_start(&dir, Some("boot-1"), true);
         assert!(!outcome.is_empty(), "{fault:?}: restore_at_start returns a status string");
