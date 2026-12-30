@@ -423,23 +423,45 @@ fn verify_login_install_and_verify_and_deadline_accessors_cover_all_guards() {
     assert_eq!(fixture.guard.verify_login(&h1), Ok(()));
     assert!(fixture.guard.verify_login("cisco").is_err(), "wrong holder must fail verify_login");
 
-    // Mutating to connected or tunnel_if non-empty or superseding holder fails verify_login.
+    // Mutating to connected or tunnel_if non-empty or superseding holder fails verify_login with exact error.
     {
         let mut s = fixture.guard.state.lock().unwrap();
         s.record.as_mut().unwrap().connected = true;
     }
-    assert!(fixture.guard.verify_login(&h1).is_err(), "connected hold must fail verify_login");
+    assert_eq!(fixture.guard.verify_login(&h1).unwrap_err(), "登录保护已变化");
     {
         let mut s = fixture.guard.state.lock().unwrap();
         s.record.as_mut().unwrap().connected = false;
         s.record.as_mut().unwrap().inputs.tunnel_if = "utun5".into();
     }
-    assert!(fixture.guard.verify_login(&h1).is_err(), "tunnel hold must fail verify_login");
+    assert_eq!(fixture.guard.verify_login(&h1).unwrap_err(), "登录保护已变化");
     {
         let mut s = fixture.guard.state.lock().unwrap();
         s.record.as_mut().unwrap().inputs.tunnel_if.clear();
     }
     fixture.guard.supersede_own_holders();
-    assert!(fixture.guard.verify_login(&h1).is_err(), "stale holder must fail verify_login");
+    assert_eq!(fixture.guard.verify_login(&h1).unwrap_err(), "登录保护已变化");
+    assert!(!fixture.guard.release(None, reason::USER));
+
+    // 5. retry_block schedules retry after RETRY_DELAY (not immediately in the past).
+    let h_retry = fixture.guard.new_own_holder();
+    let t_retry = fixture.arm(&h_retry, Duration::from_secs(3));
+    assert_ne!(t_retry, 0);
+    fixture.write("reject-next-load", "");
+    let started = Instant::now();
+    let err = fixture.guard.finish_login_deadline(t_retry, Vec::new());
+    assert!(err.is_err());
+    // First load fails and triggers retry_block; second load succeeds after RETRY_DELAY (~250ms).
+    fixture.until(|| {
+        matches!(
+            fixture.guard.login_deadline_status(t_retry),
+            LoginDeadlineStatus::Blocked | LoginDeadlineStatus::ProtectionUnconfirmed
+        )
+    });
+    assert!(
+        started.elapsed() >= RETRY_DELAY / 2,
+        "retry_block must wait RETRY_DELAY before retrying, elapsed={:?}",
+        started.elapsed()
+    );
     assert!(!fixture.guard.release(None, reason::USER));
 }

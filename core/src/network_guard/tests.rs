@@ -1572,3 +1572,369 @@ esac
     assert!(pf_sz.audit(&["524288"], Instant::now() + Duration::from_secs(5)).is_ok());
     assert!(pf_sz.audit(&["524289"], Instant::now() + Duration::from_secs(5)).is_err());
 }
+
+#[test]
+fn round2_network_guard_remaining_mutants_killed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pfctl.log");
+    let rules_file = dir.path().join("rules");
+    let flag_disabled = dir.path().join("disabled");
+    let flag_empty_sr = dir.path().join("empty-sr");
+    let flag_fail_states = dir.path().join("fail-states");
+    let tool = dir.path().join("pfctl");
+    std::fs::write(
+        &tool,
+        r#"#!/bin/sh
+D=${0%/*}
+printf '%s\n' "$*" >> "$D/pfctl.log"
+case "$*" in
+  '-E')
+    echo 'Token : 7701' >&2
+    exit 0 ;;
+  '-X '*) exit 0 ;;
+  '-s info')
+    if [ -f "$D/disabled" ]; then echo 'Status: Disabled'; else echo 'Status: Enabled'; fi
+    exit 0 ;;
+  '-s rules')
+    echo 'anchor "com.apple/300.AlwaysConnect" all'
+    exit 0 ;;
+  '-a com.apple/300.AlwaysConnect -o none -f -')
+    cat > "$D/rules"
+    echo load >> "$D/loads"
+    exit 0 ;;
+  '-a com.apple/300.AlwaysConnect -s rules')
+    if [ -f "$D/empty-sr" ]; then exit 0; fi
+    cat "$D/rules" 2>/dev/null || true
+    exit 0 ;;
+  '-a com.apple/300.AlwaysConnect -s Anchors')
+    exit 0 ;;
+  '-a com.apple/300.AlwaysConnect -F rules')
+    : > "$D/rules"
+    exit 0 ;;
+  '-a com.apple/300.AlwaysConnect -t direct_ips -T '*)
+    exit 0 ;;
+  '-vv -s states')
+    if [ -f "$D/fail-states" ]; then exit 1; fi
+    exit 0 ;;
+  *)
+    exit 0 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 1. text() 187:60: login_port + non-empty tunnel_if must generate tunnel rules (not login-only),
+    // and connected=true + login_port + empty tunnel_if must NOT take the login-only branch.
+    let split_tunnel = Inputs {
+        physical_if: "en0".into(),
+        tunnel_if: "utun4".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        login_port: Some(443),
+        strict_dns: true,
+        ..Inputs::default()
+    };
+    let rendered = text(false, &split_tunnel).expect("split tunnel blocking rules");
+    assert!(rendered.contains("utun4"), "non-empty tunnel_if must not take login-only branch: {rendered}");
+    let conn_empty_tun = Inputs {
+        physical_if: "en0".into(),
+        tunnel_if: String::new(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        login_port: Some(443),
+        ..Inputs::default()
+    };
+    let rendered_conn = text(true, &conn_empty_tun).expect("connected rules");
+    assert!(!rendered_conn.contains("port 443"), "connected=true must not use login-only rules: {rendered_conn}");
+
+    // 2. ConfirmError::log_reason & Guard::release_detail exact mappings.
+    assert_eq!(pfctl::ConfirmError::Disabled.log_reason(), "pf is not enabled after load");
+    assert_eq!(pfctl::ConfirmError::StatusUnknown.log_reason(), "pf status could not be verified after load");
+    assert_eq!(pfctl::ConfirmError::AnchorMissing.log_reason(), "pf anchor rules not active after load");
+    assert_eq!(Guard::release_detail(reason::USER), crate::event_history::Detail::User);
+    assert_eq!(Guard::release_detail(reason::APP_GONE), crate::event_history::Detail::AppGone);
+    assert_eq!(Guard::release_detail(reason::REBOOT), crate::event_history::Detail::Reboot);
+    assert_eq!(Guard::release_detail(reason::UPGRADE), crate::event_history::Detail::Upgrade);
+    assert_eq!(Guard::release_detail("custom"), crate::event_history::Detail::Other);
+
+    // 3. login_networks::own_networks_from & own_lan_addresses_from (kills all 11 login_networks.rs mutants).
+    let attached = vec![
+        ("en0".to_owned(), (0xC0A8_0100u32, 0xC0A8_01FFu32)), // 192.168.1.0/24 private on en0 -> kept
+        ("en1".to_owned(), (0x0A00_0000u32, 0x0A00_00FFu32)), // different card -> skipped
+        ("en0".to_owned(), (0xC633_6400u32, 0xC633_64FFu32)), // public 198.51.100.0/24 -> skipped
+        ("en0".to_owned(), (0x0A00_0000u32, 0x0BFF_FFFFu32)), // /7 private start -> public end -> skipped
+        ("en0".to_owned(), (0x0A00_0000u32, 0x0AFF_FFFFu32)), // 10.0.0.0/8 boundary (prefix == 8) -> kept
+        ("en0".to_owned(), (0x0000_0000u32, 0x7FFF_FFFFu32)), // /1 -> skipped
+    ];
+    let nets: Vec<String> = login_networks::own_networks_from("en0", &attached).collect();
+    assert_eq!(nets, vec!["192.168.1.0/24", "10.0.0.0/8"]);
+    let ranges: Vec<(u32, u32)> = vec![(0xC0A8_0100, 0xC0A8_01FF)];
+    let lan_ips = login_networks::own_lan_addresses_from(
+        &ranges,
+        [0xC0A8_0105u32, 0x0A00_0001u32, 0xC0A8_01FEu32].into_iter(),
+    );
+    assert_eq!(lan_ips, vec![0xC0A8_0105u32, 0xC0A8_01FEu32]);
+
+    // 4. ensure_dir creates nested support_dir with mode 0o700.
+    let nested_dir = dir.path().join("nested").join("guard-support");
+    assert!(!nested_dir.exists());
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: nested_dir.clone(),
+        boot: Some("B1".into()),
+        grace: Duration::from_millis(60),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+
+    // 5. install_and_verify_login rejects single-condition invalid inputs with exact error.
+    let h1 = guard.new_own_holder();
+    assert_eq!(
+        guard.install_and_verify_login(&h1, &Inputs::default()).unwrap_err(),
+        "登录保护规则无效"
+    );
+    assert_eq!(
+        guard.install_and_verify_login(&h1, &split_tunnel).unwrap_err(),
+        "登录保护规则无效"
+    );
+
+    // 6. note_allow_networks + is_lan_closed_locked.
+    assert_eq!(guard.note_allow_networks(&[]), None);
+    assert!(!guard.is_lan_closed_locked());
+    assert_eq!(guard.note_allow_networks_with_own(&[], &[0xC0A8_0105]), None);
+    assert!(guard.is_lan_closed_locked());
+    assert_eq!(guard.note_allow_networks_with_own(&["192.168.1.0/24".into()], &[0xC0A8_0105]), None);
+    assert!(!guard.is_lan_closed_locked());
+
+    // 7. login_networks_changed: adding a rule does NOT call -ss; removing a rule DOES call -ss.
+    let login = Inputs::login("en0", vec!["198.51.100.7".into()], 443);
+    assert_eq!(guard.install_login(&h1, &login), Ok(()));
+    assert!(nested_dir.exists());
+    assert_eq!(std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    std::fs::write(&flag_fail_states, "").unwrap();
+    // Adding a directnet must NOT clear existing states (so failing -ss must not trigger an error).
+    assert_eq!(guard.update_login_networks("directnet:10.5.0.0/16"), None);
+    // Removing a directnet MUST clear states (failing -ss surfaces the exact notice).
+    assert_eq!(
+        guard.update_login_networks("").as_deref(),
+        Some("放行规则已更新，旧连接清理未确认")
+    );
+    std::fs::remove_file(&flag_fail_states).unwrap();
+
+    // 8. allow_login_flow: every single guard condition tested in isolation!
+    let flow = crate::relay::DatagramFlow {
+        listener: 45020,
+        source: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 10), 54325),
+        peer: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 7), 443),
+        interface: "en0".into(),
+    };
+    // 8a. Only owner_present == false.
+    { guard.state.lock().unwrap().owner_present = false; }
+    assert!(!guard.allow_login_flow(&h1, &flow));
+    { guard.state.lock().unwrap().owner_present = true; }
+    // 8b. Only record.holder != holder (non-stale holder).
+    assert!(!guard.allow_login_flow("cisco", &flow));
+    // 8c. Only is_suppressed == true.
+    { guard.state.lock().unwrap().suppressed_own_generation = 1; }
+    assert!(!guard.allow_login_flow(&h1, &flow));
+    { guard.state.lock().unwrap().suppressed_own_generation = 0; }
+    // 8d. Only connected == true.
+    { guard.state.lock().unwrap().record.as_mut().unwrap().connected = true; }
+    assert!(!guard.allow_login_flow(&h1, &flow));
+    { guard.state.lock().unwrap().record.as_mut().unwrap().connected = false; }
+    // 8e. Only tunnel_if non-empty.
+    { guard.state.lock().unwrap().record.as_mut().unwrap().inputs.tunnel_if = "utun4".into(); }
+    assert!(!guard.allow_login_flow(&h1, &flow));
+    { guard.state.lock().unwrap().record.as_mut().unwrap().inputs.tunnel_if.clear(); }
+    // 8f. Only login_port == None.
+    { guard.state.lock().unwrap().record.as_mut().unwrap().inputs.login_port = None; }
+    assert!(!guard.allow_login_flow(&h1, &flow));
+    { guard.state.lock().unwrap().record.as_mut().unwrap().inputs.login_port = Some(443); }
+    // 8g. Only is_stale == true (holder matches record, but own_generation moved on).
+    { guard.state.lock().unwrap().own_generation += 1; }
+    assert!(!guard.allow_login_flow(&h1, &flow));
+    { guard.state.lock().unwrap().own_generation -= 1; }
+
+    // 9. gateway_lookup_context_locked: blocked ONLY when login_port.is_some() && tunnel_if.is_empty().
+    assert!(guard.gateway_lookup_context_locked().is_blocked());
+    { guard.state.lock().unwrap().record.as_mut().unwrap().inputs.tunnel_if = "utun4".into(); }
+    assert!(!guard.gateway_lookup_context_locked().is_blocked());
+    {
+        let mut s = guard.state.lock().unwrap();
+        let rec = s.record.as_mut().unwrap();
+        rec.inputs.tunnel_if.clear();
+        rec.inputs.login_port = None;
+    }
+    assert!(!guard.gateway_lookup_context_locked().is_blocked());
+
+    // 10. refresh_bootstrap_dns: login_port=None, tunnel_if="", strict_dns=false, direct_table=true must reload.
+    let loads = || std::fs::read_to_string(dir.path().join("loads")).unwrap_or_default().lines().count();
+    let h2 = guard.new_own_holder();
+    let direct_only = Inputs {
+        physical_if: "en0".into(),
+        tunnel_if: String::new(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        local_dns_servers: vec!["192.168.1.1".into()],
+        strict_dns: false,
+        direct_table: true,
+        block_direct: true,
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&h2, false, &direct_only), None);
+    let before_refresh = loads();
+    assert!(guard.refresh_bootstrap_dns("en0", &["192.168.1.9".into()]));
+    assert!(loads() > before_refresh, "blocking hold with direct_table=true & strict_dns=false must reload DNS");
+
+    // 11. apply_locked staging checks (658:35, 660:65, 660:86).
+    let table_ops = || std::fs::read_to_string(&log).unwrap_or_default().matches("-t direct_ips -T").count();
+    let before_bd_loads = loads();
+    let before_bd_table = table_ops();
+    assert_eq!(guard.apply(&h2, false, &direct_only), None);
+    assert_eq!(loads() - before_bd_loads, 1, "block_direct=true must load once without staging");
+    assert_eq!(table_ops(), before_bd_table, "block_direct=true must not flush direct table");
+
+    // Already holding base (connected=false, block_direct=true): applying connected=false, block_direct=false skips staging (1 load).
+    let mut unblocked = direct_only.clone();
+    unblocked.block_direct = false;
+    let l1 = loads();
+    assert_eq!(guard.apply(&h2, false, &unblocked), None);
+    assert_eq!(loads() - l1, 1, "already staged base must load once");
+
+    // Reset to base (connected=false, block_direct=true), then apply connected=true, block_direct=false: connected differs -> must stage (2 loads).
+    assert_eq!(guard.apply(&h2, false, &direct_only), None);
+    let l2 = loads();
+    assert_eq!(guard.apply(&h2, true, &unblocked), None);
+    assert_eq!(loads() - l2, 2, "different connected flag must stage base before table replace");
+
+    // 12. audit_pf: (a) Enabled + cleared anchor reloads WITHOUT re-running -E; (b) empty expected rules + empty -sr does not reload.
+    let enables = || std::fs::read_to_string(&log).unwrap_or_default().lines().filter(|l| *l == "-E").count();
+    let e_before = enables();
+    std::fs::write(&rules_file, "").unwrap();
+    assert_eq!(guard.audit_pf(&h2), None);
+    assert_eq!(enables(), e_before, "Enabled pf with cleared anchor must keep existing token without -E");
+
+    let empty_rules_inputs = Inputs {
+        physical_if: "en0".into(),
+        tunnel_if: "utun4".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        strict_dns: false,
+        direct_table: false,
+        ..Inputs::default()
+    };
+    assert_eq!(guard.apply(&h2, true, &empty_rules_inputs), None);
+    let l_empty = loads();
+    std::fs::write(&flag_empty_sr, "").unwrap();
+    assert_eq!(guard.audit_pf(&h2), None);
+    std::fs::remove_file(&flag_empty_sr).unwrap();
+    assert_eq!(loads(), l_empty, "no active rules + empty anchor must not trigger spurious reload");
+
+    // 13. release_locked 1159:31 & 1159:34:
+    // (a) held in memory with guard.json missing on disk still releases and writes release.json;
+    std::fs::remove_file(guard.record_path()).unwrap();
+    assert!(!guard.release(None, reason::APP_GONE));
+    assert!(!guard.is_holding_snapshot());
+    assert!(guard.last_release().is_some());
+    // (b) empty guard with no guard.json on disk must NOT write release.json;
+    let _ = std::fs::remove_file(guard.release_path());
+    assert!(!guard.release(None, reason::APP_GONE));
+    assert!(guard.last_release().is_none());
+
+    // 14. release(Some(h)) 773:35 & 773:95:
+    // (a) no record, no deadline, leftover pf-release-token -> release(Some(h)) must remove token.
+    std::fs::write(guard.release_token_path(), "7701\n").unwrap();
+    assert!(!guard.release(Some(&h2), reason::USER));
+    assert!(!guard.release_token_path().exists(), "release(Some(h)) with no record must still clear deferred token");
+    // (b) read_release_token rejects empty and non-digit tokens, accepts digits.
+    std::fs::write(guard.release_token_path(), "   \n").unwrap();
+    assert_eq!(guard.read_release_token(), None);
+    std::fs::write(guard.release_token_path(), "abc123\n").unwrap();
+    assert_eq!(guard.read_release_token(), None);
+    std::fs::write(guard.release_token_path(), " 98765 \n").unwrap();
+    assert_eq!(guard.read_release_token().as_deref(), Some("98765"));
+    let _ = std::fs::remove_file(guard.release_token_path());
+
+    // (c) armed login_deadline owned by h3 -> release(Some(&h3)) clears pending deadline!
+    let h3 = guard.new_own_holder();
+    let deadline_tok = guard.arm_login_deadline(
+        &h3,
+        "en0",
+        443,
+        login_deadline::uptime_ns().unwrap() + Duration::from_secs(3).as_nanos() as u64,
+    );
+    assert_ne!(deadline_tok, 0);
+    assert!(guard.has_pending_login_deadline_snapshot());
+    assert!(!guard.release(Some(&h3), reason::USER));
+    assert!(!guard.has_pending_login_deadline_snapshot(), "holder releasing its own armed deadline must clear it");
+
+    // 15. load_and_persist 742:12: unattached guard starts grace on apply and fires hook.
+    let unattached_dir = dir.path().join("unattached");
+    let unattached = Arc::new(Guard::new(Settings {
+        support_dir: unattached_dir.clone(),
+        boot: Some("B1".into()),
+        grace: Duration::from_millis(30),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    let grace_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gh_c = grace_hits.clone();
+    unattached.set_on_grace_expired(Arc::new(move || {
+        gh_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let hu = unattached.new_own_holder();
+    assert_eq!(unattached.apply(&hu, false, &direct_only), None);
+    let wait_until = Instant::now() + Duration::from_secs(2);
+    while grace_hits.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < wait_until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(grace_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "unattached apply must start grace");
+    unattached.owner_attached();
+    assert!(!unattached.release(None, reason::USER));
+
+    // 16. adopt_at_start 1126:65 (login) & 1136:66 (normal): load succeeds but confirm_active fails (-sr empty) => confirmed=false.
+    std::fs::write(&flag_empty_sr, "").unwrap();
+    for is_login in [true, false] {
+        let adopt_dir = dir.path().join(if is_login { "adopt-login" } else { "adopt-normal" });
+        std::fs::create_dir_all(&adopt_dir).unwrap();
+        let rec = Record {
+            boot_session: "B1".into(),
+            token: Some("7701".into()),
+            holder: "own:1".into(),
+            connected: false,
+            inputs: if is_login {
+                Inputs::login("en0", vec!["198.51.100.7".into()], 443)
+            } else {
+                direct_only.clone()
+            },
+            direct: None,
+        };
+        std::fs::write(adopt_dir.join("guard.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+        let adopted = Arc::new(Guard::new(Settings {
+            support_dir: adopt_dir,
+            boot: Some("B1".into()),
+            grace: Duration::from_secs(30),
+            pfctl: Some(tool.to_string_lossy().into_owned()),
+        }));
+        adopted.adopt_at_start();
+        assert!(!adopted.is_confirmed_snapshot(), "unconfirmed adopt (is_login={is_login}) must set confirmed=false");
+        adopted.owner_attached();
+        assert!(!adopted.release(None, reason::USER));
+    }
+    std::fs::remove_file(&flag_empty_sr).unwrap();
+
+    // 17. Pfctl::load_before 272:33 & 272:68: existing token + Enabled skips -E; existing token + Disabled re-runs -E.
+    let mut pf = Pfctl {
+        path: Some(tool.to_string_lossy().into_owned()),
+        token: Some("9999".into()),
+        bounded_load_attempts: 0,
+        audit_child_timed_out: std::cell::Cell::new(false),
+    };
+    let anchor = text(false, &login).unwrap();
+    let e1 = enables();
+    pf.load_before(&anchor, &login, Instant::now() + Duration::from_secs(5)).unwrap();
+    assert_eq!(pf.token.as_deref(), Some("9999"), "Enabled pf must retain existing token");
+    assert_eq!(enables(), e1, "Enabled pf with token must not invoke -E");
+    std::fs::write(&flag_disabled, "").unwrap();
+    pf.load_before(&anchor, &login, Instant::now() + Duration::from_secs(5)).unwrap();
+    std::fs::remove_file(&flag_disabled).unwrap();
+    assert_eq!(pf.token.as_deref(), Some("7701"), "Disabled pf must drop stale token and re-enable");
+    assert!(enables() > e1);
+}
