@@ -351,3 +351,51 @@ fn prepared_gateway_carries_all_verified_peers() {
     let taken = prep.take_for_intent(Some(&entry), now).unwrap();
     assert_eq!(taken.peers(), vec![ip1, ip2]);
 }
+
+#[test]
+fn ipv6_redirects_and_deduped_redirect_peers_and_duplicate_begin_are_handled() {
+    let current = Gateway::new("vpn.example.test", 443).unwrap();
+    let v6 = parse_https_redirect(
+        b"HTTP/1.1 302 Found\r\nLocation: https://[2001:db8::1]/login\r\n\r\n",
+        &current,
+    )
+    .unwrap();
+    assert_eq!(v6, Gateway::new("[2001:db8::1]", 443).unwrap());
+
+    let custom = Gateway::new("vpn.example.test", 8443).unwrap();
+    let v6_port = parse_https_redirect(
+        b"HTTP/1.1 302 Found\r\nLocation: https://[2001:db8::2]:8443/login\r\n\r\n",
+        &custom,
+    )
+    .unwrap();
+    assert_eq!(v6_port, Gateway::new("[2001:db8::2]", 8443).unwrap());
+
+    // Unbracketed IPv6 literal in authority must be rejected.
+    assert_eq!(
+        parse_https_redirect(
+            b"HTTP/1.1 302 Found\r\nLocation: https://2001:db8::1/login\r\n\r\n",
+            &current,
+        ),
+        None
+    );
+
+    let ip1 = parse_address("192.0.2.10").unwrap();
+    let ip2 = parse_address("192.0.2.11").unwrap();
+    let redir = PreparedGateway::Redirect {
+        ip: ip1,
+        extras: vec![ip1, ip2],
+        landing: v6,
+    };
+    assert_eq!(redir.peers(), vec![ip1, ip2]);
+    assert!(PreparedGateway::DnsFailed.peers().is_empty());
+
+    // Duplicate begin while Checking or Ready+fresh is coalesced (returns None).
+    let now = Instant::now();
+    let mut prep = Preparation::default();
+    assert_eq!(prep.begin(current.clone(), now), None, "suspended prep must not begin");
+    prep.confirm_direct();
+    let req = prep.begin(current.clone(), now).unwrap();
+    assert_eq!(prep.begin(current.clone(), now), None, "in-flight checking coalesces");
+    prep.finish(req, Some(PreparedGateway::Address(ip1)), now);
+    assert_eq!(prep.begin(current.clone(), now), None, "fresh ready result coalesces");
+}
