@@ -7972,3 +7972,18 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 合法装载入口逐一确认无误伤：`adopt_at_start` 仅在启动时运行（`suppressed == 0`）；受保护登录（`startLoginHolder`）与带保护启动（`startEngineNow`）均先恢复允许并递增 `own_generation`；出口保护强制依赖 `dropProtection == true`；`take_over_held_set` 自身按 `drop_protection` 判定释放或接管；
   - `oc_engine::Shared` 同步记录最新开关代次，快速「开 → 关 → 开」与「关 → 开 → 关」连续切换时跳过被覆盖的中间事件，并在最终为「开」且当前未持锁拦截时重新装载 PF。
 - **验证级别**：Rust 单测（`disable_drop_protection_and_release_suppresses_queued_loads_without_error_and_enable_restores`、`drop_protection_off_mid_queued_loads_never_ghost_reloads_and_rapid_toggles_converge`）与 Swift 整环（`scripts/session-test.sh` `DROP-19`：`drop-off-queued-no-ghost-reload`、`drop-off-then-proxy-only`、`drop-off-crash-restart-clean`、`drop-protection-rapid-toggles`），并经慢 `pfctl` 190 组合矩阵与 100 次连续重跑验证。
+
+## 一百四十七、测试覆盖登记检查、并发检查、测试有效性与畸形输入验证（2026-12-30）
+
+### 147.1 测试覆盖登记检查（`spec/test-matrix.toml`、`scripts/test-matrix-check.py`）
+- **背景**：靠人工列场景容易漏掉操作重叠、新增接口或落盘文件恢复路径；需要一份与源码强绑定的登记矩阵，任何新增资产未登记或理由敷衍都在 CI 的 `checks` 阶段直接拦截。
+- **自动提取六类生产资产**：`scripts/test-matrix-check.py` 剥离注释、`#[cfg(test)]` 与测试文件后，自动从代码提取：
+  1. `[xpc_methods]`：`Sources/Shared/HelperXPC.swift` 中全部 `@objc protocol` 方法（当前 49 项）；
+  2. `[engine_events]`：`core/src/oc_engine.rs` 中 `enum Event` 的全部非测试变体（当前 24 项）；
+  3. `[external_commands]`：Rust `Command::new` / 封装调用及 Swift `Process.executableURL` / `posix_spawn` 涉及的全部外部命令（当前 25 项；未在映射表登记的新动态命令直接报错）；
+  4. `[persisted_files]`：Rust 与 Swift 生产代码读写的落盘文件（当前 36 项）；
+  5. `[system_notifications]`：`NSWorkspace` / `NotificationCenter` / `SCDynamicStore` / `NWPathMonitor` / `IOKit` / `PF_SYSTEM` / 信号处理订阅（当前 21 项）；
+  6. `[cli_actions]`：`docs/cli-actions.txt` 全部命令行动作（当前 41 项）。
+- **状态 × 事件表（`[state_event_matrix]`）**：12 个连接状态 × 24 个核心事件（288 格），要求与顶层 `states` / `events` 完全对齐无空格。
+- **校验规则**：每格须为 `spec/vm-tests/cases.toml` 中已存在的非空不重复用例 ID 数组、`不适用：<具体理由>`（不少于 8 个有效字符且命中笼统废话黑名单即拒）或过渡期的 `待补：<负责批次>...`（`allow_todo = false` 或 `--strict` 时一律报错）；代码新增未登记、代码已删仍残留登记均报错。
+- **接入与验证级别**：已接入 `.github/workflows/ci.yml` 的 `checks` job 与 `scripts/local-checks.sh` 的 `PARALLEL` 列表；离线正反例测试 `scripts/test-matrix-check-test.py`（15 条）与仓库本体校验通过（当前登记总计 484 项：已对应 347、待补 108、不适用 29）。

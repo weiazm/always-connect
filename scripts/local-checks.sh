@@ -25,7 +25,7 @@ trap 'exit 143' TERM
 pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 
 # Side by side: own mktemp directory, no fixed port, no timing assertion.
-PARALLEL="ffi-abi arch-guard feature-coverage test-cases vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
+PARALLEL="ffi-abi arch-guard feature-coverage test-cases test-matrix vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
 login-gateway system-roots egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
 privileged-bundle service-swap network-fallback connection-check quit settings-transport settings-recovery update-check install-script
@@ -49,6 +49,10 @@ check_arch-guard() {
         python3 -I "$REPO/scripts/arch-guard-check-test.py" && pass arch-guard || fail arch-guard
 }
 check_test-cases() { python3 -I "$REPO/scripts/test-cases-check-test.py" && pass test-cases || fail test-cases; }
+check_test-matrix() {
+    python3 -I "$REPO/scripts/test-matrix-check.py" --summary &&
+        python3 -I "$REPO/scripts/test-matrix-check-test.py" && pass test-matrix || fail test-matrix
+}
 check_mock-cstp-gateway() {
     python3 -I "$REPO/scripts/mock-cstp-gateway-test.py" && pass mock-cstp-gateway || fail mock-cstp-gateway
 }
