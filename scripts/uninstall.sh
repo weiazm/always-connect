@@ -150,10 +150,10 @@ run_bounded() {
             terminate_tree "$pid"
             return 124
         fi
-        if [ "$fast" -lt 2 ]; then
-            sleep 0.05
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.04
             fast=$((fast + 1))
-            [ "$fast" -eq 2 ] && waited=$((waited + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 2))
             continue
         fi
         sleep 0.1
@@ -184,10 +184,10 @@ watch_diskless_child() {
             printf '\n__AC_RC__=124\n'
             return 0
         fi
-        if [ "$fast" -lt 2 ]; then
-            sleep 0.05
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.04
             fast=$((fast + 1))
-            [ "$fast" -eq 2 ] && waited=$((waited + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 2))
             continue
         fi
         sleep 0.1
@@ -256,10 +256,10 @@ capture_bounded() {
                 CAP_OUT=$(cat "$out_file" 2>/dev/null || true)
                 return 124
             fi
-            if [ "$fast" -lt 2 ]; then
-                sleep 0.05
+            if [ "$fast" -lt 5 ]; then
+                sleep 0.04
                 fast=$((fast + 1))
-                [ "$fast" -eq 2 ] && waited=$((waited + 1))
+                [ "$fast" -eq 5 ] && waited=$((waited + 2))
                 continue
             fi
             sleep 0.1
@@ -301,10 +301,10 @@ capture_err_bounded() {
                 CAP_OUT=$(cat "$err_file" 2>/dev/null || true)
                 return 124
             fi
-            if [ "$fast" -lt 2 ]; then
-                sleep 0.05
+            if [ "$fast" -lt 5 ]; then
+                sleep 0.04
                 fast=$((fast + 1))
-                [ "$fast" -eq 2 ] && waited=$((waited + 1))
+                [ "$fast" -eq 5 ] && waited=$((waited + 2))
                 continue
             fi
             sleep 0.1

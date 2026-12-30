@@ -778,7 +778,7 @@ GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c
     (
         RESET_TMP="$WORK"
         sleep() {
-            case "${1:-}" in 0.1|0.05|0.02) /bin/sleep 0.5 ;; *) /bin/sleep "$@" ;; esac
+            case "${1:-}" in 0.1|0.05|0.04|0.02) /bin/sleep 0.5 ;; *) /bin/sleep "$@" ;; esac
         }
         for fn in run_bounded cap_file cap_err_file cap_diskless; do
             t0=$SECONDS; rc=0
@@ -817,7 +817,14 @@ PY
     : > "$WORK/reload-after-timeout-calls"
     say() { :; }
     sleep() { :; }
-    pgrep() { return 1; }  # daemon process is absent
+    APP_ALIVE=0
+    pgrep() {
+        if [ "$*" = '-x AlwaysConnect' ]; then
+            [ "$APP_ALIVE" = 1 ] && { echo 41; return 0; }
+            return 1
+        fi
+        return 1
+    }
     launchctl() {
         case "$1" in
             print) return 1 ;;
@@ -829,9 +836,30 @@ PY
     # Extract only helper function definitions from stop.sh (up to `# 1 Stop the daemon`).
     sed '/^# 1 Stop the daemon/,$d' "$WORK/stop.sh" > "$WORK/stop-fns.sh"
     source "$WORK/stop-fns.sh"
+    # Case 1: Only proxy engine / openconnect / gate survived (daemon + App both absent):
+    # reload_background_service MUST still re-register the idle daemon.
+    APP_ALIVE=0; UNLOADED=1; PROCESSES_CONFIRMED=0; RELOAD_ATTEMPTED=0
+    : > "$WORK/reload-after-timeout-calls"
     reload_background_service
     grep -qx 'bootstrap' "$WORK/reload-after-timeout-calls" || {
-        echo "FAIL reload_background_service skipped bootstrap when daemon stopped cleanly despite PROCESSES_CONFIRMED=0"; exit 1
+        echo "FAIL reload_background_service skipped bootstrap when only proxy/helper child survived"; exit 1
+    }
+    [ "$UNLOADED" = 0 ] || { echo "FAIL UNLOADED not cleared after bootstrap"; exit 1; }
+    # Case 2 (RCV-02): Standalone recovery (FROM_APP=0) with surviving App process:
+    # MUST NOT re-register the daemon (otherwise the surviving App can immediately reconnect
+    # and re-arm PF), and verify output must advise restarting the Mac.
+    APP_ALIVE=1; FROM_APP=0; UNLOADED=1; PROCESSES_CONFIRMED=0; RELOAD_ATTEMPTED=0
+    : > "$WORK/reload-after-timeout-calls"
+    reload_background_service
+    if grep -qx 'bootstrap' "$WORK/reload-after-timeout-calls"; then
+        echo "FAIL reload_background_service bootstrapped daemon while App still survived in FROM_APP=0"; exit 1
+    fi
+    [ "$UNLOADED" = 1 ] || { echo "FAIL UNLOADED cleared despite skipped bootstrap"; exit 1; }
+    if PROCESSES_CONFIRMED=0 UNLOADED=1 KEEP_UNLOADED=0 ANCHOR_CONFIRMED=1 bash "$WORK/verify-harness.sh" "$WORK" 0 1 > "$WORK/verify-output"; then
+        echo "FAIL verify accepted surviving App with unloaded daemon"; exit 1
+    fi
+    grep -q '未重新登记' "$WORK/verify-output" && grep -q '请重启电脑' "$WORK/verify-output" || {
+        echo "FAIL verify did not advise restart when App survived and daemon stayed unloaded"; cat "$WORK/verify-output"; exit 1
     }
     # wait_for_stop must honor wall-clock ceiling so a hung check does not loop 11 times.
     hung_calls=0

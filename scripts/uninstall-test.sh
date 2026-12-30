@@ -467,7 +467,7 @@ slow_driver = (
     "DRY=1; TESTING=1; FINISH=0\n"
     + helpers + "\n"
     + "sleep() {\n"
-    + "  case \"${1:-}\" in 0.1|0.05|0.02) /bin/sleep 0.5 ;; *) /bin/sleep \"$@\" ;; esac\n"
+    + "  case \"${1:-}\" in 0.1|0.05|0.04|0.02) /bin/sleep 0.5 ;; *) /bin/sleep \"$@\" ;; esac\n"
     + "}\n"
     + f"UNINST_TMP='{work / 'tmp-slow'}'\n"
     + f"mkdir -p '{work / 'tmp-slow'}'\n"

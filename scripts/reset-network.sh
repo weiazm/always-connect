@@ -140,10 +140,10 @@ run_bounded() {
             terminate_tree "$pid"
             return 124
         fi
-        if [ "$fast" -lt 2 ]; then
-            sleep 0.05
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.04
             fast=$((fast + 1))
-            [ "$fast" -eq 2 ] && waited=$((waited + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 2))
             continue
         fi
         sleep 0.1
@@ -178,10 +178,10 @@ watch_diskless_child() {
             printf '\n__AC_RC__=124\n'
             return 0
         fi
-        if [ "$fast" -lt 2 ]; then
-            sleep 0.05
+        if [ "$fast" -lt 5 ]; then
+            sleep 0.04
             fast=$((fast + 1))
-            [ "$fast" -eq 2 ] && waited=$((waited + 1))
+            [ "$fast" -eq 5 ] && waited=$((waited + 2))
             continue
         fi
         sleep 0.1
@@ -253,10 +253,10 @@ capture_bounded() {
                 CAP_OUT=$(cat "$out_file" 2>/dev/null || true)
                 return 124
             fi
-            if [ "$fast" -lt 2 ]; then
-                sleep 0.05
+            if [ "$fast" -lt 5 ]; then
+                sleep 0.04
                 fast=$((fast + 1))
-                [ "$fast" -eq 2 ] && waited=$((waited + 1))
+                [ "$fast" -eq 5 ] && waited=$((waited + 2))
                 continue
             fi
             sleep 0.1
@@ -298,10 +298,10 @@ capture_err_bounded() {
                 CAP_OUT=$(cat "$err_file" 2>/dev/null || true)
                 return 124
             fi
-            if [ "$fast" -lt 2 ]; then
-                sleep 0.05
+            if [ "$fast" -lt 5 ]; then
+                sleep 0.04
                 fast=$((fast + 1))
-                [ "$fast" -eq 2 ] && waited=$((waited + 1))
+                [ "$fast" -eq 5 ] && waited=$((waited + 2))
                 continue
             fi
             sleep 0.1
@@ -695,7 +695,13 @@ stop_background_service() {
         UNLOADED=1
         run launchctl bootout "system/$LABEL"
     fi
-    if [ "$DRY" = 0 ] && wait_for_stop daemon_quiescent; then return 0; fi
+    if [ "$DRY" = 0 ]; then
+        if [ "$UNLOADED" = 1 ]; then
+            wait_for_stop daemon_quiescent && return 0
+        else
+            wait_for_stop processes_absent daemon_pids && return 0
+        fi
+    fi
     pids=$(daemon_pids) || status=$?
     [ "$status" -le 1 ] || return 1
     for p in $pids; do
@@ -708,6 +714,13 @@ stop_background_service() {
 reload_background_service() {
     [ "${UNLOADED:-0}" = 1 ] && [ "${KEEP_UNLOADED:-0}" = 0 ] && [ "${DRY:-0}" = 0 ] && [ -f "${PLIST:-}" ] || return 0
     if ! processes_absent daemon_pids; then
+        return 0
+    fi
+    # Standalone recovery (FROM_APP=0) must also confirm no AlwaysConnect App
+    # remains before re-registering the daemon, otherwise the surviving App can
+    # immediately reconnect and re-arm PF (RCV-02). Surviving openconnect, gate,
+    # or proxy processes do not block re-registering the idle daemon.
+    if [ "${FROM_APP:-0}" = 0 ] && ! processes_absent app_pids; then
         return 0
     fi
     RELOAD_ATTEMPTED=1
@@ -775,18 +788,10 @@ else
     PROCESSES_CONFIRMED=0
     say "could not confirm the background service stopped"
 fi
-for p in $(pgrep_bounded -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" || true); do
-    say "stop our openconnect (pid $p)"; run kill -9 "$p" || note_failed "停止 openconnect"
-done
-for p in $(pgrep_bounded -f "^/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)" || true); do
-    say "stop our tunnel gate (pid $p)"; run kill -9 "$p" || note_failed "停止出口闸门"
-done
 PROXY_ENGINE_PATTERN='^(/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy|/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria|/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria)( |$)'
-for p in $(pgrep_bounded -f "$PROXY_ENGINE_PATTERN" || true); do
-    say "stop our managed proxy engine (pid $p)"; run kill -9 "$p" || note_failed "停止代理引擎"
-done
-for p in $(pgrep_bounded -f "^[^ ]*mihomo .*AlwaysConnect/core" || true); do
-    say "stop our routing core (pid $p)"; run kill -9 "$p" || note_failed "停止旧路由核"
+CHILD_PROC_PATTERN='^([^ ]*/openconnect .*alwaysconnect-vpnc\.sh|/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)|/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy( |$)|/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria( |$)|/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria( |$)|[^ ]*mihomo .*AlwaysConnect/core)'
+for p in $(pgrep_bounded -f "$CHILD_PROC_PATTERN" || true); do
+    say "stop our tunnel/proxy child process (pid $p)"; run kill -9 "$p" || note_failed "停止子进程"
 done
 [ $DRY = 1 ] || sleep 0.2
 
@@ -997,9 +1002,14 @@ run killall -HUP mDNSResponder || note_failed "通知 mDNSResponder"
 
 # Sweep a launch already handed off to LaunchServices before re-registering
 # the idle service. If the service stop failed, avoid another App exit callback.
+SWEEP_CLEAN=0
 if [ "$FROM_APP" = 0 ] && [ "$DRY" = 0 ]; then
     if daemon_quiescent; then
-        stop_recovery_app || PROCESSES_CONFIRMED=0
+        if stop_recovery_app; then
+            SWEEP_CLEAN=1
+        else
+            PROCESSES_CONFIRMED=0
+        fi
     else
         PROCESSES_CONFIRMED=0
     fi
@@ -1019,18 +1029,27 @@ if [ "$DRY" = 0 ] && declare -F clear_our_anchor >/dev/null 2>&1; then
             SURVIVING_PROCS="$1"
         fi
     }
-    pids=$(daemon_pids || true)
-    [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "后台服务(pid $pids)"; }
-    if [ "$FROM_APP" = 0 ]; then
-        pids=$(app_pids || true)
-        [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "App(pid $pids)"; }
+    if [ "$SWEEP_CLEAN" = 0 ]; then
+        pids=$(daemon_pids || true)
+        [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "后台服务(pid $pids)"; }
+        if [ "$FROM_APP" = 0 ]; then
+            pids=$(app_pids || true)
+            [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "App(pid $pids)"; }
+        fi
     fi
-    pids=$(pgrep_bounded -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" || true)
-    [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "openconnect(pid $pids)"; }
-    pids=$(pgrep_bounded -f "^/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)" || true)
-    [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "出口闸门(pid $pids)"; }
-    pids=$(pgrep_bounded -f "${PROXY_ENGINE_PATTERN:-^(/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy|/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria|/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria)( |$)}" || true)
-    [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "代理引擎(pid $pids)"; }
+    child_rc=0
+    pgrep_bounded -f "${CHILD_PROC_PATTERN:-^([^ ]*/openconnect .*alwaysconnect-vpnc\.sh|/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)|/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy( |$)|/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria( |$)|/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria( |$)|[^ ]*mihomo .*AlwaysConnect/core)}" >/dev/null 2>&1 || child_rc=$?
+    if [ "$child_rc" = 0 ]; then
+        pids=$(pgrep_bounded -f "^[^ ]*/openconnect .*alwaysconnect-vpnc\.sh" || true)
+        [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "openconnect(pid $pids)"; }
+        pids=$(pgrep_bounded -f "^/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/alwaysconnect-gate( |$)" || true)
+        [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "出口闸门(pid $pids)"; }
+        pids=$(pgrep_bounded -f "${PROXY_ENGINE_PATTERN:-^(/Library/Application Support/AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy|/Library/Application Support/AlwaysConnect-hysteria-client/bin/hysteria|/Library/PrivilegedHelperTools/AlwaysConnect-hysteria/bin/hysteria)( |$)}" || true)
+        [ -n "$pids" ] && { PROCESSES_CONFIRMED=0; add_surviving "代理引擎(pid $pids)"; }
+    elif [ "$child_rc" != 1 ]; then
+        PROCESSES_CONFIRMED=0
+        note_failed "检查残留子进程"
+    fi
     if [ -n "$SURVIVING_PROCS" ]; then
         say "以下进程未能停止（可能重新装回防火墙规则）：$SURVIVING_PROCS"
         note_failed "未停止进程($SURVIVING_PROCS)"
@@ -1119,7 +1138,7 @@ else
     echo "== 没能确认 AlwaysConnect 的防火墙规则已清除，网页仍打不开：请重启电脑（本程序开机时不会封网）。"
 fi
 if [ "$PROCESSES_CONFIRMED" = 0 ] && [ "${UNLOADED:-0}" = 1 ] && [ "${KEEP_UNLOADED:-0}" = 0 ]; then
-    echo "   残留的后台服务未能停止，后台服务暂未重新登记；请重启电脑，重启后后台服务会恢复正常。"
+    echo "   残留的后台服务或 App 未能停止，后台服务暂未重新登记；请重启电脑，重启后后台服务会恢复正常。"
 fi
 echo "   系统和其他 VPN 的过滤规则保持不变。"
 def_now=""
