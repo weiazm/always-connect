@@ -524,13 +524,14 @@ for race_mode in keepalive-crash panel-poll panel-poll-after-reload cleanup-fail
 done
 
 # R2-12A/B follow-up (§153.1): if reset-network.sh is interrupted by TERM,
-# HUP, INT or exits abnormally AFTER bootout and BEFORE normal reload, the
-# EXIT trap must re-register the idle service (unless --keep-unloaded or the
-# daemon process is still surviving).
+# HUP, INT during launchctl bootout or after bootout / on abnormal exit before
+# normal reload, the EXIT trap must re-register the idle service (unless
+# --keep-unloaded or the daemon process is still surviving).
+sed "s|^PLIST=.*|PLIST=\"$WORK/daemon.plist\"|" "$WORK/stop.sh" > "$WORK/stop-interrupt.sh"
 cat > "$WORK/interrupt-harness.sh" <<'SH'
 #!/bin/bash
 set -u
-WORK=$1; SIGNAL_MODE=$2; KEEP_UNLOADED=$3; DAEMON_STUCK=$4
+WORK=$1; SIGNAL_MODE=$2; KEEP_UNLOADED=$3; DAEMON_STUCK=$4; WHEN=${5:-after}
 LABEL=com.alwaysconnect.app.helper
 DRY=0; FROM_APP=1
 job=1; daemon=1
@@ -542,7 +543,12 @@ sleep() { :; }
 launchctl() {
     case "$1" in
         print) [ "$job" = 1 ] ;;
-        bootout) job=0; record bootout ;;
+        bootout)
+            job=0; record bootout
+            if [ "$WHEN" = during-bootout ]; then
+                [ "$DAEMON_STUCK" = 1 ] || daemon=0
+                command kill -"$SIGNAL_MODE" $$
+            fi ;;
         bootstrap) job=1; record bootstrap ;;
         *) return 99 ;;
     esac
@@ -564,8 +570,7 @@ kill() {
 }
 run() { "$@"; }
 
-source "$WORK/stop.sh"
-PLIST="$WORK/daemon.plist"
+source "$WORK/stop-interrupt.sh"
 case "$SIGNAL_MODE" in
     TERM) command kill -TERM $$ ;;
     HUP) command kill -HUP $$ ;;
@@ -579,21 +584,30 @@ for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(sig, signal.SIG_DFL)
 sys.exit(subprocess.call(sys.argv[1:]))' bash "$WORK/interrupt-harness.sh" "$@"
 }
+for sig in TERM HUP INT; do
+    : > "$WORK/interrupt-calls"
+    rc=0
+    run_interrupt_case "$WORK" "$sig" 0 0 during-bootout || rc=$?
+    [ "$rc" -ne 0 ] || { echo "FAIL interrupt $sig during-bootout exited 0"; exit 1; }
+    grep -qx 'bootout' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig during-bootout did not bootout"; exit 1; }
+    grep -qx 'bootstrap' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig during-bootout left service unloaded"; cat "$WORK/interrupt-calls"; exit 1; }
+    [ ! -d "$WORK/fake-reset-tmp" ] || { echo "FAIL interrupt $sig during-bootout leaked RESET_TMP"; exit 1; }
+done
 for sig in TERM HUP INT ABNORMAL; do
     : > "$WORK/interrupt-calls"
     rc=0
-    run_interrupt_case "$WORK" "$sig" 0 0 || rc=$?
+    run_interrupt_case "$WORK" "$sig" 0 0 after || rc=$?
     [ "$rc" -ne 0 ] || { echo "FAIL interrupt $sig exited 0"; exit 1; }
     grep -qx 'bootout' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig did not bootout"; exit 1; }
     grep -qx 'bootstrap' "$WORK/interrupt-calls" || { echo "FAIL interrupt $sig left service unloaded"; cat "$WORK/interrupt-calls"; exit 1; }
     [ ! -d "$WORK/fake-reset-tmp" ] || { echo "FAIL interrupt $sig leaked RESET_TMP"; exit 1; }
 done
 # Interrupted with --keep-unloaded or a surviving daemon must NOT re-register.
-for case in "TERM:1:0" "TERM:0:1"; do
-    IFS=: read -r sig keep stuck <<< "$case"
+for case in "TERM:1:0:during-bootout" "TERM:0:1:during-bootout" "TERM:1:0:after" "TERM:0:1:after"; do
+    IFS=: read -r sig keep stuck when <<< "$case"
     : > "$WORK/interrupt-calls"
     rc=0
-    run_interrupt_case "$WORK" "$sig" "$keep" "$stuck" || rc=$?
+    run_interrupt_case "$WORK" "$sig" "$keep" "$stuck" "$when" || rc=$?
     [ "$rc" -ne 0 ] || { echo "FAIL interrupt $case exited 0"; exit 1; }
     if grep -qx 'bootstrap' "$WORK/interrupt-calls"; then
         echo "FAIL interrupt $case unexpectedly re-registered service"; cat "$WORK/interrupt-calls"; exit 1

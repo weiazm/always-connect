@@ -651,8 +651,10 @@ stop_background_service() {
         # the daemon mid-cleanup, and reload_background_service loads it
         # back idle after the final safety pass (or on EXIT/HUP/INT/TERM).
         say "unload the background service"
-        run launchctl bootout "system/$LABEL"
+        # Mark before bootout so a signal arriving while bootout is running
+        # still triggers reload_background_service in on_recovery_exit (§153.1).
         UNLOADED=1
+        run launchctl bootout "system/$LABEL"
     fi
     if [ "$DRY" = 0 ] && wait_for_stop daemon_quiescent; then return 0; fi
     pids=$(daemon_pids) || status=$?
