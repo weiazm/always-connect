@@ -934,7 +934,7 @@ fn evidence_clock_dns_policies_blocked_flows_and_verdict_age_boundary() {
     // 6. group_for_addresses excludes a host matching except: even when its IP is inside a protected CIDR.
     let ps_exc = ProtectedSites::new(&[SiteGroup {
         id: 1,
-        sites: vec!["198.51.100.0/24".into(), "except:full:bypass.example".into()],
+        sites: vec!["ipcidr:198.51.100.0/24".into(), "except:full:bypass.example".into()],
     }]);
     assert_eq!(ps_exc.group_for_addresses("bypass.example", std::iter::once(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))), None);
     assert_eq!(ps_exc.group_for_addresses("other.example", std::iter::once(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))), Some(1));
