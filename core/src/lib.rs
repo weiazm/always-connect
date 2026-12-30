@@ -88,3 +88,5 @@ pub mod on_demand;
 
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod matrix_coverage_tests;

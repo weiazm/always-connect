@@ -985,4 +985,26 @@ mod tests {
         assert_eq!((waits.get(), probes.get()), (1, 1));
         assert!(!store.path().exists());
     }
+
+    #[test]
+    fn deadline_json_corrupt_truncated_oversized_and_foreign_boot_are_discarded() {
+        let temp = fixture();
+        let store = Store { directory: temp.path(), boot: "boot-current" };
+        let huge = vec![b'x'; (MAX_RECORD_BYTES as usize) + 64];
+        let cases: &[&[u8]] = &[
+            b"",
+            b"{",
+            b"not-json",
+            b"{\"boot\":\"boot-other\",\"uid\":501,\"deadline\":9999999}",
+            b"{\"boot\":\"boot-current\",\"uid\":501,\"deadline\":0}",
+            &huge,
+        ];
+        for bad in cases {
+            fs::write(store.path(), bad).unwrap();
+            fs::set_permissions(store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+            let loaded = store.current().expect("corrupt deadline.json must not error");
+            assert!(loaded.is_none(), "invalid deadline.json must be rejected");
+            assert!(!store.path().exists(), "invalid deadline.json must be removed");
+        }
+    }
 }

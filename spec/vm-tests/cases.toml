@@ -8696,3 +8696,60 @@ expect = [
   "空指针、随机字节帧、未知动作与超过 MAX_MESSAGE 的超长帧均被拒绝并返回受限错误 JSON",
 ]
 refs = ["DESIGN §147.4"]
+
+[[case]]
+id = "MTX-01"
+feature = "own-connection"
+type = "functional"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh xpc-matrix-coverage"
+timeout_sec = 120
+title = "剩余 8 个 XPC 方法与 session.json 损坏恢复的运行时覆盖断言"
+run = ["scripts/session-test.sh xpc-matrix-coverage"]
+expect = [
+  "evaluateRule、startProxyProbe、getProxyProbeResult、hasVerifiedRelayTunnel、noteRelayDatagram、noteRelayKeyPermission、recordGatewayRejection、gatewayCertificateRejected 在真实 HelperSession 上按有效与无效 serverPin 分别返回预期结果，session.json 损坏/截断安全丢弃并可重新保存",
+]
+refs = ["DESIGN §147.1"]
+
+[[case]]
+id = "MTX-02"
+feature = "drop-protection"
+type = "functional"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test matrix_coverage_tests"
+timeout_sec = 120
+title = "落盘文件损坏恢复、外部 ps 探测与 Event::Datagram 的 Rust 核心运行时覆盖"
+run = ["cd core && cargo test matrix_coverage_tests", "cd core && cargo test network_fallback"]
+expect = [
+  "deadline.json、guard.json、last-release.json、login-gateway-cache.json、proxy-routes、route-ledger 在空/损坏/截断/跨开机场景下安全恢复；ac_neighbor_daemons 真实执行 /bin/ps；Event::Datagram 投递不阻塞不崩溃",
+]
+refs = ["DESIGN §147.1"]
+
+[[case]]
+id = "MTX-03"
+feature = "background-service"
+type = "functional"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/signal-and-notify-matrix-test.sh"
+timeout_sec = 180
+title = "信号处理（SIGHUP/SIGINT/SIGTERM）与系统通知/唤醒/路径监听运行时覆盖"
+run = ["scripts/signal-and-notify-matrix-test.sh"]
+expect = [
+  "alwaysconnect-gate 响应 SIGHUP/SIGINT/SIGTERM 置位退出，HelperMain run-once 收到 SIGINT 干净退出码 0，ControlPrompt.changed、NSWorkspace 睡眠/亮屏/关机通知、SystemWakeMonitor 唤醒回调与 OnDemandSettings NWPathMonitor 回调均真实触发并断言结果",
+]
+refs = ["DESIGN §147.1"]

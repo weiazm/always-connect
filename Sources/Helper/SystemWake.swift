@@ -37,17 +37,25 @@ final class SystemWakeMonitor {
 
     deinit { cancel() }
 
-    private static let callback: IOServiceInterestCallback = { refcon, _, messageType, messageArgument in
-        guard let refcon else { return }
-        let monitor = Unmanaged<SystemWakeMonitor>.fromOpaque(refcon).takeUnretainedValue()
+    static func handlePowerMessage(_ messageType: UInt32, rootPort: io_connect_t,
+                                   argument: UnsafeMutableRawPointer?, onWake: () -> Void) {
         // IOMessage.h: CanSystemSleep (0x270), SystemWillSleep (0x280), SystemHasPoweredOn (0x300).
-        switch UInt32(messageType) {
+        switch messageType {
         case 0xe0000270, 0xe0000280:
-            IOAllowPowerChange(monitor.rootPort, Int(bitPattern: messageArgument))
+            if rootPort != 0 {
+                IOAllowPowerChange(rootPort, Int(bitPattern: argument))
+            }
         case 0xe0000300:
-            monitor.onWake()
+            onWake()
         default:
             break
         }
+    }
+
+    private static let callback: IOServiceInterestCallback = { refcon, _, messageType, messageArgument in
+        guard let refcon else { return }
+        let monitor = Unmanaged<SystemWakeMonitor>.fromOpaque(refcon).takeUnretainedValue()
+        Self.handlePowerMessage(UInt32(messageType), rootPort: monitor.rootPort,
+                                argument: messageArgument, onWake: monitor.onWake)
     }
 }

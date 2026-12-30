@@ -194,7 +194,7 @@ jobs:
           # Tests use include_str!("../Sources/...") and ../docs/, so run --in-place
           # inside the ephemeral runner (also reuses incremental target/ per mutant).
           set +e
-          cargo mutants --in-place --no-times --timeout 90 "${FILES[@]}" -- --skip fuzz_tests
+          cargo mutants --in-place --no-times --timeout 90 "${FILES[@]}" -- --lib -- --skip fuzz_tests
           rc=$?
           set -e
           echo "=== SUMMARY ($MOD, rc=$rc) ==="
