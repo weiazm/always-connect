@@ -109,6 +109,15 @@ pub struct Config {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) test_input_limit: Option<f64>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_transient_max_attempts: Option<u32>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_transient_window: Option<Duration>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_retry_after_cap: Option<f64>,
     /// TestSeam's stand-in openconnect, when test_active.
     pub test_openconnect: Option<String>,
     pub boot_session: String,
@@ -294,6 +303,7 @@ const LOGIN_PASSWORD_OR_CODE_REJECTED: &str = "密码或验证码没有通过，
 const LOGIN_CHALLENGE_TIMEOUT: &str = "没有及时输入验证码，已停止登录。请重新连接";
 const LOGIN_CONFIG_TIMEOUT: &str = "登录已通过，但配置 Cisco 网络超时，正在保留会话重试";
 const LOGIN_CONFIG_REPEATED: &str = "登录已通过，但连续配置 Cisco 网络失败（可能有其他 VPN 占用路由或网络不稳定），正在重试";
+pub(crate) const LOGIN_SERVER_UNAVAILABLE: &str = "VPN 服务器暂时不可用，正在重试";
 
 /// Whom to connect to after an attempt that never reached the tunnel, and
 /// whether that is the gateway. With no gateway address known, connecting to
@@ -334,6 +344,7 @@ pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
         LOGIN_CHALLENGE_TIMEOUT,
         LOGIN_CONFIG_TIMEOUT,
         LOGIN_CONFIG_REPEATED,
+        LOGIN_SERVER_UNAVAILABLE,
     ]
         .into_iter().find(|label| *label == detail)
 }
@@ -685,10 +696,15 @@ struct Core {
     transport_error: Option<&'static str>,
     fed: Credential,
     cookie_fallback_used: bool,
-    /// The gateway answered this attempt's tunnel request (§125.1).
-    gateway_answered: bool,
+    /// Classification of the gateway's answer on this attempt (§125.1, §151).
+    gateway_reply: hand_back::GatewayReply,
+    /// Optional Retry-After delay (seconds, already capped) observed in this attempt (§151).
+    gateway_retry_after: Option<f64>,
     /// First of the attempts on the saved session that got no answer.
     silent_since: Option<Instant>,
+    /// Consecutive transient gateway-error window & count on the saved session (§151).
+    transient_since: Option<Instant>,
+    transient_attempts: u32,
     /// Shared flag set while the App waits for the user to allow the client
     /// certificate's private key in the macOS keychain (DESIGN.md §137, F-16).
     key_permission_waiting: Arc<AtomicBool>,
@@ -881,8 +897,11 @@ impl Engine {
                 transport_error: None,
                 fed: Credential::Password,
                 cookie_fallback_used: false,
-                gateway_answered: false,
+                gateway_reply: hand_back::GatewayReply::None,
+                gateway_retry_after: None,
                 silent_since: None,
+                transient_since: None,
+                transient_attempts: 0,
                 key_permission_waiting: Arc::clone(&key_permission_waiting),
                 gave_back_in_login: false,
                 attempts: 0,
@@ -1216,6 +1235,6 @@ mod state_matrix_tests;
 #[cfg(test)]
 mod state_matrix_rest_tests;
 #[cfg(test)]
-mod transient_503_tests;
+mod transient_gateway_tests;
 #[cfg(test)]
 mod local_ip_tests;

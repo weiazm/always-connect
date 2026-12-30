@@ -8264,3 +8264,27 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - Rust 单测（`core/src/test_env.rs`）：覆盖常规文件 `0644`/`0444`、缺失、目录、符号链接、父目录符号链接、组/他可写权限、错属主/属组、错内容与正式路径默认关闭。
 - 脚本与编译验证：`scripts/env-isolation-test.sh`（无测试开关正式编译产物 + `-D ALWAYSCONNECT_TEST_ENV` 对照）、`scripts/arch-guard-check-test.py`、`scripts/uninstall-test.sh`、`scripts/geo-update-test.sh`、`scripts/update-check-test.sh`、`scripts/install-test.sh`、`scripts/list-rules-test.sh`、`scripts/config-share-test.sh`、`scripts/relay-test.sh`。
 - 签名虚拟机双向端到端用例（待集成后虚拟机实测）：无标记 `SEC-09` 验证正式签名包零请求/零落盘/零执行；同产物挂标记运行 `GEO-01`、`GEO-02`、`UPD-01`、`UPD-07`。
+
+## 一百五十一、重连遇 HTTP 503 等暂时性错误保留会话（2026-12-30）
+
+### 151.1 问题与 openconnect 9.21 实测输出
+- **现象与根因**：戊批在 `DROP-15` 排查中发现，重连时网关返回 HTTP 503（暂时不可用），`core/src/oc_engine/hand_back.rs` 原把任意 `Got inappropriate HTTP CONNECT response: ` 与 `VPN service unavailable; reason: ` 一律记为 `gateway_answered = true`，导致 `lifecycle.rs` 立即删除 `session.json` 并用密码重登，多弹一次手机确认。
+- **本机 `openconnect 9.21` 实测（`--cookie-on-stdin --dump-http-traffic` 对回环 HTTPS 逐码验证）**：
+  - `401 Unauthorized`：`Got inappropriate HTTP CONNECT response: HTTP/1.1 401 Unauthorized` + `Cookie was rejected by server; exiting.`（exit 2）；
+  - `403 Forbidden`：`Got inappropriate HTTP CONNECT response: HTTP/1.1 403 Forbidden`（exit 1）；
+  - `503 Service Unavailable`：openconnect 不打印 `Got inappropriate HTTP CONNECT response`，而是单独打印 `VPN service unavailable; reason: <X-Reason 或 <unknown>>`（exit 1）；当 `ocserv` 以 503 拒假 Cookie 时，`X-Reason` 含 `Cookie is not acceptable` 等明确拒会话文案；
+  - `429`、`500`、`502`、`504` 与未知状态码（如 `520`）：均打印 `Got inappropriate HTTP CONNECT response: HTTP/1.1 <CODE> <REASON>`（exit 1）；
+  - `openconnect 9.21` 在非 200 的 CSTP `CONNECT` 上默认不转储响应头，但 HTTP 表单/未来版本或代理可能输出 `< Retry-After: ...` 或 `Retry-After: ...`。
+
+### 151.2 分类、退避与上限契约
+- **明确拒绝会话（立即作废 `session.json` 并密码重登一次）**：`401`、`403`，以及已有实测依据的拒会话文案（`Cookie is no longer valid`、`Cookie was rejected by server`、`Cookie is not acceptable`、`VPN session expired`，以及 `VPN service unavailable; reason: ...` 中 `reason` 明确含 `cookie` / `session expired` / `invalid session` / `unauthorized` / `forbidden`）。
+- **暂时性错误（保留 `session.json` 用原会话重试）**：`503`（`VPN service unavailable; reason: ...` 不含上述拒会话词或 `HTTP/1.x 503`）、`502`、`504`、`429`、`500` 及所有认不出的非 2xx 状态码；`2xx` 不判为拒绝。
+  - 若输出中带 `Retry-After`（支持秒数与 RFC 7231 HTTP-date，含可选 `< ` 前缀），尊重该延迟并设上限 **60 秒**（0 或过期时间回落常规退避）；无 `Retry-After` 时走现有退避。
+  - 界面与诊断状态显示 `VPN 服务器暂时不可用，正在重试`（断线保护开着时前置 `网络已拦截 · `，且在 `login_failure_detail` / `diagnostics::detail` 白名单放行）。
+- **上限与防重复重登**：连续暂时性错误达到 **5 次或 3 分钟（取先到）** 后，删除 `session.json` 并密码重登**仅一次**（`cookie_fallback_used = true`）；若此后继续 503，不再二次删除会话或重复密码登录。成功建立隧道（`AC_HOOK connect`）后重置 `cookie_fallback_used` 与暂时性计数/计时。
+- **断线保护与手动操作**：断线保护开启期间全程持锁拦截（零 pf 清空）；用户随时可手动断开；手动重新登录新建引擎实例不受影响。
+
+### 151.3 模拟网关拆分与验证级别
+- `scripts/vm-tests/mock_cstp_gateway.py` 拆分两种控制文件：`reject-session` 返回 HTTP **401** 并记 `session-rejected` + `connect-rejected`；`reject-connect` / `unavailable-connect` 返回 HTTP **503**（文件写入内容时附带 `Retry-After` 头）并记 `connect-rejected`。
+- `OWN-TUN-09`（`scripts/vm-tests/cases_connected.rb`）同步改为两段验证：先用 `reject-session`（401）断言重连 `logins: 1`，再用 `reject-connect`（503）断言保留会话 `logins: 0`。
+- 自动化单测与整环回归（`DROP-22`）：`core/src/oc_engine/hand_back.rs` 单测 + `core/src/oc_engine/transient_gateway_tests.rs` 整环（覆盖 401/403/500/502/503 带与不带 `Retry-After`/504/429/未知码 520/无响应断开、503 恢复 0 次登录、持续 503 达 5 次与时间窗上限仅重登 1 次、断线保护全程不漏与随时断开、手动重登不受影响）及 `scripts/mock-cstp-gateway-test.py`；提交 `c21bec52` 保留未修复代码上的复现用例。待本机负载回落或集成 CI 跑通 Rust 单测与虚拟机 `OWN-TUN-09`。

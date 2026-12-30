@@ -902,6 +902,10 @@ impl Shared {
                 c.hook_fired = true;
                 c.connect_hook_timeouts = 0;
                 c.router_lost = false;
+                c.cookie_fallback_used = false;
+                c.silent_since = None;
+                c.transient_since = None;
+                c.transient_attempts = 0;
                 if c.last_error.as_deref().and_then(login_failure_detail).is_some() {
                     c.last_error = None;
                 }

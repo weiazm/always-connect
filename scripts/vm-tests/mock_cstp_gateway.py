@@ -287,9 +287,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.cookie("webvpn") != self.server.cookie:
             self.send_error(401)
             return
-        if self.server.flag("reject-connect") or self.server.flag("drop-tunnel"):
+        if self.server.flag("reject-session"):
+            self.server.record("session-rejected")
             self.server.record("connect-rejected")
-            self.send_error(503)
+            self.send_error(401)
+            return
+        if self.server.flag("reject-connect") or self.server.flag("unavailable-connect") or self.server.flag("drop-tunnel"):
+            self.server.record("connect-rejected")
+            retry_after = self.server.retry_after_header()
+            if retry_after is not None:
+                self.send_response(503, "Service Unavailable")
+                self.send_header("Retry-After", retry_after)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_error(503)
             return
         self.send_response_only(200, "CONNECTED")
         mtu_cap = self.server.mtu_cap()
@@ -474,6 +486,16 @@ class Gateway(http.server.ThreadingHTTPServer):
 
     def flag(self, name):
         return (self.control_dir / name).is_file()
+
+    def retry_after_header(self):
+        for name in ("reject-connect", "unavailable-connect"):
+            path = self.control_dir / name
+            if not path.is_file():
+                continue
+            raw = path.read_text(encoding="utf-8").strip()
+            if raw:
+                return raw
+        return None
 
     def kick_spec(self):
         path = self.control_dir / "kick-reason"

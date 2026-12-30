@@ -228,7 +228,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         case .connected: return cutOff ? "Cisco 连着，但上不了网" : "已连接 · \(ProfileStore.loadProfile().server)"
         case .reconnecting:
             if detail == "等待网络恢复" { return detail }
-            let progress = dropRetryCount > 0 ? "连接重试 \(dropRetryCount) 轮" : "正在重连"
+            let serverUnavailable = detail == "VPN 服务器暂时不可用，正在重试" || lastError == "VPN 服务器暂时不可用，正在重试"
+            let progress = serverUnavailable ? "VPN 服务器暂时不可用，正在重试"
+                : (dropRetryCount > 0 ? "连接重试 \(dropRetryCount) 轮" : "正在重连")
             if networkHeld {
                 return (pfConfirmed ? "网络已拦截 · " : "正在确认断线保护 · ") + progress
             }

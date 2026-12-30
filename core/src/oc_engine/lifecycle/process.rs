@@ -187,7 +187,8 @@ impl Shared {
         self.close_login_input(c);
         c.challenge = Default::default();
         c.transport_error = None;
-        c.gateway_answered = false;
+        c.gateway_reply = hand_back::GatewayReply::None;
+        c.gateway_retry_after = None;
         c.gave_back_in_login = false;
         c.tunnel_dns.clear();
         c.cstp_dns = Default::default();
