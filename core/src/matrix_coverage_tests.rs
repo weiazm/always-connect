@@ -108,7 +108,7 @@ fn proxy_routes_and_route_ledger_recover_from_corruption_truncation_and_foreign_
         let summary = crate::route_owner::sanitized_summary(support, "cur-boot");
         assert!(summary.pending_cleanup <= 3);
         let rows = crate::route_owner::current_rows(&support.join("route-ledger"), "cur-boot").unwrap_or_default();
-        assert!(rows.len() <= 1);
+        assert_eq!(rows.first().map(String::as_str), Some("boot cur-boot"));
         let restored = crate::route_owner::restore_at_start(support, Some("cur-boot"), true);
         assert!(!restored.is_empty());
     }
@@ -129,9 +129,9 @@ fn ps_external_command_and_neighbor_daemon_detection() {
     assert!(crate::network_neighbors::external_daemons("").is_empty());
     assert!(crate::network_neighbors::external_daemons("///\n\0\nnot-a-known-daemon\n").is_empty());
     let detected = crate::network_neighbors::external_daemons(
-        "/usr/libexec/vpnagentd\n/Applications/Tailscale.app/Contents/MacOS/Tailscale\n/bin/zsh\n",
+        "/usr/local/bin/mihomo\n/opt/tools/sing-box\n/bin/zsh\n",
     );
-    assert!(!detected.is_empty(), "known external VPN daemons must be detected");
+    assert!(detected.contains("mihomo") && detected.contains("sing-box"), "known proxy daemons must be detected");
 }
 
 #[test]
