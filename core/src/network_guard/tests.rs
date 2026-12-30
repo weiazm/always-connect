@@ -1700,8 +1700,8 @@ esac
         "登录保护规则无效"
     );
 
-    // 6. note_allow_networks + is_lan_closed_locked.
-    assert_eq!(guard.note_allow_networks(&[]), None);
+    // 6. note_allow_networks + is_lan_closed_locked (explicit own_lans so macOS host IPs don't skew).
+    assert_eq!(guard.note_allow_networks_with_own(&[], &[]), None);
     assert!(!guard.is_lan_closed_locked());
     assert_eq!(guard.note_allow_networks_with_own(&[], &[0xC0A8_0105]), None);
     assert!(guard.is_lan_closed_locked());
