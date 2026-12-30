@@ -2045,10 +2045,10 @@ fn release_unload_and_repersist_both_fail_keeps_release_token() {
         dir.path().join("pf-release-token").is_file(),
         "pf-release-token must be kept when both unload and guard.json re-persist fail"
     );
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("pf-release-token")).unwrap().trim(),
-        "42"
-    );
+    let raw_tok = std::fs::read_to_string(dir.path().join("pf-release-token")).unwrap();
+    let mut tok_lines = raw_tok.lines();
+    assert_eq!(tok_lines.next(), Some("42"));
+    assert_eq!(tok_lines.next(), Some("boot=B1"));
 }
 
 #[test]
@@ -2084,5 +2084,85 @@ fn adopt_at_start_different_boot_clears_stale_release_token() {
     assert!(
         !dir.path().join("pf-release-token").exists(),
         "reboot cleanup must also remove stale pf-release-token from the earlier boot"
+    );
+}
+
+#[test]
+fn adopt_at_start_stale_boot_release_token_without_guard_json_is_dropped_and_reacquires_pf() {
+    // Round-2 review R2-1A: if the Mac rebooted right after guard.json was
+    // removed mid-release (leaving only pf-release-token), the old boot's
+    // token is invalid in the new kernel. adopt_at_start must drop it without
+    // poisoning s.pf.token so the first apply on the new boot still calls
+    // `pfctl -E` even when PF is already enabled externally.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pfctl.log");
+    let fail_x = dir.path().join("fail-x");
+    let fail_flush = dir.path().join("fail-flush");
+    let tool = write_pfctl_stub(
+        dir.path(),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$*\" in\n\
+               *\"-F rules\"*) [ -f '{}' ] && exit 1 ;;\n\
+               *\"-X 42\"*) [ -f '{}' ] && exit 1 ;;\n\
+               *\"-s info\"*) echo 'Status: Enabled'; exit 0 ;;\n\
+             esac\n",
+            log.display(),
+            fail_flush.display(),
+            fail_x.display()
+        ),
+    );
+    // Boot 1 ("OLD_BOOT"): load PF, then fail mid-release after guard.json removal
+    // so only pf-release-token remains on disk across power loss.
+    let guard_old = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("OLD_BOOT".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard_old.owner_attached();
+    let h1 = guard_old.new_own_holder();
+    let inputs = Inputs {
+        tunnel_if: "utun5".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.0.0/16".into()],
+        ..Inputs::default()
+    };
+    assert_eq!(guard_old.apply(&h1, false, &inputs), None);
+    std::fs::write(&fail_flush, "").unwrap();
+    std::fs::create_dir(dir.path().join("guard.json.tmp")).unwrap();
+    assert!(guard_old.release(None, reason::USER));
+    assert!(!dir.path().join("guard.json").exists());
+    assert!(dir.path().join("pf-release-token").is_file());
+    let _ = std::fs::remove_file(&fail_flush);
+    let _ = std::fs::remove_dir(dir.path().join("guard.json.tmp"));
+    let _ = std::fs::write(&log, "");
+    // Boot 2 ("NEW_BOOT"): old boot's token 42 is invalid (`pfctl -X 42` fails)
+    // and another service already has PF enabled.
+    std::fs::write(&fail_x, "").unwrap();
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("NEW_BOOT".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    guard.adopt_at_start();
+    assert!(
+        !dir.path().join("pf-release-token").exists(),
+        "stale-boot pf-release-token must be removed even when guard.json is absent"
+    );
+    let after_adopt = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !after_adopt.contains("-X 42"),
+        "stale-boot token must not be passed to pfctl -X: {after_adopt}"
+    );
+    guard.owner_attached();
+    let holder = guard.new_own_holder();
+    assert_eq!(guard.apply(&holder, false, &inputs), None);
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("-E"),
+        "first load on new boot must still acquire a kernel PF token via pfctl -E: {logged}"
     );
 }
