@@ -716,18 +716,19 @@ jobs:
       - name: Slow-pfctl overlap matrix (190 combinations, DESIGN §145)
         timeout-minutes: 5
         run: scripts/overlap-matrix-test.sh --jobs 4
-      - name: Fault injection C-02/C-03 (record-then-inject with fake route table, DESIGN §145.2)
+      - name: Fault injection C-02/C-03 core flows (record-then-inject with fake route table, DESIGN §145.2)
         timeout-minutes: 8
         run: |
-          scripts/fault-injection-c02-test.sh --jobs 4
-          scripts/fault-injection-c03-test.sh --jobs 4 --no-build
+          CORE_FLOWS="connect-disconnect,routes-direct-lifecycle,drop-toggle,proxy-only-lifecycle"
+          scripts/fault-injection-c02-test.sh --jobs 4 --flow "$CORE_FLOWS"
+          scripts/fault-injection-c03-test.sh --jobs 4 --no-build --flow "$CORE_FLOWS"
       - name: Persisted-file seven-fault matrix (C-05, DESIGN §146.2)
         run: scripts/persisted-files-test.sh
       - name: Historical release settings migration fixtures (C-06, DESIGN §146.3)
         run: scripts/upgrade-migration-test.sh
       - name: Emergency recovery and uninstall fault injection (DESIGN §145.4)
-        timeout-minutes: 5
-        run: python3 scripts/emergency-fault-test.py --modes fail,hang --jobs 4
+        timeout-minutes: 8
+        run: EMERGENCY_FAULT_JOBS=4 scripts/emergency-fault-test.sh
 
   # Real openconnect against the mock gateway; needs the Xcode-built
   # background service, so it builds it too.

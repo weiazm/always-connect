@@ -72,12 +72,35 @@ if [ $TESTING = 0 ] && [ $DRY = 0 ] && [ "$(id -u)" != 0 ]; then
 fi
 
 say() { echo "• $*"; }
-CMD_TIMEOUT=${ALWAYSCONNECT_RESET_CMD_TIMEOUT:-4}
+# Root never reads an untrusted timeout env var; non-root tests only accept
+# plain digits 1..30 (never raw arithmetic expansion, §145.4).
+CMD_TIMEOUT=4
+if [ "$(id -u)" != 0 ]; then
+    case "${ALWAYSCONNECT_RESET_CMD_TIMEOUT:-}" in
+        [1-9]|[12][0-9]|30) CMD_TIMEOUT=$ALWAYSCONNECT_RESET_CMD_TIMEOUT ;;
+    esac
+fi
 FAILED_STEPS=""
+CAP_OUT=""
+make_private_tmp() {
+    local base=/private/tmp dir="" want_uid
+    want_uid=$(id -u)
+    [ "$want_uid" = 0 ] && base=/private/var/root
+    [ -d "$base" ] && [ ! -L "$base" ] || return 1
+    dir=$(/usr/bin/mktemp -d "$base/alwaysconnect-uninst.XXXXXX" 2>/dev/null) || return 1
+    /bin/chmod 700 "$dir" 2>/dev/null || { /bin/rm -rf "$dir" 2>/dev/null || true; return 1; }
+    if [ ! -d "$dir" ] || [ -L "$dir" ] ||
+       [ "$(/usr/bin/stat -f '%u' "$dir" 2>/dev/null)" != "$want_uid" ] ||
+       [ "$(/usr/bin/stat -f '%Lp' "$dir" 2>/dev/null)" != "700" ]; then
+        /bin/rm -rf "$dir" 2>/dev/null || true
+        return 1
+    fi
+    printf '%s\n' "$dir"
+}
 UNINST_TMP=""
 if [ "$DRY" = 0 ] && [ "$TESTING" = 0 ]; then
-    UNINST_TMP=$(mktemp -d "${TMPDIR:-/private/tmp}/alwaysconnect-uninst.XXXXXX" 2>/dev/null || true)
-    [ -n "$UNINST_TMP" ] && trap 'rm -rf "$UNINST_TMP"' EXIT
+    UNINST_TMP=$(make_private_tmp || true)
+    [ -n "$UNINST_TMP" ] && trap '/bin/rm -rf "$UNINST_TMP"' EXIT
 fi
 note_failed() {
     case "、${FAILED_STEPS}、" in
@@ -115,34 +138,164 @@ run_bounded() {
     wait "$pid" 2>/dev/null || rc=$?
     return "$rc"
 }
-capture_bounded() {
-    local limit=$1 out_file=$2 stdin_file=$3; shift 3
-    local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
-    : > "$out_file"
-    if [ -n "$stdin_file" ]; then
-        "$@" < "$stdin_file" > "$out_file" 2>/dev/null &
-    else
-        "$@" </dev/null > "$out_file" 2>/dev/null &
-    fi
-    pid=$!
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$fast" -lt 5 ]; then
-            sleep 0.02
-            fast=$((fast + 1))
-            [ "$fast" -eq 5 ] && waited=$((waited + 1))
-            continue
-        fi
-        if [ "$waited" -ge "$max_ticks" ]; then
-            kill -TERM "$pid" 2>/dev/null || true
-            sleep 0.1
-            kill -KILL "$pid" 2>/dev/null || true
+capture_pipe_read() {
+    local limit=$1 line="" cpid="" out="" rc=124 got_rc=0 start=$SECONDS
+    while :; do
+        if [ $(( SECONDS - start )) -ge "$limit" ]; then
+            if [ -n "$cpid" ]; then
+                kill -TERM "$cpid" 2>/dev/null || true
+                sleep 0.1
+                kill -KILL "$cpid" 2>/dev/null || true
+            fi
+            exec 3<&-
+            CAP_OUT=$out
             return 124
         fi
-        sleep 0.1
-        waited=$((waited + 1))
+        if IFS= read -r -t 1 line <&3; then
+            case "$line" in
+                __AC_PID__=*) cpid=${line#__AC_PID__=} ;;
+                __AC_RC__=*) rc=${line#__AC_RC__=}; got_rc=1; break ;;
+                *)
+                    if [ -n "$line" ]; then
+                        if [ -n "$out" ]; then out="${out}
+${line}"; else out=$line; fi
+                    fi
+                    ;;
+            esac
+        else
+            [ "$got_rc" = 1 ] && break
+            if [ $(( SECONDS - start )) -ge "$limit" ]; then
+                if [ -n "$cpid" ]; then
+                    kill -TERM "$cpid" 2>/dev/null || true
+                    sleep 0.1
+                    kill -KILL "$cpid" 2>/dev/null || true
+                fi
+                exec 3<&-
+                CAP_OUT=$out
+                return 124
+            fi
+            if [ -n "$cpid" ] && ! kill -0 "$cpid" 2>/dev/null; then
+                while IFS= read -r -t 1 line <&3; do
+                    case "$line" in
+                        __AC_RC__=*) rc=${line#__AC_RC__=}; got_rc=1; break ;;
+                        *)
+                            if [ -n "$line" ]; then
+                                if [ -n "$out" ]; then out="${out}
+${line}"; else out=$line; fi
+                            fi
+                            ;;
+                    esac
+                done
+                break
+            fi
+        fi
     done
-    wait "$pid" 2>/dev/null || rc=$?
+    exec 3<&-
+    CAP_OUT=$out
     return "$rc"
+}
+capture_bounded() {
+    local limit=$1 tag=$2 stdin_body=$3; shift 3
+    CAP_OUT=""
+    if [ -n "${UNINST_TMP:-}" ]; then
+        local out_file="$UNINST_TMP/$tag.out" in_file="$UNINST_TMP/$tag.in"
+        local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+        : > "$out_file" 2>/dev/null || {
+            UNINST_TMP=""
+            capture_bounded "$limit" "$tag" "$stdin_body" "$@"
+            return $?
+        }
+        if [ -n "$stdin_body" ]; then
+            printf '%s' "$stdin_body" > "$in_file" 2>/dev/null || {
+                UNINST_TMP=""
+                capture_bounded "$limit" "$tag" "$stdin_body" "$@"
+                return $?
+            }
+            "$@" < "$in_file" > "$out_file" 2>/dev/null &
+        else
+            "$@" </dev/null > "$out_file" 2>/dev/null &
+        fi
+        pid=$!
+        while kill -0 "$pid" 2>/dev/null; do
+            if [ "$fast" -lt 5 ]; then
+                sleep 0.02
+                fast=$((fast + 1))
+                [ "$fast" -eq 5 ] && waited=$((waited + 1))
+                continue
+            fi
+            if [ "$waited" -ge "$max_ticks" ]; then
+                kill -TERM "$pid" 2>/dev/null || true
+                sleep 0.1
+                kill -KILL "$pid" 2>/dev/null || true
+                return 124
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        wait "$pid" 2>/dev/null || rc=$?
+        CAP_OUT=$(cat "$out_file" 2>/dev/null || true)
+        return "$rc"
+    fi
+    if [ -n "$stdin_body" ]; then
+        exec 3< <(
+            "$@" < <(printf '%s' "$stdin_body") 2>/dev/null &
+            p=$!
+            printf '__AC_PID__=%s\n' "$p"
+            wait "$p" 2>/dev/null
+            printf '\n__AC_RC__=%s\n' "$?"
+        ) 2>/dev/null
+    else
+        exec 3< <(
+            "$@" </dev/null 2>/dev/null &
+            p=$!
+            printf '__AC_PID__=%s\n' "$p"
+            wait "$p" 2>/dev/null
+            printf '\n__AC_RC__=%s\n' "$?"
+        ) 2>/dev/null
+    fi
+    capture_pipe_read "$limit"
+}
+capture_err_bounded() {
+    local limit=$1 tag=$2; shift 2
+    CAP_OUT=""
+    if [ -n "${UNINST_TMP:-}" ]; then
+        local err_file="$UNINST_TMP/$tag.err"
+        local pid rc=0 fast=0 waited=0 max_ticks=$(( limit * 10 ))
+        : > "$err_file" 2>/dev/null || {
+            UNINST_TMP=""
+            capture_err_bounded "$limit" "$tag" "$@"
+            return $?
+        }
+        "$@" </dev/null >/dev/null 2> "$err_file" &
+        pid=$!
+        while kill -0 "$pid" 2>/dev/null; do
+            if [ "$fast" -lt 5 ]; then
+                sleep 0.02
+                fast=$((fast + 1))
+                [ "$fast" -eq 5 ] && waited=$((waited + 1))
+                continue
+            fi
+            if [ "$waited" -ge "$max_ticks" ]; then
+                kill -TERM "$pid" 2>/dev/null || true
+                sleep 0.1
+                kill -KILL "$pid" 2>/dev/null || true
+                return 124
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        wait "$pid" 2>/dev/null || rc=$?
+        CAP_OUT=$(cat "$err_file" 2>/dev/null || true)
+        return "$rc"
+    fi
+    exec 3< <(
+        "$@" </dev/null 2>&1 >/dev/null &
+        p=$!
+        printf '__AC_PID__=%s\n' "$p"
+        wait "$p" 2>/dev/null
+        printf '\n__AC_RC__=%s\n' "$?"
+    ) 2>/dev/null
+    capture_pipe_read "$limit"
 }
 # A command that changes the Mac outside our own files (bounded so a hung
 # system tool never stalls uninstall or skips PF cleanup, §145.4).
@@ -190,9 +343,9 @@ remove_app() {
     case "$p" in *.app) ;; *) return 0;; esac
     [ -d "$p" ] || return 0
     local id=""
-    if [ -n "$UNINST_TMP" ]; then
-        if capture_bounded "$CMD_TIMEOUT" "$UNINST_TMP/plutil.out" "" plutil -extract CFBundleIdentifier raw -o - "$p/Contents/Info.plist"; then
-            id=$(cat "$UNINST_TMP/plutil.out")
+    if [ "$TESTING" = 0 ] && [ "$DRY" = 0 ]; then
+        if capture_bounded "$CMD_TIMEOUT" plutil "" plutil -extract CFBundleIdentifier raw -o - "$p/Contents/Info.plist"; then
+            id=$CAP_OUT
         fi
     else
         id=$(plutil -extract CFBundleIdentifier raw -o - "$p/Contents/Info.plist" 2>/dev/null || true)
@@ -208,9 +361,15 @@ remove_app() {
 # ---- stage: run from a root-only copy outside the App bundle
 if [ $FINISH = 0 ] && [ $DRY = 0 ]; then
     BASE=/private/tmp
+    [ $TESTING = 0 ] && [ "$(id -u)" = 0 ] && BASE=/private/var/root
     [ $TESTING = 1 ] && BASE="$R/tmp" && mkdir -p "$BASE"
-    STAGE=$(mktemp -d "$BASE/alwaysconnect-uninstall.XXXXXX") || { echo "== 卸载没有开始：无法创建临时目录"; exit 1; }
-    chmod 700 "$STAGE"
+    STAGE=$(/usr/bin/mktemp -d "$BASE/alwaysconnect-uninstall.XXXXXX") || { echo "== 卸载没有开始：无法创建临时目录"; exit 1; }
+    /bin/chmod 700 "$STAGE"
+    if [ $TESTING = 0 ] && { [ -L "$STAGE" ] || [ "$(/usr/bin/stat -f '%u' "$STAGE" 2>/dev/null)" != "$(id -u)" ] || [ "$(/usr/bin/stat -f '%Lp' "$STAGE" 2>/dev/null)" != "700" ]; }; then
+        /bin/rm -rf "$STAGE" 2>/dev/null || true
+        echo "== 卸载没有开始：临时目录权限核验失败"
+        exit 1
+    fi
     cp "$0" "$STAGE/uninstall.sh"
     HERE=$(cd "$(dirname "$0")" && pwd)
     [ -f "$HERE/reset-network.sh" ] && cp "$HERE/reset-network.sh" "$STAGE/reset-network.sh"
@@ -261,13 +420,8 @@ elif [ -f "$RESET" ]; then
         /bin/bash "$RESET" --dry-run --keep-unloaded | sed 's/^/  /'
     else
         reset_rc=0
-        if [ -n "$UNINST_TMP" ]; then
-            capture_bounded 25 "$UNINST_TMP/reset.out" "" /bin/bash "$RESET" --keep-unloaded || reset_rc=$?
-            sed 's/^/  /' "$UNINST_TMP/reset.out" 2>/dev/null || true
-        else
-            /bin/bash "$RESET" --keep-unloaded | sed 's/^/  /'
-            reset_rc=${PIPESTATUS[0]}
-        fi
+        capture_bounded 25 reset "" /bin/bash "$RESET" --keep-unloaded || reset_rc=$?
+        [ -n "$CAP_OUT" ] && printf '%s\n' "$CAP_OUT" | sed 's/^/  /'
         [ "$reset_rc" = 0 ] || { NET_OK=0; note_failed "网络恢复脚本"; }
     fi
 else
@@ -288,11 +442,8 @@ else
     done
     # The proxy-only DNS entry (DESIGN.md §69.20).
     if [ $TESTING = 1 ] || [ $DRY = 1 ]; then sys scutil remove State:/Network/Service/AlwaysConnect-Proxy/DNS
-    elif [ -n "$UNINST_TMP" ]; then
-        printf 'open\nremove State:/Network/Service/AlwaysConnect-Proxy/DNS\nclose\n' > "$UNINST_TMP/sc.in"
-        capture_bounded "$CMD_TIMEOUT" "$UNINST_TMP/sc.out" "$UNINST_TMP/sc.in" scutil || note_failed "删除代理 DNS 项"
     else
-        printf 'open\nremove State:/Network/Service/AlwaysConnect-Proxy/DNS\nclose\n' | scutil >/dev/null 2>&1 || note_failed "删除代理 DNS 项"
+        capture_bounded "$CMD_TIMEOUT" sc-proxy "$(printf 'open\nremove State:/Network/Service/AlwaysConnect-Proxy/DNS\nclose\n')" scutil || note_failed "删除代理 DNS 项"
     fi
 fi
 
@@ -301,20 +452,13 @@ fi
 PF_CLEAR=1
 if [ $TESTING = 0 ] && [ $DRY = 0 ]; then
     check_pf_clear() {
-        local out_f="$UNINST_TMP/pf_chk.out" err_f="$UNINST_TMP/pf_chk.err"
-        if capture_bounded "$CMD_TIMEOUT" "$out_f" "" pfctl -a "$ANCHOR" -s rules; then
-            [ ! -s "$out_f" ]
+        if capture_bounded "$CMD_TIMEOUT" pf-chk "" pfctl -a "$ANCHOR" -s rules; then
+            [ -z "$CAP_OUT" ]
             return $?
         fi
         # Missing/empty anchor on macOS reports "does not exist" / "Invalid argument".
-        pfctl -a "$ANCHOR" -s rules >/dev/null 2>"$err_f" &
-        local p=$! w=0
-        while kill -0 "$p" 2>/dev/null; do
-            [ "$w" -ge $(( CMD_TIMEOUT * 10 )) ] && { kill -KILL "$p" 2>/dev/null || true; return 1; }
-            sleep 0.1; w=$((w + 1))
-        done
-        wait "$p" 2>/dev/null || true
-        case "$(cat "$err_f" 2>/dev/null)" in *"Invalid argument"*|*"does not exist"*) return 0;; esac
+        capture_err_bounded "$CMD_TIMEOUT" pf-chk-err pfctl -a "$ANCHOR" -s rules || true
+        case "$CAP_OUT" in *"Invalid argument"*|*"does not exist"*) return 0;; esac
         return 1
     }
     if ! check_pf_clear; then

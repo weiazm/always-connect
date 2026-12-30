@@ -383,7 +383,7 @@ diagnostics_bundle = ["connection", "split"]
 share = "none: 恢复是针对当前网络状态的一次性操作"
 uninstall = "卸载清除桌面快捷方式，停止测试兜底任务并删除其私有脚本和截止记录"
 cli = ["recover"]
-tests = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh", "scripts/network-fallback-test.sh", "core/src/network_fallback.rs", "scripts/uninstall-test.sh", "scripts/emergency-fault-test.py", "scripts/vm-tests/host.py"]
+tests = ["scripts/reset-network-test.sh", "scripts/recovery-shortcut-test.sh", "scripts/network-fallback-test.sh", "core/src/network_fallback.rs", "scripts/uninstall-test.sh", "scripts/emergency-fault-test.sh", "scripts/vm-tests/host.py"]
 mac_proof = "L58"
 
 [[feature]]

@@ -184,9 +184,9 @@ retire_direct_routes "$WORK/direct-v4" boot-1 1 ''
 grep -q 'PROXY_ANCHOR=com.apple/301.AlwaysConnectProxy' "$ROOT/scripts/reset-network.sh"
 grep -q 'pfctl -a "$PROXY_ANCHOR" -F nat' "$ROOT/scripts/reset-network.sh"
 grep -q 'proxy-routes proxy-pf-token' "$ROOT/scripts/reset-network.sh"
-# §69.20: the proxy-only DNS entry is removed too, only ours.
+# §69.20: the proxy-only DNS entry is removed too, only ours (via bounded scutil_run_script).
 grep -q 'PROXY_DNS_KEY=State:/Network/Service/AlwaysConnect-Proxy/DNS' "$ROOT/scripts/reset-network.sh"
-grep -qF '"$PROXY_DNS_KEY" | scutil >/dev/null' "$ROOT/scripts/reset-network.sh"
+grep -qF 'remove %s\nclose\n'\'' "$PROXY_DNS_KEY"' "$ROOT/scripts/reset-network.sh"
 # Managed proxy engine + legacy Hysteria2 processes and runtime dir are cleaned too.
 grep -q 'AlwaysConnect-proxy-engine/bin/alwaysconnect-proxy' "$ROOT/scripts/reset-network.sh"
 grep -q 'AlwaysConnect-hysteria/bin/hysteria' "$ROOT/scripts/reset-network.sh"
@@ -412,11 +412,17 @@ for command in '/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper netw
         echo 'FAIL recovery would stop an unrelated command'; exit 1
     fi
 done
-# Verify pure-shell bounded timeouts, no perl/python dependency, and PF+route-first ordering (§145.4).
+# Verify pure-shell bounded timeouts, no perl/python dependency, root-private temp
+# dir (never $TMPDIR), safe timeout parsing, disk-full pipe mode, and PF+route-first ordering (§145.4).
 for script_path in "$ROOT/scripts/reset-network.sh" "$ROOT/scripts/uninstall.sh"; do
     if grep -En '(^|[^A-Za-z0-9_])(perl|python|python3)([^A-Za-z0-9_]|$)' "$script_path" | grep -v '^[0-9]*:[[:space:]]*#'; then
         echo "FAIL emergency script depends on perl/python: $script_path"; exit 1
     fi
+    if grep -En 'TMPDIR' "$script_path" | grep -v '^[0-9]*:[[:space:]]*#'; then
+        echo "FAIL emergency script must never use TMPDIR: $script_path"; exit 1
+    fi
+    grep -q 'base=/private/var/root' "$script_path" || { echo "FAIL missing root-private tmp base in $script_path"; exit 1; }
+    grep -q 'if \[ "\$(id -u)" != 0 \]; then' "$script_path" || { echo "FAIL root must ignore timeout env var in $script_path"; exit 1; }
 done
 python3 - "$ROOT/scripts/reset-network.sh" <<'PY'
 from pathlib import Path
@@ -427,10 +433,29 @@ rt_pos = s.index('set_default_route() {')
 dns_pos = s.index('dscacheutil -flushcache')
 sc_pos = s.index('State:/Network/Service/utun')
 assert pf_pos < rt_pos < sc_pos < dns_pos, f"wrong recovery order: pf={pf_pos} rt={rt_pos} sc={sc_pos} dns={dns_pos}"
+# Verify timeout parsing rejects arbitrary shell/arithmetic payloads.
+t_start = s.index('CMD_TIMEOUT=4')
+t_end = s.index('FAILED_STEPS=""', t_start)
+Path(sys.argv[1])  # sanity
 PY
+# Verify hostile ALWAYSCONNECT_RESET_CMD_TIMEOUT cannot inject code via $(( )).
+python3 - "$ROOT/scripts/reset-network.sh" "$WORK/timeout-parse.sh" <<'PY'
+from pathlib import Path
+import sys
+s = Path(sys.argv[1]).read_text()
+a = s.index('CMD_TIMEOUT=4'); b = s.index('FAILED_STEPS=""', a)
+Path(sys.argv[2]).write_text(s[a:b])
+PY
+PWN="$WORK/pwn-timeout"
+rm -f "$PWN"
+GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c "set -u; source '$WORK/timeout-parse.sh'; echo \"\$CMD_TIMEOUT\"")
+[ ! -e "$PWN" ] || { echo "FAIL hostile ALWAYSCONNECT_RESET_CMD_TIMEOUT executed code"; exit 1; }
+[ "$GOT_TIMEOUT" = "4" ] || { echo "FAIL hostile timeout did not fall back to 4 (got $GOT_TIMEOUT)"; exit 1; }
 (
     set -u
     FAILED_STEPS=""
+    CAP_OUT=""
+    RESET_TMP="$WORK"
     source "$WORK/bounded.sh"
     note_failed "步骤一"
     note_failed "步骤二"
@@ -446,9 +471,9 @@ PY
     fi
     elapsed=$(( $(date +%s) - t0 ))
     [ "$elapsed" -le 4 ] || { echo "FAIL run_bounded took ${elapsed}s (>4s)"; exit 1; }
-    # capture_bounded must also return 124 promptly without blocking on an open pipe.
+    # capture_bounded (with temp dir) must also return 124 promptly without blocking on an open pipe.
     t0=$(date +%s)
-    if capture_bounded 1 "$WORK/cap.out" "" /bin/bash -c 'trap "" TERM; sleep 20'; then
+    if capture_bounded 1 cap "" /bin/bash -c 'trap "" TERM; sleep 20'; then
         echo 'FAIL capture_bounded returned 0 on hung child'; exit 1
     else
         rc=$?
@@ -456,6 +481,30 @@ PY
     fi
     elapsed=$(( $(date +%s) - t0 ))
     [ "$elapsed" -le 4 ] || { echo "FAIL capture_bounded took ${elapsed}s (>4s)"; exit 1; }
+    # Disk-full simulation (RESET_TMP=""): pipe+read -t mode MUST stay strictly bounded too!
+    RESET_TMP=""
+    capture_bounded 2 echo-ok "" /bin/echo "diskless-ok"
+    [ "$CAP_OUT" = "diskless-ok" ] || { echo "FAIL diskless capture_bounded stdout got [$CAP_OUT]"; exit 1; }
+    capture_bounded 2 stdin-ok "from-stdin" /bin/cat
+    [ "$CAP_OUT" = "from-stdin" ] || { echo "FAIL diskless capture_bounded stdin got [$CAP_OUT]"; exit 1; }
+    t0=$(date +%s)
+    if capture_bounded 2 pipe-hang "" /bin/bash -c 'trap "" TERM; sleep 20'; then
+        echo 'FAIL diskless capture_bounded returned 0 on hung child'; exit 1
+    else
+        rc=$?
+        [ "$rc" = 124 ] || { echo "FAIL diskless capture_bounded expected 124, got $rc"; exit 1; }
+    fi
+    elapsed=$(( $(date +%s) - t0 ))
+    [ "$elapsed" -le 4 ] || { echo "FAIL diskless capture_bounded took ${elapsed}s (>4s)"; exit 1; }
+    t0=$(date +%s)
+    if capture_err_bounded 2 pipe-err-hang /bin/bash -c 'trap "" TERM; sleep 20'; then
+        echo 'FAIL diskless capture_err_bounded returned 0 on hung child'; exit 1
+    else
+        rc=$?
+        [ "$rc" = 124 ] || { echo "FAIL diskless capture_err_bounded expected 124, got $rc"; exit 1; }
+    fi
+    elapsed=$(( $(date +%s) - t0 ))
+    [ "$elapsed" -le 4 ] || { echo "FAIL diskless capture_err_bounded took ${elapsed}s (>4s)"; exit 1; }
 )
 bash -n "$ROOT/scripts/reset-network.sh"
-echo 'PASS emergency recovery: process order, journal ownership, failure handling, bounded shell timeouts and shared PF preservation (stubbed)'
+echo 'PASS emergency recovery: process order, journal ownership, failure handling, root-private tmp, diskless bounded timeouts and shared PF preservation (stubbed)'

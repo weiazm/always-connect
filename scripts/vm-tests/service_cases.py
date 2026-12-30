@@ -15,7 +15,7 @@ from lifecycle_cases import (
 )
 
 
-ISOLATED = frozenset(("UPD-03", "SVC-02", "SVC-07", "RUN-09", "PRX-20", "ROUTE-01", "RCV-02"))
+ISOLATED = frozenset(("UPD-03", "SVC-02", "SVC-07", "RUN-09", "PRX-20", "ROUTE-01", "RCV-02", "FLT-05"))
 SERVICE_BINARY = "/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper"
 EMBEDDED_HELPER = "Contents/Library/LaunchDaemons/AlwaysConnectHelper"
 SWAP_LOG = "/Library/Logs/AlwaysConnect/service-update.log"
