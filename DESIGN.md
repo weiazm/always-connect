@@ -8053,6 +8053,15 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - `HelperClient` 在 `applyStatus` 及上述状态标志清零的 `didSet` 中事件驱动调用 `scheduleDeferredHelperUpdateCheck()`，状态一允许即立刻自动续跑延后的更新（绝不丢失），原有 2 分钟 `whenSettled` 保留作兜底且经 `tryResume` 严格幂等不重复触发。
 - **验证级别**：Swift 单测（`scripts/helper-update-race-test.sh`，登记为 `SVC-23`）与既有 `scripts/helper-installer-test.sh`；本提交在 `v0.7.36` 打标签前先留本地，待打标签解禁后跑本地与 CI 验证。
 
+### 146.8 国际化域名规则自动转 Punycode 匹配与界面保留原文（`EDGE-06`）
+
+- **现象与根因**：DNS 线上传输的国际化域名均已转为 ASCII Punycode（`xn--...`）。此前 `DirectSites.clean` 与 `egress_control::valid_host` 仅接受 ASCII 域名，`keyword:` 虽允许非 ASCII 但永远无法命中线上的 Punycode 查询，导致用户填写国际化域名规则要么写不进、要么悄悄不生效。
+- **修复（零新增依赖）**：
+  - 新增纯 Rust RFC 3492 Punycode 编码模块 `core/src/idn.rs`（`label_to_ascii`、`host_to_ascii`、`normalize_dots`），支持全角分隔符（`。`/`．`/`｡`）归一化、大小写折叠、单段 63 字节与总长 253 字节校验，拒绝首尾连字符、空白、零宽与非法标点字符；
+  - `egress_control::valid_host`、`valid_rule`、`dns_forwarder::SplitRules`、`rules::domain_matches`、`rule_dns::company_rule` 与 `config_share::rule_ok` 统一接入 `idn`：Rust 侧在编译匹配表时将国际化域名转为 Punycode 匹配线上查询，而 `config_share` 与 Swift 界面（`DirectSites.clean`、`ListRule`）保留可读原文供保存和显示；
+  - 无法转换的非法/超长国际化域名及非 ASCII `keyword:` 在界面与导入校验时当场拒绝并给出中文提示（`ListRule.problem`、`config_share::rule_ok`）。
+- **验证级别**：Rust 单元与规则匹配测试（`core/src/idn.rs`，覆盖 10 组 RFC 3492 向量与非法输入）及 Swift `scripts/list-rules-test.sh`，登记为 `EDGE-06`；本提交在 `v0.7.36` 打标签前先留本地，待打标签解禁后跑本地与 CI 验证。
+
 ## 一百四十七、测试覆盖登记检查、并发检查、测试有效性与畸形输入验证（2026-12-30）
 
 ### 147.1 测试覆盖登记检查（`spec/test-matrix.toml`、`scripts/test-matrix-check.py`）

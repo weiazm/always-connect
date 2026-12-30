@@ -536,7 +536,15 @@ pub fn rule_ok(raw: &str) -> Result<String, &'static str> {
     if rule.contains('{') || rule.contains('}') {
         return Err("里面有没填的占位");
     }
+    if let Some(kw) = rule.strip_prefix("keyword:") {
+        if !kw.is_empty() && !kw.is_ascii() {
+            return Err("关键词不支持非 ASCII 字符，请直接写完整域名");
+        }
+    }
     if !crate::egress_control::valid_rule(rule, false) {
+        if !rule.is_ascii() {
+            return Err("国际化域名无法转为 Punycode（单段过长或含非法字符）");
+        }
         return Err("写法不对");
     }
     let rule = rule.strip_prefix("domain:").unwrap_or(rule);
@@ -556,7 +564,11 @@ pub fn rule_ok(raw: &str) -> Result<String, &'static str> {
             }
         }
     }
-    Ok(if rule.starts_with("regexp:") { rule.to_string() } else { rule.to_ascii_lowercase() })
+    if rule.starts_with("regexp:") {
+        return Ok(rule.to_string());
+    }
+    let normalized = crate::idn::normalize_dots(rule);
+    Ok(normalized.to_lowercase())
 }
 
 /// The proxy type a link names, or why it cannot be one.

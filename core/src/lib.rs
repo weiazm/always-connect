@@ -19,6 +19,7 @@ pub mod egress_control;
 pub mod egress_gate;
 mod event_history;
 pub mod ffi;
+pub mod idn;
 pub mod leak_probe;
 pub(crate) mod lock_order;
 pub mod login_cache;

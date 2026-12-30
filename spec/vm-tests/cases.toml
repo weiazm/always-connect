@@ -9264,3 +9264,27 @@ expect = [
 ]
 refs = ["DESIGN §146.7"]
 notes = "C-04 状态矩阵审计发现：installHelper 此前仅等待 connecting/authenticating/awaitingApproval，未覆盖登录准备与重连等验证码，且缺少并发互斥"
+
+id = "EDGE-06"
+feature = "split-direct"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test idn"
+timeout_sec = 180
+title = "国际化域名规则在 Rust 解析时自动转 Punycode 匹配、界面保留原文且非法标签当场提示"
+run = [
+  "cd core && cargo test idn",
+  "scripts/list-rules-test.sh",
+]
+expect = [
+  "纯 Rust RFC 3492 Punycode 编码（零新增依赖）准确转换中文/德文/日文等国际化域名（含全角句号），SplitRules 与 rules::resolve 命中对应 xn-- DNS 查询",
+  "界面、配置分享与存储保留原文（如 例子.测试、full:子.例子.测试）供展示",
+  "Punycode 单段超过 63 字节、首尾连字符、非法字符以及非 ASCII keyword: 规则在输入与导入时当场拒绝并给出明确中文提示",
+]
+refs = ["DESIGN §146.8"]
+notes = "C-07 边界输入审计发现：用户填写中文或国际化域名规则此前被拒或悄然无法命中 DNS 线上的 Punycode 查询"
