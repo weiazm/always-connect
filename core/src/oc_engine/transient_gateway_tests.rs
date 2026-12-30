@@ -873,3 +873,79 @@ exit 1
     );
     h2.stop_and_cleanup();
 }
+
+/// 13. Low item 2 (DESIGN §154.3): When the transient 503 retry cap is reached
+/// and the gateway returned `Retry-After`, the one-shot password fallback must
+/// wait for `Retry-After` instead of immediately calling `spawn_next`.
+#[test]
+fn transient_cap_password_fallback_respects_retry_after() {
+    let script = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+count=$(cat "$D/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$D/count"
+case "$*" in
+  *--cookie-on-stdin*) kind=cookie ;;
+  *) kind=password ;;
+esac
+echo "$kind $cred" >> "$D/starts.log"
+if [ "$count" -eq 1 ]; then
+  echo 'VPN service unavailable; reason: busy' >&2
+  exit 1
+fi
+if [ "$count" -eq 2 ]; then
+  echo '< Retry-After: 45'
+  echo 'VPN service unavailable; reason: busy' >&2
+  exit 1
+fi
+printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+while [ ! -f "$D/done" ]; do sleep 0.01; done
+"#;
+    let h = ProbeHarness::new("cap-retry-after", script, |c| {
+        c.test_transient_max_attempts = Some(2);
+        c.test_backoff_cap = Some(0.05);
+    });
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let c_read = Arc::clone(&clock);
+    h.engine.set_test_clock(Arc::new(move || c_read.load(Ordering::SeqCst)));
+    h.seed_session("SESSION1");
+    h.engine.start();
+
+    // Attempt 1 fails with 503 -> wait for backoff, then advance to attempt 2.
+    assert!(wait_for(WAIT, || {
+        let c = h.engine.shared.core.lock().unwrap();
+        c.attempts == 1 && c.respawn_waiting
+    }));
+    assert!(h.engine.retry_now());
+
+    // Attempt 2 hits the transient cap with `Retry-After: 45`: must schedule
+    // respawn after 45 s with `force_password_once = true`, NOT spawn attempt 3 at once.
+    assert!(
+        wait_for(WAIT, || {
+            let c = h.engine.shared.core.lock().unwrap();
+            c.attempts >= 3 || (c.attempts == 2 && c.respawn_waiting)
+        }),
+        "attempt 2 did not settle"
+    );
+    let (attempts, waiting, force_pw, delay_ms) = {
+        let c = h.engine.shared.core.lock().unwrap();
+        let delay = c.respawn_deadline_ms.map(|d| d.saturating_sub(h.engine.shared.now_ms()));
+        (c.attempts, c.respawn_waiting, c.force_password_once, delay)
+    };
+    assert_eq!(attempts, 2, "must not immediately spawn attempt 3 before Retry-After elapses");
+    assert!(waiting && force_pw, "must enter respawn_waiting with force_password_once armed");
+    assert!(
+        matches!(delay_ms, Some(d) if (44_000..=46_000).contains(&d)),
+        "expected ~45000 ms Retry-After wait before password fallback, got {delay_ms:?}"
+    );
+
+    // Advance test clock past 45 s and wake -> attempt 3 runs with password.
+    clock.fetch_add(45_100, Ordering::SeqCst);
+    h.engine.system_woke();
+    assert!(wait_for(WAIT, || h.starts().len() >= 3), "attempt 3 did not spawn after Retry-After");
+    let starts = h.starts();
+    assert_eq!(starts[2], "password secret-password", "attempt 3 must use password fallback: {starts:?}");
+    std::fs::write(h.dir.join("done"), "1").unwrap();
+    h.stop_and_cleanup();
+}

@@ -8459,3 +8459,44 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 ### 158.4 验证级别
 - **Rust 单测与 TSan（云端 Linux 实跑，登记为 `SOAK-04`）**：`core/src/oc_engine/timer_tests.rs` 覆盖 4 项回归：① 连续设置和取消 1000 次定时后 `worker_spawn_count == 1` 且进程线程数不增长；② 含 3600s 定时与重连定时的引擎停止后定时线程 2 秒内退出归零；③ 注入起线程失败后重连仍借主循环 `Inbox::recv_until` 正常触发；④ 乱序及同截止时间定时严格按 `(due, seq)` 触发且已取消项不触发（均已反证去掉修复必失败）。
 - **虚拟机实测**：`SOAK-01` 真实来宾 20 轮线程增长验收待合入集成分支后随虚拟机批次复跑。
+
+## 一百五十四、第二轮审查：重连收口、登录保护重试与开机离线续连（2026-12-30）
+
+承接第二轮用户路径交叉审查（`review2-b`）中的 R2-7C、R2-7D 及低项 2、3、6。
+
+### 154.1 `--script-tun` 同进程内部重连补齐稳定计时、连接时间与重连通知（R2-7C）
+
+- **现象与原因**：`--script-tun` 模式下 OpenConnect 进程内重连走 `begin_script_tun_reconnect` / `finish_script_tun_reconnect`（`core/src/oc_engine/split.rs`），此前只重装 PF 与直连路由，漏了结算旧隧道稳定时长（`settle_tunnel_stability`）、刷新新隧道建立时间（`tunnel_connected_at_ms`）、清除陈旧的 `server_disconnected` 标记以及发出 `reroute::CONNECTION`。
+- **做法**：在 `begin_script_tun_reconnect` 先结算旧隧道稳定计时并发出 `reroute::CONNECTION`；在 `finish_script_tun_reconnect` 隧道重新确认后（`c.tunnel_if.is_some()`）兜底结算稳定计时、复位暂时性网关错误与重登状态（`transient_attempts`、`transient_since`、`cookie_fallback_used`、`force_password_once`、`transient_password_in_flight`、`transient_password_attempted_at`、`silent_since`，与 `handle_hook("connect")` 对齐）、刷新 `c.tunnel_connected_at_ms = Some(self.now_ms())`、清零 `server_disconnected` / `server_disconnect_reason` 并发出 `reroute::CONNECTION`。
+- **验证级别**：Rust 核心单测（`oc_engine::r2_core_tests::script_tun_reconnect_settles_stability_refreshes_connected_time_and_reroutes`），覆盖满 60 秒稳定重置与短于 60 秒不重置两条路径，修复前确认失败、修复后通过。
+
+### 154.2 重连途中登录期封网失败立即标记重装并启动 1 秒重试（R2-7D）
+
+- **现象与 60 秒窗口漏流核实**：`attempt-reconnect` / `reconnect`（路由未确认）/ `connect`（网关地址未获准）/ `reject_certificate` / `child_exited` 直接调用 `require_login_hold`；此前该函数失败只设 `pf_error` 而不设 `c.pf_needs_load = true`，导致 `schedule_repair` 认为无未完成工作而不排程 1 秒重试，拖到 60 秒巡检（`pf_audit_due`）才补救。
+  - **旧规则还在不在**：`pfctl -a com.apple/300.AlwaysConnect -f -` 原子替换失败时内核不清空已有锚点，`NetworkGuard::load_and_persist` 见 `s.record` 已有 `prior` 时仅回写 `prior` 而不卸载锚点（`core/src/network_guard.rs`）。因此只要此前 PF 处于启用且已成功装入连接态规则，旧连接态规则仍在内核里。
+  - **有没有流量能直接出去**：
+    1. **走 VPN 的普通流量**：自建连接 `allow_direct_egress_when_connected == false`，旧连接态规则底部依然是 `block drop out quick all`（`core/src/pf.rs` `generate_with_proxy`），因此只要旧规则仍在且 PF 开启，**普通流量不能经物理口直接出去**。
+    2. **分流直连表与网关端口（未收紧）**：开启分流时，旧连接态规则里仍挂着 `pass out quick on <phys> to <ac_direct>`（已解析的直连域名 IP）、对本地 DNS 的 53 端口放行与全端口网关放行，尚未收紧为登录期规则（登录期规则 `login_rules_with_proxy` 封全部 53 端口、移除 `<ac_direct>` 并仅放行网关 `port login_port`），所以这 60 秒内已入 `<ac_direct>` 的直连地址仍可直接出去。
+    3. **极端前提（PF 被外部关掉 / 上次已装载失败锚点为空 / 物理网卡已切换）**：若上述任一前提成立，这 60 秒内因无有效锚点保护，**所有流量都可能直接出去**。
+  - **证明方式**：
+    - 规则文本与回滚代码证据：`core/src/pf.rs`（`generate_with_proxy` 末尾 `block drop out quick all` 与 `login_rules_with_proxy` 差异）、`core/src/network_guard.rs`（`load_and_persist` 失败保留 `prior` 锚点不卸载）；
+    - 自动化用例证明：`oc_engine::r2_core_tests::require_login_hold_failure_marks_pf_needs_load_and_schedules_repair`（注入 `pfctl` 故障并保持网络事实不变且距 60 秒巡检尚远，修复前确认不设 `pf_needs_load`、不排程 1 秒重试；修复后立即置 `pf_needs_load = true`、故障恢复后约 1 秒自动重装登录期规则并经 `verify_login` 读回 `Status: Enabled` + 主规则锚点 + 锚点规则确认），并与 `network_guard::tests::external_pf_disable_is_detected_and_restored` / `crash_after_persist_before_pf_load_adopts_blocking_and_respects_grace` 互补覆盖。
+- **做法**：在 `require_login_hold`（`core/src/oc_engine/lifecycle/process.rs`）内部统一维护 `c.pf_needs_load`（失败或缺少网关地址时置 `true`，装载并验证成功或断线保护在锁内被关掉时清 `false` 并刷新 `last_pf_audit`），一次性覆盖所有 6 处调用，触发 `schedule_repair` 以 1 s → 2 s → 4 s 退避立即重试，不再苦等 60 秒巡检。
+
+### 154.3 503 重登上限触发密码兜底时遵守 `Retry-After`（低项 2）
+
+- **现象与原因**：`child_exited`（`core/src/oc_engine/lifecycle.rs`）在连续暂时性错误达到 5 次 / 3 分钟上限、首次切往 `force_password_once` 时直接调用 `self.spawn_next(c)`，未遵守该次 503 响应里的 `Retry-After` 延迟。
+- **做法**：当 `retry_after_delay` 大于 0 时改走 `self.respawn_after(c, delay)`（沿用 §151 的 60 秒上限与含睡眠时钟唤醒重算），无 `Retry-After` 时仍立即 `spawn_next(c)`。
+- **验证级别**：Rust 整环单测（`oc_engine::transient_gateway_tests::transient_cap_password_fallback_respects_retry_after`），修复前确认未等待即发出第 3 次尝试而失败、修复后按 45 秒 `Retry-After` 排程并在到时后用密码发起重试通过。
+
+### 154.4 后台服务重启接管登录期保护时保留「关掉局域网直连」（低项 3）
+
+- **现象与原因**：`NetworkGuard::adopt_at_start`（`core/src/network_guard.rs`）接管带 `login_port` 的 `guard.json` 时，直接重建 `Inputs::login(...)`，内部走 `LoginNetworks::default().on(physical)`（`lan_closed = false`），导致用户先前关掉「本地局域网直连」后，后台服务崩溃/升级重启接管时重新把局域网网段放开，且新进程的 `state.login.lan_closed` 也回到 `false`。
+- **做法**：在 `Inputs` 持久化可选字段 `lan_closed`（`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`，兼容旧版 `guard.json`），`apply_locked` 写入当前 `s.login.lan_closed`；`adopt_at_start` 同时结合 `saved.inputs.lan_closed` 与 `lan_left_out`（兼容无该字段的旧版记录）恢复 `s.login.lan_closed`，接管纯登录态时保留原 `allow_networks`，由分流隧道降级为登录态时用恢复后的 `s.login.on(...)` 计算，不再放开局域网。
+- **验证级别**：Rust 核心单测（`network_guard::tests::adopt_at_start_preserves_closed_lan_for_login_hold`），修复前确认重启接管后规则从 10 条变成 11 条（重新加入局域网放行）且 `is_lan_closed_locked()` 归假而失败，修复后重启接管及后续 `install_login` 均保持局域网关闭通过。
+
+### 154.5 断线保护和按需都关着时，开机无网等联网后自动续连（低项 6）
+
+- **用户预期确认**：用户已显式开启「启动时自动连接」（`autoConnectOnLaunch == true`），其余两条开机无网路径（断线保护开着时的 `ProtectedLoginRetry`，以及断线保护关着但进到 `oc_engine` 后的 `offline::Action::Resume`）都会在 Wi-Fi 连上后自动发起连接；仅当「断线保护关 + 按需连接关 + 尚未进引擎（如证书中继首次解析失败）」时，开机时网卡尚未就绪会直接失败停在断开态，联网后不再自动连，属于状态衔接缺口而非预期。
+- **做法**：在 `HelperClient+Connection.swift` 的 `startStoredConnection` 无断线保护分支，仅对自动启动（`start == .automatic`）且当前无物理网络（`PhysicalNetwork.current() == nil`）复用既有的 Rust `ProtectedLoginRetryMachine`（`requireDropProtection: false`），不装 PF 拦截、状态显示「等待网络恢复」，等 `NWPathMonitor` 回调 `protectedLoginPathChanged()` 发现物理网络就绪后立即进入正常直连登录；用户主动断开、切服或 `onDemand` 不允许连接（含密码被拒暂停自动连接）时均会取消等待，手动点击离线启动不进入无限等待。
+- **验证级别**：Swift/Rust 生产接线测试（`scripts/on-demand-test.sh` 经 `core/scripts/on-demand-wiring.py` 提取生产 `startStoredConnection` / `scheduleProtectedLoginRetry` / `protectedLoginPathChanged`），修复前确认失败、修复后覆盖无保护开机无网等待→联网后仅启动 1 次以及用户手动断开取消等待，全部通过。
