@@ -7351,11 +7351,11 @@ group = "host-mock"
 isolation = "shared"
 cuts_network = false
 requires = []
-entry = "mock:python3 scripts/emergency-fault-test.py --modes fail,hang --jobs 2"
+entry = "mock:scripts/emergency-fault-test.py"
 timeout_sec = 300
 title = "救急恢复与卸载脚本纯 Shell 超时、PF/路由优先顺序与卸载防断网兜底"
 run = [
-  "python3 scripts/emergency-fault-test.py --modes fail,hang --jobs 2",
+  "scripts/emergency-fault-test.py",
   "scripts/reset-network-test.sh",
 ]
 expect = [
