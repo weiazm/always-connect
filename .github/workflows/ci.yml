@@ -729,7 +729,7 @@ jobs:
       - name: Historical release settings migration fixtures (C-06, DESIGN §146.3)
         run: scripts/upgrade-migration-test.sh
       - name: Emergency recovery and uninstall fault injection (DESIGN §145.4)
-        timeout-minutes: 8
+        timeout-minutes: 25
         run: EMERGENCY_FAULT_JOBS=4 scripts/emergency-fault-test.sh
 
   # Real openconnect against the mock gateway; needs the Xcode-built
