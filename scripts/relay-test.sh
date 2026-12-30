@@ -42,7 +42,8 @@ ssl() { /usr/bin/openssl "$@" >/dev/null 2>&1; }
 # enabled here without polluting core/target/release (DESIGN §149).
 (cd "$ROOT/core" && CARGO_TARGET_DIR="$ROOT/core/target-test-stubs" cargo build --release --features test-stubs --quiet)
 swiftc -parse-as-library -module-name RelayHarness \
-    "$ROOT/Sources/App/CertificateRelay.swift" "$ROOT/Sources/Shared/GatewayAddress.swift" \
+    "$ROOT/Sources/App/CertificateRelay.swift" "$ROOT/Sources/App/CertificateRelay+Port.swift" \
+    "$ROOT/Sources/Shared/GatewayAddress.swift" \
     "$ROOT/Sources/Shared/Observability.swift" "$ROOT/Sources/Shared/PhysicalConnectivity.swift" \
     "$ROOT/core/scripts/RelayHarness.swift" "$ROOT/core/target-test-stubs/release/libalwaysconnect_core.a" \
     -o "$W/RelayHarness" 2>&1 | grep -v -e warning -e "built for newer" || true
@@ -78,6 +79,10 @@ done
 "$HELPER" relay-client-cert --support-dir "$W/support" > relay-client.pem
 cp "$W/support/relay/client.key" relay-client.key
 [ -s relay-client.pem ] && [ -s relay-client.key ] || { echo "FAIL relay client identity"; exit 1; }
+
+# 1b (§160): rapid stop->start on the same port, transient EADDRINUSE retry,
+# genuine external port-in-use error, and stop() during retry wait.
+"$W/RelayHarness" port-lifecycle company.p12 test ca.der relay-client.pem || FAILS=$((FAILS + 1))
 
 start_relay() { # listen upstream [identity.p12 [renewal.p12 [mode]]] -> sets RELAY_IP RELAY_PIN RELAY_PID
     "$W/RelayHarness" relay "${3:-company.p12}" test ca.der "$1" "$2" relay-client.pem ${4:+"$4"} ${5:+"$5"} \

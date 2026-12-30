@@ -150,7 +150,7 @@ final class CertificateRelay {
         }
     }
 
-    private static let log = Logger(subsystem: "com.alwaysconnect.app", category: "relay")
+    static let log = Logger(subsystem: "com.alwaysconnect.app", category: "relay")
 
     let host: String
     let port: UInt16
@@ -175,16 +175,24 @@ final class CertificateRelay {
     }
     private let upstreamPort: UInt16
     private let anchor: SecCertificate?
-    private let queue = DispatchQueue(label: "com.alwaysconnect.app.relay")
-    private var listenerIdentity: sec_identity_t?
-    private var gatewayIp: String? {
+    let queue = DispatchQueue(label: "com.alwaysconnect.app.relay")
+    var listenerIdentity: sec_identity_t?
+    var gatewayIp: String? {
         didSet {
             endpointLock.lock()
             endpoint = gatewayIp.map { "\($0):\(upstreamPort)" }
             endpointLock.unlock()
         }
     }
-    private var listener: NWListener?
+    var listener: NWListener?
+    let portToken = RelayPortBook.shared.newToken()
+    var bindRetryDelays: [TimeInterval] = [0.05, 0.1, 0.15, 0.25, 0.4, 0.5]
+    var bindRetryWork: DispatchWorkItem?
+    var cancelPortWait: (() -> Void)?
+    var pendingStartFinish: ((Error?) -> Void)?
+    private var startRequested = false
+    private var stoppedFlag = false
+    var isStopped: Bool { endpointLock.lock(); defer { endpointLock.unlock() }; return stoppedFlag }
     private var pairs: [ObjectIdentifier: Pair] = [:]
     private var pairCount = 0
 
@@ -200,7 +208,7 @@ final class CertificateRelay {
     var activeCertificateDigest: String {
         endpointLock.lock(); defer { endpointLock.unlock() }; return activeDigest
     }
-    private let endpointLock = NSLock()
+    let endpointLock = NSLock()
     private var endpoint: String?
     private var activeIdentity: IssuerSubject?
     private var activeDigest = ""
@@ -521,62 +529,33 @@ final class CertificateRelay {
         return String(cString: raw)
     }
 
+    static func listenerFailureReason(port: UInt16, addressInUse: Bool) -> String {
+        let reason: String
+        if addressInUse {
+            reason = "本机 \(port) 端口被其他程序占用，转接无法启动"
+        } else {
+            reason = "本机转接启动失败"
+        }
+        return reason
+    }
+
     /// Listens on 127.0.0.1:<port>, accepting only `clientCertificate`
     /// (DER, from the Helper). Completion on the relay queue.
     func start(clientCertificate: Data, completion: @escaping (Error?) -> Void) {
-        queue.async {
-            guard let identity = self.listenerIdentity, self.gatewayIp != nil else {
-                completion(RelayError.certificate)
-                return
-            }
-            let tls = NWProtocolTLS.Options()
-            let options = tls.securityProtocolOptions
-            sec_protocol_options_set_local_identity(options, identity)
-            sec_protocol_options_set_peer_authentication_required(options, true)
-            sec_protocol_options_set_verify_block(options, { _, trust, complete in
-                let object = sec_trust_copy_ref(trust).takeRetainedValue()
-                let leaf = (SecTrustCopyCertificateChain(object) as? [SecCertificate])?.first
-                complete(leaf.map { SecCertificateCopyData($0) as Data == clientCertificate } ?? false)
-            }, self.queue)
-            let parameters = NWParameters(tls: tls)
-            parameters.requiredLocalEndpoint = .hostPort(
-                host: "127.0.0.1", port: NWEndpoint.Port(rawValue: self.port)!)
-            let listener: NWListener
-            do {
-                listener = try NWListener(using: parameters)
-            } catch {
-                completion(RelayError.listener("本机转接启动失败"))
-                return
-            }
-            var reported = false
-            listener.stateUpdateHandler = { [weak self] state in
-                switch state {
-                case .ready:
-                    if !reported { reported = true; completion(nil) }
-                case .failed(let error):
-                    Self.log.error("relay listener failed: \(String(describing: error), privacy: .public)")
-                    let reason: String
-                    if case .posix(let code) = error, code == .EADDRINUSE {
-                        reason = "本机 \(self?.port ?? 0) 端口被其他程序占用，转接无法启动"
-                    } else {
-                        reason = "本机转接启动失败"
-                    }
-                    if !reported { reported = true; completion(RelayError.listener(reason)) }
-                    self?.stopLocked()
-                default:
-                    break
-                }
-            }
-            listener.newConnectionHandler = { [weak self] connection in
-                self?.accept(connection)
-            }
-            self.listener = listener
-            listener.start(queue: self.queue)
-            self.watchNetwork()
-        }
+        endpointLock.lock()
+        startRequested = true
+        endpointLock.unlock()
+        startListener(clientCertificate: clientCertificate, completion: completion)
     }
 
     func stop() {
+        let markClosing: Bool
+        endpointLock.lock()
+        let alreadyStopped = stoppedFlag
+        stoppedFlag = true
+        markClosing = startRequested && !alreadyStopped
+        endpointLock.unlock()
+        if markClosing { RelayPortBook.shared.markClosing(port: port, token: portToken) }
         queue.async { self.stopLocked() }
     }
 
@@ -585,7 +564,7 @@ final class CertificateRelay {
     /// publishes a usable new path.
     private var pathMonitor: NWPathMonitor?
 
-    private func watchNetwork() {
+    func watchNetwork() {
         // The physical network only: our own tunnel coming and going is
         // not a change of network (the relay itself needs macOS 15).
         let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
@@ -600,11 +579,23 @@ final class CertificateRelay {
         pathMonitor = monitor
     }
 
-    private func stopLocked() {
+    func stopLocked() {
+        cancelPortWait?()
+        cancelPortWait = nil
+        bindRetryWork?.cancel()
+        bindRetryWork = nil
         pathMonitor?.cancel()
         pathMonitor = nil
-        listener?.cancel()
-        listener = nil
+        if let active = listener {
+            listener = nil
+            active.cancel()
+        } else {
+            RelayPortBook.shared.release(port: port, token: portToken)
+        }
+        if let finish = pendingStartFinish {
+            pendingStartFinish = nil
+            finish(RelayError.listener(Self.listenerFailureReason(port: port, addressInUse: false)))
+        }
         for pair in pairs.values { pair.close("relay stopped") }
         pairs.removeAll()
     }
@@ -659,7 +650,7 @@ final class CertificateRelay {
         return clientIdentity
     }
 
-    private func accept(_ incoming: NWConnection) {
+    func accept(_ incoming: NWConnection) {
         guard let ip = gatewayIp else { incoming.cancel(); return }
         let tls = NWProtocolTLS.Options()
         let options = tls.securityProtocolOptions

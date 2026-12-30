@@ -201,7 +201,7 @@ mod tests {
         let written = written();
         assert!(written.len() > 40, "the sentences are no longer found: {written:?}");
         for text in &written {
-            let text = text.replace(r"\(self?.port ?? 0)", "4443");
+            let text = text.replace(r"\(self?.port ?? 0)", "4443").replace(r"\(port)", "4443");
             assert_eq!(detail(&json!(text)), text, "add this sentence to app_notice.rs");
         }
         for text in FIXED {

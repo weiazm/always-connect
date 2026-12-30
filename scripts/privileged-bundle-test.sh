@@ -248,6 +248,7 @@ swiftc -O -parse-as-library \
     "$ROOT/Sources/Shared/Observability.swift" \
     "$ROOT/Sources/Shared/PhysicalConnectivity.swift" \
     "$ROOT/Sources/App/CertificateRelay.swift" \
+    "$ROOT/Sources/App/CertificateRelay+Port.swift" \
     "$ROOT/core/target/release/libalwaysconnect_core.a" \
     "$WORK/DiskFullErrorTest.swift" -o "$WORK/disk-full-test"
 "$WORK/disk-full-test"

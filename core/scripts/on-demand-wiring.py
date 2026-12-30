@@ -279,7 +279,10 @@ final class Client {
     var protectedLoginRetryTimer: DispatchWorkItem?
     var wakeProtectedLoginForNetwork: (() -> Void)?
     var wakeProtectedLoginForPreviousStop: (() -> Void)?
-    var preparingEngine = false
+    var activePreparationKey: String?
+    var preparingEngine = false {
+        didSet { if !preparingEngine { activePreparationKey = nil } }
+    }
     var protectedLoginRetryPending: Bool { protectedLoginRetry.pending }
     let loginWatch = OnDemandMachine("login_watch")
     var loginWatchRetrying = false
@@ -401,9 +404,11 @@ final class Client {
     func pushDirectDomains() { directDomainPushes += 1 }
     var startedServer: String?
     var startedPeers: [String]?
+    var holdPreparingEngine = false
     func continueStoredConnection(_ profile: Profile, username: String, server: String, addresses: [String]?, session: UInt64) -> Bool {
         startedServer = server
         startedPeers = addresses
+        if holdPreparingEngine { preparingEngine = true }
         starts += 1
         proxy.code = 1
         return true
@@ -1430,6 +1435,63 @@ final class ViewLifecycle {
         DispatchQueue.main.pass(10)
         check(stopCancel.proxy.opens == opensBeforeCancel && stopCancel.starts == 0,
               "R5-2: cancelled stop-wait never fires later")
+
+        // §160 (fix-relay-once): single-flight login preparation coalesces overlapping
+        // connects during direct/protected continueStoredConnection while preparingEngine
+        // is still true, supersedes when protection mode flips, and resets cleanly on disconnect.
+        DispatchQueue.main.timers = []
+        let overlapUnprotected = Client()
+        ProfileStore.settings.isDropProtectionOn = false
+        overlapUnprotected.onDemand.configure(enabled: false, rules: [])
+        overlapUnprotected.exerciseCommonLogin = true
+        overlapUnprotected.holdPreparingEngine = true
+        _ = overlapUnprotected.connectWithStoredCredentials(manual: true)
+        check(overlapUnprotected.holdReplies.count == 1 && overlapUnprotected.preparingEngine,
+              "§160: first unprotected connect starts direct login preparation")
+        // Second trigger while direct probe is still running coalesces.
+        _ = overlapUnprotected.connectWithStoredCredentials(manual: false)
+        check(overlapUnprotected.holdReplies.count == 1 && overlapUnprotected.starts == 0,
+              "§160: second connect during direct login probe coalesces")
+        // Finish direct probe: loginPreparationForConnection becomes nil, preparingEngine stays true.
+        overlapUnprotected.loginPreparation.phase = .ready
+        overlapUnprotected.holdReplies.removeFirst()(false)
+        check(overlapUnprotected.loginPreparationForConnection == nil
+              && overlapUnprotected.preparingEngine && overlapUnprotected.starts == 1,
+              "§160: direct probe finished into continueStoredConnection with preparingEngine=true")
+        // Second trigger while continueStoredConnection / prepareRelay is still in flight must NOT start a second login.
+        _ = overlapUnprotected.connectWithStoredCredentials(manual: true)
+        check(overlapUnprotected.starts == 1 && overlapUnprotected.holdReplies.isEmpty,
+              "§160: second unprotected connect during prepareRelay coalesces instead of launching a second relay (starts=\(overlapUnprotected.starts))")
+        // Flipping drop protection ON mid-unprotected-preparation supersedes cleanly into protected login.
+        ProfileStore.settings.isDropProtectionOn = true
+        overlapUnprotected.proxy.cachedGateway = true
+        _ = overlapUnprotected.connectWithStoredCredentials(manual: false)
+        check(overlapUnprotected.starts == 2 && overlapUnprotected.proxy.opens == 1,
+              "§160: enabling drop protection mid-unprotected-preparation supersedes with protected login (starts=\(overlapUnprotected.starts))")
+
+        // Protected mode: after finishProtectedLogin clears pendingProtectedStart while
+        // preparingEngine is still true (keychain / prepareRelay), a second connect coalesces.
+        DispatchQueue.main.timers = []
+        ProfileStore.settings.isDropProtectionOn = true
+        let overlapProtected = Client()
+        overlapProtected.onDemand.configure(enabled: false, rules: [])
+        overlapProtected.exerciseCommonLogin = true
+        overlapProtected.holdPreparingEngine = true
+        overlapProtected.proxy.cachedGateway = true
+        _ = overlapProtected.connectWithStoredCredentials(manual: true)
+        check(overlapProtected.pendingProtectedStart == nil
+              && overlapProtected.preparingEngine && overlapProtected.starts == 1,
+              "§160: first protected connect entered continueStoredConnection")
+        _ = overlapProtected.connectWithStoredCredentials(manual: true)
+        check(overlapProtected.starts == 1 && overlapProtected.proxy.opens == 1,
+              "§160: second protected connect during prepareRelay coalesces (starts=\(overlapProtected.starts), opens=\(overlapProtected.proxy.opens))")
+        // Disconnect while preparing clears in-flight state so immediate reconnect starts cleanly.
+        overlapProtected.disconnect()
+        check(!overlapProtected.preparingEngine && overlapProtected.activePreparationKey == nil,
+              "§160: disconnect clears preparingEngine and activePreparationKey")
+        _ = overlapProtected.connectWithStoredCredentials(manual: true)
+        check(overlapProtected.starts == 2 && overlapProtected.proxy.opens == 2,
+              "§160: immediate reconnect after disconnect starts cleanly (starts=\(overlapProtected.starts))")
 
         print("\(count) production I/O wiring assertions passed")
     }

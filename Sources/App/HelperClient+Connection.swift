@@ -500,13 +500,15 @@ extension HelperClient {
             return true
         }
         if protectedLoginRetryPending { return true }
-        if !protectsDrops && loginPreparationForConnection != nil && preparingEngine { return true }
-        if let pending = pendingProtectedStart, loginIntentActive, sessions.isCurrent(pending) {
-            return true
-        }
-        if !retry { cancelProtectedLoginRetry() }
         let profile = ProfileStore.loadProfile()
         guard hasCredentials, let username = ProfileStore.loadUsername() else { return false }
+        let preparationKey = "\(profile.server)\0\(username)\0\(protectsDrops ? 1 : 0)"
+        if !retry && !loginWatchRetrying && loginIntentActive && preparingEngine
+            && activePreparationKey == preparationKey { return true }
+        if let pending = pendingProtectedStart, loginIntentActive, sessions.isCurrent(pending),
+           activePreparationKey == nil || activePreparationKey == preparationKey { return true }
+        if !retry { cancelProtectedLoginRetry() }
+        activePreparationKey = preparationKey
         clearOwnLoginError()
         let allowPreparation = allowLookup && (!loginIntentActive || retry) && state == .disconnected && !networkHeld && !gatewayTrustFailed
         splitWarning = nil

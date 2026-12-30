@@ -8615,3 +8615,28 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - `network_guard::tests::r5_1_every_blocking_load_entry_point_is_registered_and_clears_old_states`（源码静态扫描硬编码全部 15 个封网装载入口防遗漏，并逐一实测装完后 `states_cleared == true` 且旧状态已清）
 - 静态门禁（`arch-guard-check.py`、`ffi-abi-check.py`、`feature-coverage-check-test.sh`）与 Rust 单元测试通过；虚拟机 `ENV-06` 复跑待集成后执行。
 - 注：本次未在 `ENV-06` 既有产物中看到当时来宾的 `pfctl -vv -s states` 快照与两包原始头部（临时抓包文件已按脱敏约定销毁），因此尚无法事后确认 macOS 27.3.1 来宾里最初是哪条系统锚点建立了该状态；若复跑仍出现非零禁止包，需在测试观察器中补充无地址/无载荷的 `pfctl -s states` 接口计数与 TCP 标志统计进一步取证。
+
+## 一百六十、单飞登录准备、转接端口释放同步与短暂冲突重试（CHAOS-01，2026-12-31）
+
+### 160.1 起因与分析
+- 签名来宾随机故障测试 `CHAOS-01`（seed=20261230，第 14 步：断开 → 关断线保护 → 重启后台服务 → 插第二块网卡 → 连接）出现：
+  - `18:49:40Z` 后台服务日志记录 `prepareRelay ok`；
+  - 同秒 App 日志记录 `login: step failed: 本机 49381 端口被其他程序占用，转接无法启动`（`relay_events` 仅 1 条 `login-start` 与 1 条 `login-preparation-failed`），随后引擎未启动、卡住直至 80 秒超时。
+- 逐项核实结论：
+  1. **该次单笔日志本身并非起两份转接**：在单次 `prepareRelay`（`Sources/App/HelperClient+Connection.swift`）里，App 先发 XPC `prepareRelay`（后台服务写 `prepareRelay ok` 返回证书），拿到证书后才调用 `relay.start()` 在 `127.0.0.1:<port>` 绑 `NWListener`，因此同秒出现 `prepareRelay ok` 与绑端口失败是同一次调用的先后两步。上一次连接的转接已在 9 秒前（`18:49:31Z` 断开与 `18:49:33Z` 后台服务重启）停掉。
+  2. **测试端口冲突机理**：来宾测试网关由宿主机绑 `127.0.0.1:0` 分配了 macOS 临时端口段（`49152–65535`）中的 `49381`；断开后第 11–13 步在来宾内跑只开代理与回环探测，内核给本机回环客户端连接分配临时源端口时落在 `49381`（已建立或 `TIME_WAIT`）。本机 macOS 实测证实：只要 `127.0.0.1:<port>` 存在回环客户端套接字（无论 `ESTABLISHED` 还是 `TIME_WAIT`，即使设 `allowLocalEndpointReuse = true`），`NWListener` 绑同端口立刻报 `POSIXErrorCode.EADDRINUSE`。
+  3. **真实用户（端口 443）同样会触发的三处产品缺陷（`v0.7.33` 同在）**：
+     - **异步关端口竞态**：`CertificateRelay.stop()` 把 `listener?.cancel()` 异步投递到旧队列，且 `NWListener.cancel()` 本身异步释放内核套接字（直到 `.cancelled` 才真正释放）；而 `prepareRelay()` 调完 `takeRelay()?.stop()` / `retiringRelay?.stop()` 后不等待即起新 `NWListener`，且遇 `EADDRINUSE` 零重试。本机实测 `NWListener` 异步 `cancel()` 后立即在同端口起新监听，20 次里失败 7 次（35%）。用户断开后立刻重连、切换服务器、运行期换证书、后台服务重启恢复等都会在 443 端口命中；`v0.7.33` 有完全相同的实现。
+     - **登录准备单飞缺口**：`startStoredConnection` 在 `prepareDirectLogin` 结束后清空 `loginPreparationForConnection`（或保护模式 `finishProtectedLogin` 后清空 `pendingProtectedStart`）进入 `continueStoredConnection`（读钥匙串 / `prepareRelay`）期间，`preparingEngine` 仍为 `true`，但并发触发的第二次 `startStoredConnection` 未被拦住，会另起一轮 `prepareRelay` 并在 443 端口上与前一份竞态。
+     - **关断线保护后不重试**：`LoginWatch` 只在开断线保护（`watchLogin("held")`）时启用；关断线保护时 `loginStepFailed` 调 `watchLogin("failed")` 为空操作，一次短暂的 `EADDRINUSE` 即永久放弃、停在未连接。
+
+### 160.2 做法
+- **单飞登录准备**（`Sources/App/HelperClient.swift`、`Sources/App/HelperClient+Connection.swift`）：记录当前登录准备键 `activePreparationKey`（服务器、用户名、断线保护开关三元组），在 `preparingEngine` 置 `false` 时自动清空。非重试的 `startStoredConnection` 遇到同目标同模式的在途准备（`preparingEngine && loginIntentActive` 或 `pendingProtectedStart != nil`）直接沿用返回，不重复起第二份准备；若用户切换断线保护/服务器/账号，或由 `retry` / `loginWatchRetrying` 发起，则正常顶掉旧准备。
+- **端口真正释放同步与 `EADDRINUSE` 有界重试**（`Sources/App/CertificateRelay+Port.swift`、`Sources/App/CertificateRelay.swift`）：
+  - 引入进程内轻量端口账本 `RelayPortBook`（仅 `NSLock`，无常驻定时器或后台线程）：`CertificateRelay.stop()` 在切到队列前**同步**登记本端口正在关闭，直到旧 `NWListener` 真正进入 `.cancelled`（或终态失败/尚未起监听）才释放并唤醒等待者（1.5 秒兜底超时防死锁）。
+  - `CertificateRelay.start()` 先等待同端口所有关闭中的旧转接释放再绑定；若仍遇 `POSIXErrorCode.EADDRINUSE`（内核回收尾延迟或短暂本机回环占用），按 `[50ms, 100ms, 150ms, 250ms, 400ms, 500ms]`（共约 1.45 秒）短暂退避重试，中途 `stop()` 立即取消并退出；重试耗尽（确属其他程序长期占端口）才报 `"本机 <port> 端口被其他程序占用，转接无法启动"`。
+
+### 160.3 验证级别
+- Swift/Rust 生产接线测试（`scripts/on-demand-test.sh`，192 条断言）：覆盖无断线保护 `prepareDirectLogin` 与 `prepareRelay` 阶段并发连接合并为一次、开启断线保护顶掉无保护准备、有断线保护 `finishProtectedLogin` 后并发合并、以及断开后立即重连正常起连（修复前失败，修复后通过）。
+- 真实 `CertificateRelay` + `NWListener` 端口生命周期测试（`scripts/relay-test.sh` `port-lifecycle`，4 组实测，登记 `OWN-30`）：连续 20 次 `stop()` 后零延迟同端口 `start()` 20/20 通过（修复前 4/20 报 `EADDRINUSE`）、150 ms 短暂外部占端口自动重试恢复（修复前必失败）、长期外部占端口准确报占用文案、`stop()` 中断重试等待并放行后续转接。
+- `cargo test app_notice`、`scripts/privileged-bundle-test.sh`、`scripts/build-local.sh` 全套静态门禁与构建验证通过；虚拟机 `CHAOS-01` 复跑待集成后执行。

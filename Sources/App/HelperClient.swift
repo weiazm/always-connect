@@ -85,8 +85,12 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var loginPreparationForConnection: UInt64?
     var loginPreparationTarget: GatewayAddress?
     var loginPreparationProfileName: String?
+    var activePreparationKey: String?
     @Published var preparingEngine = false {
-        didSet { if !preparingEngine && oldValue { scheduleDeferredHelperUpdateCheck() } }
+        didSet {
+            if !preparingEngine { activePreparationKey = nil }
+            if !preparingEngine && oldValue { scheduleDeferredHelperUpdateCheck() }
+        }
     }
     var loginIntentActive = false
     var pendingProtectedStart: UInt64? {
