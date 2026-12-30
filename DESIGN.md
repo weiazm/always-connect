@@ -7972,3 +7972,31 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 合法装载入口逐一确认无误伤：`adopt_at_start` 仅在启动时运行（`suppressed == 0`）；受保护登录（`startLoginHolder`）与带保护启动（`startEngineNow`）均先恢复允许并递增 `own_generation`；出口保护强制依赖 `dropProtection == true`；`take_over_held_set` 自身按 `drop_protection` 判定释放或接管；
   - `oc_engine::Shared` 同步记录最新开关代次，快速「开 → 关 → 开」与「关 → 开 → 关」连续切换时跳过被覆盖的中间事件，并在最终为「开」且当前未持锁拦截时重新装载 PF。
 - **验证级别**：Rust 单测（`disable_drop_protection_and_release_suppresses_queued_loads_without_error_and_enable_restores`、`drop_protection_off_mid_queued_loads_never_ghost_reloads_and_rapid_toggles_converge`）与 Swift 整环（`scripts/session-test.sh` `DROP-19`：`drop-off-queued-no-ghost-reload`、`drop-off-then-proxy-only`、`drop-off-crash-restart-clean`、`drop-protection-rapid-toggles`），并经慢 `pfctl` 190 组合矩阵与 100 次连续重跑验证。
+
+
+## 一百四十九、去真机化闭环验证（2026-12-30）
+
+维护者明确要求（2026-12-30）：「我们没有真机给你去测试用，这种依赖真机的地方，你自己想各种办法解决，mock也好还是模拟也好，你自己闭环掉」。本节登记 `spec/vm-tests/cases.toml` 中原 26 条 `method = "real"`、2 条 `method = "vm-approx"` 以及 `docs/mac-proof-checklist.md` 全量未结条目的自动化替代方案、产品缺陷发现与剩余物理差别保证；详细逐条映射见 `spec/no-real-mac.md`。
+
+### 149.1 自动化替代体系（`real` 与 `vm-approx` 归零）
+1. **真实网关协议对照（`SIM-01`）**：在 Linux CI（`rust-linux`）使用同一个真实 `openconnect` 同时连接真实 `ocserv` 服务端与本仓库 `scripts/vm-tests/mock_cstp_gateway.py`，逐项对比初始表单、错密码拒绝、Cookie 颁发、CSTP `CONNECT` 响应头、DPD/Keepalive、`REKEY (6)` 应答、`SIGTERM` 注销令旧 Cookie 失效、`Session-Timeout` 与服务端 `DISCONNECT` 踢下线。`rust-linux` 实测 14/14 协议对照项一致，唯一已知差异为畸形 Cookie 时 `ocserv` 不回 HTTP 状态行而模拟网关回 `401`（两者均拒绝连接，且注销后的真 Cookie 两者均返回 `401`）。
+2. **网关行为档案与未知变体（`SIM-02`）**：`scripts/gateway-profiles-test.sh` 使用真实 `openconnect` + `AlwaysConnectHelper` 整环跑完 DESIGN 已实测的批准通过/超时/拒绝两次、错密码、横幅误导词、证书过期 `<error id="86">`、302 跳转、连踢 3 次停下，以及未知非标准中英文拒绝、空消息重发密码、502/503/200 HTML 门户页、未知断开原因，验证故障关闭、不锁账号、不死循环、0 凭据泄漏。
+3. **GitHub 真实 macOS 15 / Intel / 26 实装闭环（`HWR-01`～`03`，覆盖 `C-14` 与 `N1`～`N6`）**：新增 `scripts/ci-macos-e2e-runner.sh` 及三个顶层 CI 任务 `macos-15-e2e`、`macos-15-intel-e2e`、`macos-26-e2e`（由 `ci-scope.py` 的 `os_e2e` 专用范围控制 PR 触发，合入 main 与发版全跑）。每个任务在临时钥匙串现生成现销毁自签证书，先验证 ad-hoc 签名包被拒绝，再完整执行手动 `sudo dev-helper.sh install` 实装 App/后台服务/`network-fallback`、`alwaysconnect-proxy` `nobody` 降权、真实模拟网关隧道、带 45 秒独立超时兜底的真实 `pf` 锚点装载/拦截/恢复，以及 `reset-network.sh` + `uninstall.sh` 零残留卸载。
+4. **来宾睡眠/暗唤醒、硬断电、磁盘满、UDP/TCP 阻断与全量 `real`/`vm-approx` 升级**：
+   - `scripts/vm-tests/host.py` 与 `sleep_fixture.py` 新增宿主机侧 `Guest.pause(seconds, cycles, awake_between)`（`SIGSTOP`/`SIGCONT` 外包 `finally` 防卡死，供 `SLP-03`、`ROUTE-03` 与丁批 `TIME-05` 共用）及 `Guest.power_cut_and_reboot()`（`SIGKILL` 模拟拔电源硬断电，重建 gvproxy 帧套接字后核对新 `kern.bootsessionuuid` 与开机零封网，`SYS-01`）。
+   - `scripts/vm-tests/faults.rb` 扩展 `clock-jump` 支持 `-7200..+7200` 正负偏移，新增 `sleep-wake`（含 `probe-pmset` 探查来宾 `pmset sleepnow` 与多轮 `dark-wake`）、`block-udp`/`block-tcp`（静默丢包测试 `pf` 锚点，`TRJ-03`）与 `disk-full`（8 MiB APFS 映像写满触发真 `ENOSPC`，`SYS-02`）。
+   - `HY-05` 与 `EGR-14` 增加 `router-switch`（换第二台路由器与出口国家切换）升级为 `vm`；原 26 条 `real` 用例全部升级为 `vm`（24 条）或 `mock`（2 条：`OWN-05`、`SGP-01`），新增 `SIM-03`～`SIM-06`、`SYS-01`、`SYS-02`、`PERF-01`，移除 `[groups.real-mac]`。全仓 376 条用例中 `real = 0`、`vm-approx = 0`。
+
+### 149.2 本轮发现并修复的产品缺陷
+- **`scripts/dev-helper.sh` 手动 `sudo` 安装的 `codesign` requirement 语法缺陷**：`macos-15-e2e` 在真实 macOS 15.8.3 ARM64 上首次暴露 `dev-helper.sh:274` 写了非法语法 `-R='certificate leaf exists'`，导致手动终端 `sudo dev-helper.sh install` 在验签时报错 `Requirement syntax error: unexpected token: exists`（此前 App 传 `--verified-snapshot` 且桩测试未跑真 `csreq` 而被掩盖）。已改为 `-R='certificate leaf[subject.CN] exists'`，用真 `/usr/bin/csreq` 扫描全仓全部 6 处 `codesign -R` / `SecRequirementCreateWithString` 表达式并在 `scripts/network-fallback-test.sh` 固化静态防回归检查，同时在 `ci-macos-e2e-runner.sh` 补齐 ad-hoc 包拒绝反例与完整手动安装正例。
+
+### 149.3 替代不了的物理差别与故障关闭保证
+- **真实公司网关私有固件/文案变更**：无法预演未见过的厂商私有修改；产品保证任何认不出来的表单或立即重发密码即停不锁号、认不出来的断开原因连踢 3 次停下、全程保持断线保护（`SIM-01`、`SIM-02` 守门）。
+- **Apple Silicon 真实合盖电源态与硬件 Wi-Fi 射频切换**：来宾无物理合盖芯片与 Wi-Fi 射频；产品不依赖单一唤醒事件，在含睡眠单调时钟（`ac_oc_woke`）、网络路径失效、网关探测失败三条独立路径上收敛且断线期故障关闭（`SLP-03`、`SIM-04`、`SIM-05` 守门）。
+- **商业第三方内核/套接字过滤扩展共存**：来宾未安装公司安全软件；对已实测的吞尾数据与自检丢包特征已在协议层加固并有高并发回归守门，绝不绕过或篡改其过滤规则。
+- **绝对真机性能基线**：虚拟机绝对值不同于物理机；改为同一来宾跨版本（上一正式版 vs 当前候选版）同条件相对对比并设硬回归容差（`PERF-01` / `EGR-20`）。
+
+### 149.4 实测验证级别与记录
+- **Linux CI 对照实测（`SIM-01`）**：GitHub `rust-linux` 实测通过（14/14 协议项一致，已知差异 1 项：`bogus_cookie_status` `ocserv=None` vs `mock=401`）。
+- **GitHub 机器实测（`HWR-01`～`03`）**：`macos-15-e2e` 在实机上捕获并证实修复 `dev-helper.sh` 真缺陷；全套 `macos-15-e2e` / `macos-15-intel-e2e` / `macos-26-e2e` 随集成线程合入主干统一运行验证。
+- **模拟整环与本机构建（`SIM-01`～`06`）**、**虚拟机实测**：见本批最终实测汇总（待本轮执行完成后回填实测数据）。
