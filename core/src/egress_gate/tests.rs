@@ -699,7 +699,8 @@ fn send_checked_handles_enqueue_failure_stale_evidence_and_missing_clock() {
     connect_and_send(&mut g, 47101, SITE, &hello(Some("protected.example"), &[], false, 0), now);
     let req_id = request_for(&g.drain(), 1);
     g.verdict(1, req_id, allow(), now);
-    let [Out::SendChecked(rid)] = g.drain().as_slice() else { panic!("expected SendChecked") };
+    let pending = g.drain();
+    let [Out::SendChecked(rid)] = pending.as_slice() else { panic!("expected SendChecked") };
     g.send_checked(*rid, now, |_| false);
     let out = g.drain();
     assert!(out.iter().any(|o| matches!(o, Out::ToHost(_))), "enqueue failure must RST flow: {out:?}");
@@ -715,7 +716,8 @@ fn send_checked_handles_enqueue_failure_stale_evidence_and_missing_clock() {
     let req1 = request_for(&g.drain(), 1);
     let issued_at = CLOCK.get().unwrap();
     g.verdict(1, req1, Verdict::Allow { evidence_at_ms: issued_at }, now);
-    let [Out::SendChecked(rid)] = g.drain().as_slice() else { panic!("expected SendChecked") };
+    let pending = g.drain();
+    let [Out::SendChecked(rid)] = pending.as_slice() else { panic!("expected SendChecked") };
     CLOCK.set(Some(issued_at + EVIDENCE_AGE_MS + 1));
     g.send_checked(*rid, now, |_| panic!("stale evidence must not send"));
     let retry_out = g.drain();
@@ -731,7 +733,8 @@ fn send_checked_handles_enqueue_failure_stale_evidence_and_missing_clock() {
     connect_and_send(&mut g, 47103, SITE, &hello(Some("protected.example"), &[], false, 0), now);
     let req = request_for(&g.drain(), 1);
     g.verdict(1, req, allow(), now);
-    let [Out::SendChecked(rid)] = g.drain().as_slice() else { panic!("expected SendChecked") };
+    let pending = g.drain();
+    let [Out::SendChecked(rid)] = pending.as_slice() else { panic!("expected SendChecked") };
     CLOCK.set(None);
     g.send_checked(*rid, now, |_| panic!("missing clock must fail closed"));
     let out = g.drain();

@@ -10,15 +10,24 @@ trap 'rm -rf "$WORK"' EXIT
 
 (cd "$ROOT/core" && cargo build --release --quiet)
 
+COMMON_SOURCES=(
+    "$ROOT/Sources/App/UpdateChecker.swift"
+    "$ROOT/Sources/App/AppQuit.swift"
+    "$ROOT/Sources/App/ListRules.swift"
+    "$ROOT/Sources/App/DirectSites.swift"
+    "$ROOT/Sources/App/ProxyRoutes.swift"
+    "$ROOT/Sources/App/KeychainStore.swift"
+    "$ROOT/Sources/App/OnDemand.swift"
+    "$ROOT/Sources/App/ProfileStore.swift"
+    "$ROOT/Sources/App/DropHistory.swift"
+    "$ROOT/Sources/App/CiscoProfiles.swift"
+    "$ROOT"/Sources/Shared/*.swift
+    "$ROOT/core/scripts/EnvIsolationTest.swift"
+    "$ROOT/core/target/release/libalwaysconnect_core.a"
+)
+
 # Production-mode build (NO -D ALWAYSCONNECT_TEST_ENV, NO --features test-stubs).
-swiftc -O -parse-as-library \
-    "$ROOT/Sources/Shared/PrivatePipe.swift" \
-    "$ROOT/Sources/Shared/TestEnvOverrides.swift" \
-    "$ROOT/Sources/App/UpdateChecker.swift" \
-    "$ROOT/Sources/App/AppQuit.swift" \
-    "$ROOT/Sources/App/ListRules.swift" \
-    "$ROOT/core/scripts/EnvIsolationTest.swift" \
-    "$ROOT/core/target/release/libalwaysconnect_core.a" \
+swiftc -O -parse-as-library "${COMMON_SOURCES[@]}" \
     -o "$WORK/prod-test" 2>&1 | awk '!/built for newer/'
 [ -x "$WORK/prod-test" ] || { echo "FAIL prod-test build"; exit 1; }
 
@@ -44,14 +53,7 @@ ALWAYSCONNECT_INSTALL_NO_OPEN="1" \
     "$WORK/prod-test"
 
 # Test-flag build: verifies 127.0.0.1 HTTP allowed only when opted in, external HTTP still refused.
-swiftc -O -D ALWAYSCONNECT_TEST_ENV -parse-as-library \
-    "$ROOT/Sources/Shared/PrivatePipe.swift" \
-    "$ROOT/Sources/Shared/TestEnvOverrides.swift" \
-    "$ROOT/Sources/App/UpdateChecker.swift" \
-    "$ROOT/Sources/App/AppQuit.swift" \
-    "$ROOT/Sources/App/ListRules.swift" \
-    "$ROOT/core/scripts/EnvIsolationTest.swift" \
-    "$ROOT/core/target/release/libalwaysconnect_core.a" \
+swiftc -O -D ALWAYSCONNECT_TEST_ENV -parse-as-library "${COMMON_SOURCES[@]}" \
     -o "$WORK/flag-test" 2>&1 | awk '!/built for newer/'
 [ -x "$WORK/flag-test" ] || { echo "FAIL flag-test build"; exit 1; }
 "$WORK/flag-test"
