@@ -54,6 +54,7 @@ mod direct_gate;
 mod hand_back;
 mod inbox;
 mod lifecycle;
+mod redact;
 mod split;
 
 // MARK: - Configuration and hooks
@@ -400,25 +401,7 @@ type Errand = dyn FnOnce(&Arc<Shared>, &mut Core) + Send;
 /// request carries; each search resumes after the mask (the key stays in the
 /// string).
 pub fn redact(line: &str) -> String {
-    let mut out = line.to_string();
-    for key in ["webvpncontext=", "webvpn="] {
-        let mut from = 0;
-        while let Some(i) = out[from..].find(key) {
-            let start = from + i + key.len();
-            let end = out[start..].find([';', ' ', '\t']).map(|e| start + e).unwrap_or(out.len());
-            out.replace_range(start..end, "***");
-            from = start + 3;
-        }
-    }
-    let mut from = 0;
-    while let Some(i) = out[from..].find("<password>") {
-        let open_end = from + i + "<password>".len();
-        let Some(j) = out[open_end..].find("</password>") else { break };
-        out.replace_range(open_end..open_end + j, "***");
-        from = open_end + 3;
-    }
-    let out = challenge::mask_request(&out);
-    crate::split_proxy::uri::redact_uris(&out)
+    redact::redact_single(line)
 }
 
 /// The CSTP CONNECT's `Cookie: webvpn=<value>`; never "<elided>".
@@ -712,6 +695,8 @@ struct Core {
     manual_flag_installed: bool,
     out_buffer: Vec<u8>,
     err_buffer: Vec<u8>,
+    out_redactor: redact::StreamRedactor,
+    err_redactor: redact::StreamRedactor,
     tail: Vec<String>,
     /// The last transport event logged, to keep a retry loop quiet (§114).
     transport_logged: Option<(String, Instant)>,
@@ -895,6 +880,8 @@ impl Engine {
                 manual_flag_installed: false,
                 out_buffer: Vec::new(),
                 err_buffer: Vec::new(),
+                out_redactor: redact::StreamRedactor::default(),
+                err_redactor: redact::StreamRedactor::default(),
                 tail: Vec::new(),
                 transport_logged: None,
                 credential_sent_at_ms: None,

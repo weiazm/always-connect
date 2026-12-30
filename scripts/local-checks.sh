@@ -29,7 +29,7 @@ PARALLEL="ffi-abi arch-guard feature-coverage test-cases vm-regression mock-cstp
 login-gateway system-roots egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
 privileged-bundle service-swap network-fallback connection-check quit settings-transport settings-recovery update-check install-script
-install-policy dns-forwarder dns-picker rust-notices app-notices"
+install-policy dns-forwarder dns-picker credential-input rust-notices app-notices"
 # In this order, alone: port 4444 (gateway), the engine and pf checks,
 # the dumped vpnc-script, ports 4463/4464 (relay), and the harnesses that
 # measure waits (process sweep, session, approval wait).
@@ -42,6 +42,7 @@ check_proxy-engine() {
     || { fail proxy-engine; tail -40 "$WORK/ac-proxy-engine.log" || true; }
 }
 check_dns-picker() { "$REPO/scripts/dns-picker-test.sh" && pass dns-picker || fail dns-picker; }
+check_credential-input() { "$REPO/scripts/credential-input-test.sh" && pass credential-input || fail credential-input; }
 check_control() { "$REPO/scripts/control-test.sh" && pass control || fail control; }
 check_ffi-abi() { python3 -I "$REPO/scripts/ffi-abi-check.py" && pass ffi-abi || fail ffi-abi; }
 check_arch-guard() {

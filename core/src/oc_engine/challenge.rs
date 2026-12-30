@@ -308,15 +308,33 @@ fn decode_entities(text: &str) -> String {
 /// `password`.
 fn sent_fields(line: &str) -> Vec<(&str, std::ops::Range<usize>)> {
     let mut fields = Vec::new();
-    let (Some(start), Some(end)) = (line.find("<auth>"), line.rfind("</auth>")) else { return fields };
+    let Some(start) = line.find("<auth>") else { return fields };
+    let end = line.rfind("</auth>").unwrap_or(line.len());
+    if end < start + "<auth>".len() {
+        return fields;
+    }
     let mut at = start + "<auth>".len();
     while let Some(open) = line.get(at..end).and_then(|rest| rest.find('<')).map(|i| at + i) {
         let Some(close) = line[open..end].find('>').map(|i| open + i) else { break };
-        let name = &line[open + 1..close];
+        let inner = &line[open + 1..close];
         let value = close + 1;
-        let Some(stop) = line[value..end].find(&format!("</{name}>")).map(|i| value + i) else { at = value; continue };
-        fields.push((name, value..stop));
-        at = stop + name.len() + "</>".len();
+        if inner.is_empty() || inner.starts_with('/') || inner.ends_with('/') {
+            at = value;
+            continue;
+        }
+        let name = inner.split_whitespace().next().unwrap_or("");
+        if name.is_empty() {
+            at = value;
+            continue;
+        }
+        if let Some(stop) = line[value..end].find(&format!("</{name}>")).map(|i| value + i) {
+            fields.push((name, value..stop));
+            at = stop + name.len() + "</>".len();
+        } else {
+            // Unclosed field inside an outgoing <auth> block: mask through end of block.
+            fields.push((name, value..end));
+            break;
+        }
     }
     fields
 }

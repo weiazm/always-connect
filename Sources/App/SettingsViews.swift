@@ -28,13 +28,31 @@ enum WizardLogic {
 
     /// Returns a user-facing Chinese error if the draft is incomplete, or nil when ready to save.
     static func validateAccount(_ draft: WizardAccountDraft) -> String? {
-        if draft.server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let server: String
+        switch CredentialInput.sanitizeSingleLine(draft.server, fieldLabel: "服务器地址") {
+        case .success(let v): server = v
+        case .failure(let msg): return msg
+        }
+        if server.isEmpty {
             return "请先添加并选择一台服务器"
         }
-        if draft.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let username: String
+        switch CredentialInput.sanitizeSingleLine(draft.username, fieldLabel: "用户名") {
+        case .success(let v): username = v
+        case .failure(let msg): return msg
+        }
+        if username.isEmpty {
             return "请填写用户名"
         }
-        if draft.password.isEmpty && !draft.hasSavedCredentials {
+        if case .failure(let msg) = CredentialInput.sanitizeSingleLine(draft.group, fieldLabel: "登录组") {
+            return msg
+        }
+        let password: String
+        switch CredentialInput.sanitizePassword(draft.password) {
+        case .success(let v): password = v
+        case .failure(let msg): return msg
+        }
+        if password.isEmpty && !draft.hasSavedCredentials {
             return "请填写密码"
         }
         return nil

@@ -7972,3 +7972,18 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 合法装载入口逐一确认无误伤：`adopt_at_start` 仅在启动时运行（`suppressed == 0`）；受保护登录（`startLoginHolder`）与带保护启动（`startEngineNow`）均先恢复允许并递增 `own_generation`；出口保护强制依赖 `dropProtection == true`；`take_over_held_set` 自身按 `drop_protection` 判定释放或接管；
   - `oc_engine::Shared` 同步记录最新开关代次，快速「开 → 关 → 开」与「关 → 开 → 关」连续切换时跳过被覆盖的中间事件，并在最终为「开」且当前未持锁拦截时重新装载 PF。
 - **验证级别**：Rust 单测（`disable_drop_protection_and_release_suppresses_queued_loads_without_error_and_enable_restores`、`drop_protection_off_mid_queued_loads_never_ghost_reloads_and_rapid_toggles_converge`）与 Swift 整环（`scripts/session-test.sh` `DROP-19`：`drop-off-queued-no-ghost-reload`、`drop-off-then-proxy-only`、`drop-off-crash-restart-clean`、`drop-protection-rapid-toggles`），并经慢 `pfctl` 190 组合矩阵与 100 次连续重跑验证。
+
+## 一百四十七、乙批边界问题根因修复（2026-12-30）
+
+### 147.1 密码换行防注入与跨行脱敏（`EDGE-05`）
+
+- **修复前各入口现状核查**：
+  1. **界面（账号设置页 `CredentialsSettingsPage`、首次向导 `SettingsViews` → `ActionConfiguration.saveCredentialsFromUI`）**：密码未校验也未裁剪，粘贴带尾换行或中间换行的字符串会原样存入钥匙串；用户名、登录组与服务器地址仅做首尾空白裁剪，中间换行/空字符仍可落盘。代理编辑器走 `split_proxy::uri` 的 `check_uri_bounds` 与 `percent_decode`，已拒绝 `\r`/`\n`/`\0`。
+  2. **命令行 CLI（`ActionConfiguration.setConfig`）**：不提供 VPN 密码/用户名写入键；`cisco.group` 与 `cisco.server` 已按 `.controlCharacters` 拒绝控制字符。
+  3. **分享导入（`config_share/schema.rs` → `ConfigShare.swift`）**：`cisco.group` 与 `cisco.selected` 仅截断长度未拦截 `\r`/`\n`/`\0`；代理链接凭据已由 `split_proxy::uri` 拦截。
+  4. **钥匙串旧数据（`HelperClient` → `oc_engine`）**：历史版本已存入钥匙串的含换行密码读取后原样写入 openconnect `stdin`（`process.rs` 对密码保持 `stdin` 打开供二次验证），换行后字节残留在管道里可能被当作二次验证码自动提交导致锁账号或错填表单；同时 `oc_engine::redact` 与 `challenge::mask_request` 仅按单行匹配 `<password>...</password>` 与 `<auth>...</auth>`，多行 XML 输出存在脱敏盲区。
+- **修复**：
+  - **保存与导入入口（`Sources/Shared/CredentialInput.swift`、`ActionConfiguration.swift`、`SettingsViews.swift`、`core/src/config_share/schema.rs`）**：密码仅按 Unicode 标量剥离末尾 `\r`/`\n`（保留前后空格，因为空格可能是密码组成部分），剩余内容含 `\r`/`\n`/`\0` 时立即拒绝并报明确中文提示；用户名、登录组、服务器地址拒绝内部换行与空字符；分享导入 `cisco.group`/`cisco.selected` 同样剥离末尾换行并跳过含内部换行或空字符的条目。
+  - **引擎侧兜底（`core/src/oc_engine/redact.rs`、`lifecycle/process.rs`、`challenge.rs`）**：拉起 `openconnect` 前校验用户名、登录组与待发送密码，发现 `\r`/`\n`/`\0` 立即以明确原因停在 `Terminal::AuthFailure`，零启动、不发送、不重试；二次验证码 `usable_answer` 继续拒绝任何控制字符与换行。
+  - **跨行脱敏（`core/src/oc_engine/redact.rs`、`challenge.rs`）**：`redact_single` 与 `mask_request` 支持跨行及未闭合 `<password>` / `<auth>` 字段尾部掩码；`Core` 为 stdout/stderr 各自维护 `StreamRedactor` 状态机，跨多行拆分的 `<password>` 与 `<auth>` 字段逐行掩码，确保 `helper.log`、内存 `tail` 与导出诊断包中均不残留任何片段。
+- **验证级别**：Rust 单元与引擎整环测试（`core/src/oc_engine/redact.rs`、`core/src/config_share/tests.rs`）及 Swift 单测（`scripts/credential-input-test.sh`），登记为 `EDGE-05`；本提交在 `v0.7.36` 打标签前先留本地，待打标签解禁后跑本地与 CI 验证。
