@@ -23,7 +23,7 @@ import Security
 /// signed with scripts/dev-signing-identity.sh's identity.
 final class HelperDaemon: NSObject, NSXPCListenerDelegate {
     private let listener: NSXPCListener
-    private let session = HelperSession()
+    let session = HelperSession()
     private let clientUID = ClientUIDPolicy()
 
     init(machServiceName: String = AlwaysConnectHelperMachService) {
@@ -1370,7 +1370,7 @@ private final class GatewayLookupLease: @unchecked Sendable {
 @_silgen_name("ac_managed_proxy_set_binary") private func ac_managed_proxy_set_binary_c32(_ path: UnsafePointer<CChar>, _ verifier: (@convention(c) (UnsafePointer<CChar>?) -> Bool)?, _ testMode: UInt32)
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 private func ac_managed_proxy_set_binary(_ path: UnsafePointer<CChar>, _ verifier: (@convention(c) (UnsafePointer<CChar>?) -> Bool)?, _ testMode: Bool) { ac_managed_proxy_set_binary_c32(path, verifier, testMode ? 1 : 0) }
-@_silgen_name("ac_managed_proxy_stop_all") private func ac_managed_proxy_stop_all()
+@_silgen_name("ac_managed_proxy_stop_all") func ac_managed_proxy_stop_all()
 @_silgen_name("ac_managed_proxy_clean_legacy") private func ac_managed_proxy_clean_legacy()
 @_silgen_name("ac_managed_proxy_probe") private func ac_managed_proxy_probe(_ server: UnsafePointer<CChar>, _ rules: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 

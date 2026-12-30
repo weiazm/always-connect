@@ -344,7 +344,7 @@ extension HelperClient {
 
     /// Detaches the current relay (and cancels one being prepared); the
     /// caller stops it once the Helper has let go of the tunnel.
-    private func takeRelay(clearTrustNotice: Bool = true) -> CertificateRelay? {
+    func takeRelay(clearTrustNotice: Bool = true) -> CertificateRelay? {
         relayGeneration += 1
         relayIncident = 0
         revalidatedRelayPin = nil
