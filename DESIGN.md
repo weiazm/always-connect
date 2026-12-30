@@ -8652,22 +8652,20 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   4. **`networkResetCancelled()` 未续接被拦住的自动重连**：若在密码框打开期间后台服务重启恢复（`restartRecoveryPending`）或登录重试被 `!resettingNetwork` 拦截，取消恢复后未刷新状态与续接重连。
 
 ### 161.2 做法
-- **CLI 恢复有界超时与防竞态收口**（`core/src/control/{mod.rs,run.rs}`、`Sources/App/{AdminScript,PrivilegedBundle,NetworkReset,ActionDispatcher,ControlStatus}.swift`）：
-  - `run(operation: recover)` 支持可选 `timeout`（1～115 秒），CLI 发送严格小于 socket 预算（`budget - 2s`，下限 1 秒）的时限并保留对旧版 App 的逐级兼容降级；UI 面板点击「恢复网络」仍传 `timeout: nil`，保留不限时的交互体验。
-  - `AdminScript.runInChild` 超时后 `SIGTERM`（1 秒兜底 `SIGKILL`）并 `waitUntilExit()` 确认 `--admin-script` 彻底退出，直接返回 `-1712` 错误结果（绝不回落 `runHere` 二次弹窗）。
-  - `NetworkReset.resolveTimeoutOutcome` 在子进程已退出后只读检查系统进程表（`uid == 0` 且含 `reset-network.sh`）与开始标记 `AC_RESET_STARTED=1`：
-    - 若管理员恰好在超时瞬间点了确认导致 root `reset-network.sh` 正在执行（或已出现开始标记），在后台队列轮询等待 root 脚本彻底退出，**期间 `resettingNetwork` 始终保持 `true`，绝不让 App 在清网期间开始重连**，随后返回 `.executedUnknown`；
-    - 若 `ps` 不可读无法判断，失败关闭按 `.executedUnknown` 处理；
-    - `.executedUnknown` 由 `HelperClient.finishNetworkResetAfterRefresh` 在保持 `resettingNetwork == true` 下重新向后台服务读回真实连接状态（`getStatus`）与防火墙持有状态（`getNetworkHeld`），应用后再清 `resettingNetwork`；
-    - 仅当子进程已退出、无开始标记且确认无 root `reset-network.sh` 运行时，才归类为未执行并调用 `networkResetCancelled()`（不改代理/出口保护设置）。
+- **CLI 授权限时、脚本执行不限时与抗断管（两层防线）**（`core/src/control/{mod.rs,run.rs}`、`Sources/App/{AdminScript,PrivilegedBundle,NetworkReset,ActionDispatcher,ControlStatus}.swift`、`scripts/reset-network.sh`）：
+  - `run(operation: recover)` 支持可选 `timeout`（1～115 秒），`alwaysconnect run` 发送严格小于 socket 预算（`budget - 2s`，下限 1 秒）的时限并保留对旧版 App 的逐级兼容降级；手动执行 `alwaysconnect recover` 未传 `timeout` 时默认 **110 秒**（留足人工输密码时间且小于 ControlServer 120 秒上限）；UI 面板点击「恢复网络」仍传 `timeout: nil`，完全不变。
+  - **第一层（到点不打断在跑脚本）**：`AdminScript.runInChild` 到点时先调用 `shouldAbortOnTimeout`（`NetworkReset.probeRootResetScript() == .notRunning`）检查系统进程表中是否存在 `uid == 0` 且含 `reset-network.sh` 或 `AC_RESET_STARTED=1` 的 root 进程；**若 root 脚本已在运行则不结束 `--admin-script` 子进程**，等它正常跑完并取回真实结果；仅在确认尚未授权时才 `SIGTERM`（1 秒兜底 `SIGKILL`）并 `waitUntilExit()` 确认退出，返回 `-1712`（绝不回落 `runHere` 二次弹窗）。
+  - **第二层（`reset-network.sh` 自身抗输出端断开）**：`scripts/reset-network.sh` 注册 `trap on_broken_pipe PIPE`（首次 `SIGPIPE` 时 `exec >/dev/null 2>&1`）并用 `safe_echo` 包裹 `say()` 与全部顶层状态输出（写失败立即重定向 `/dev/null`）：既避免 `SIG_DFL` 下进程被 `SIGPIPE` 中途杀死，也避免 macOS bash 3.2 在继承 `SIG_IGN` 时把未冲出的 `EPIPE` 缓冲区泄进后续 `$(...)` 命令替换；同时保持 `PIPE` 为捕获处理器（非 `SIG_IGN`），使 `exec` 出的子命令内部管道仍按 `SIG_DFL` 工作。
+  - **极端竞态与超长收尾保锁**：若在极窄窗口内子进程已退但 root 脚本刚启动，`NetworkReset.resolveTimeoutOutcome` 按 `reset-network.sh` 各段命令最坏上限核算的 `maxRootScriptWait = 180` 秒（`CMD_TIMEOUT=4` / 5 秒单命令上限：停进程 ~17 s + 清 PF ~35 s + 恢复路由 ~45 s + 清 DNS ~30 s + 复核/重登记 ~51 s + 校验 ~13 s）等待其退出；若超过 180 秒仍未退出，返回 `.stillRunning`：**保持 `resettingNetwork == true` 不放开重连**，先答复调用方 `busy`，并在后台通过带 250 ms 容差的 `NetworkReset.watchUntilRootScriptExits` 持续监测，直至 root 脚本真正退出才执行 `finishNetworkResetAfterRefresh` 重新读回后台服务真实状态（`getStatus`）与防火墙持有状态（`getNetworkHeld`），应用后再清 `resettingNetwork`。若 `ps` 不可读分不清，失败关闭按 `.executedUnknown` 经 `finishNetworkResetAfterRefresh` 核实真实状态后清锁。
 - **等待态暴露与启动前置拦截**（`NetworkReset.swift`、`HelperInstaller.swift`、`ControlStatus.swift`、`ActionConfiguration.swift`）：
   - `NetworkReset.run` 与 `HelperInstaller.forceRecover` 全程包裹 `ControlPrompt.begin("admin")`，`ControlStatus.snapshot()` 在 `manager.resettingNetwork == true` 时保证 `waiting` 上报 `"admin"`。
   - `ActionConfiguration.exportSnapshot` 与 `ControlStatus.runFallback("arm")` 在 `resettingNetwork == true` 时立即拒绝（`busy`：`"正在恢复网络，请等待恢复完成或取消系统密码框后再运行。"`），在修改任何设置之前中止。
-- **取消恢复后续接被拦住的重连**（`NetworkReset.swift`、`HelperClient+ServiceAdmin.swift`）：
-  - `networkResetCancelled()` 清 `resettingNetwork` 后刷新真实状态与防火墙状态，并通过 `NetworkReset.cancelResumeAction` 续接原本被拦住的后台服务重启恢复或自动登录重试。
+- **取消恢复后续接被拦住的重连（排除密码错误）**（`NetworkReset.swift`、`HelperClient+ServiceAdmin.swift`、`HelperClient.swift`）：
+  - `terminalReasonCode == 7`（密码被拒）时同步清 `loginIntentActive = false`；`networkResetCancelled()` 传入 `authRefused: authRefused || terminalReasonCode == 7` 给 `NetworkReset.cancelResumeAction`，确保密码错误停下的登录绝不会被误重连，而正常被拦住的后台服务重启恢复或登录重试得以续接。
 
 ### 161.3 验证级别
-- Rust 单元测试（`cargo test control::tests::run_recover_accepts_bounded_timeout`、`control::run::tests::recovery_wire_`、`run_refuses_before_mutating_when_network_reset_is_in_progress`、`unanswered_recover_timeout_clears_state_so_next_run_rolls_back_cleanly`）：覆盖协议参数校验、超时传递与旧版降级、恢复中前置拒绝零修改、以及连续两次 `run`（首跑超时清态 → 次跑正常回滚）闭环（修复前失败，修复后通过）。
-- Swift 可执行单测与接线检查（`scripts/helper-installer-test.sh`）：真实子进程验证 `AdminScript.runInChild` 超时杀进程且不回落 `runHere`；表驱动验证 `resolveTimeoutOutcome` 在 root `reset-network.sh` 仍在运行时阻塞等待至退出绝不提前放开重连、`ps` 不可读失败关闭、`ControlPrompt(admin)` 成对包裹与清理、以及 `cancelResumeAction` 续接被拦住的重启恢复与自动重连（修复前失败，修复后通过）。
-- 完整本地构建、门禁（`arch-guard`、`ffi-abi`、`feature-coverage`、`action-bypass`）与 `admin-parent-test.sh` 通过；虚拟机 `EGR-11` 回归待集成后执行。
+- Rust 单元测试（`cargo test control::`，74 条全通过）：覆盖协议参数校验、超时传递与旧版降级、恢复中前置拒绝零修改、以及连续两次 `run`（首跑超时清态 → 次跑正常回滚）闭环（修复前失败，修复后通过）。
+- 沙盒故障注入与断管实测（`scripts/emergency-fault-test.sh` 全套 + `check_broken_pipe_mid_recovery`）：在 `SIG_DFL` 与继承 `SIG_IGN` 下于 `reset-network.sh` 首行输出后立即关闭读端，核实 PF 清空、默认路由恢复、隧道/代理 DNS 清除、`guard.json` 删除全部完成（去掉断管修复前 `SIG_DFL` 必以 `rc=-13` 中途退出且网络保持封锁）。
+- Swift 可执行单测（`scripts/helper-installer-test.sh`）：真实子进程验证 `AdminScript.runInChild` 超时杀未授权子进程且**不杀**已在跑的 root 脚本（返回真实输出）；表驱动验证 `cliTimeout`（CLI 默认 110 s、UI 为 `nil`）、`resolveTimeoutOutcome` 超过 `maxWait` 返回 `.stillRunning` 保持锁死、`watchUntilRootScriptExits` 后台等待退出、`ps` 不可读失败关闭、`ControlPrompt(admin)` 成对清理，以及 `cancelResumeAction` 在 `authRefused == true` 时绝不重连（修复前失败，修复后通过）。（另含若干源码接线静态断言，仅作防退化门禁，不计入行为实测。）
+- `scripts/uninstall-test.sh`、`scripts/admin-parent-test.sh --adhoc-only`、`scripts/privileged-bundle-test.sh`、完整构建（`build-local.sh`）、全套门禁与 `scan.py` 通过；虚拟机 `EGR-11` 回归待集成后执行。
 

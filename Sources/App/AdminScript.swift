@@ -22,17 +22,23 @@ enum AdminScript {
     static var isChild: Bool { CommandLine.arguments.contains(flag) }
 
     /// Runs `source`; `completion` on the main queue. When `timeout` is set
-    /// (CLI-triggered recovery, §161), an unanswered authorization child is
-    /// terminated and waited to exit so `resettingNetwork` never leaks; UI
-    /// manual recovery passes `nil` and keeps the unlimited human prompt.
-    static func run(_ source: String, timeout: TimeInterval? = nil, completion: @escaping (Result) -> Void) {
+    /// (CLI-triggered recovery, §161), the timer bounds waiting for human
+    /// authorization only: if `shouldAbortOnTimeout()` returns `false` (root
+    /// script is already executing), the child is left to finish and return its
+    /// real result. UI manual recovery passes `nil` (unlimited human prompt).
+    static func run(_ source: String, timeout: TimeInterval? = nil,
+                    shouldAbortOnTimeout: (() -> Bool)? = nil,
+                    completion: @escaping (Result) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = runInChild(source, timeout: timeout) ?? runHere(source)
+            let result = runInChild(source, timeout: timeout,
+                                    shouldAbortOnTimeout: shouldAbortOnTimeout ?? { true })
+                ?? runHere(source)
             DispatchQueue.main.async { completion(result) }
         }
     }
 
     static func runInChild(_ source: String, timeout: TimeInterval? = nil,
+                           shouldAbortOnTimeout: @escaping () -> Bool = { true },
                            executable: URL? = Bundle.main.executableURL,
                            arguments: [String] = [flag]) -> Result? {
         guard let executable else { return nil }
@@ -57,6 +63,7 @@ enum AdminScript {
             let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
             watchdog.schedule(deadline: .now() + timeout, leeway: .milliseconds(50))
             watchdog.setEventHandler {
+                guard shouldAbortOnTimeout() else { return }
                 lock.lock()
                 let alreadyDone = finished
                 if !alreadyDone { timedOut = true }

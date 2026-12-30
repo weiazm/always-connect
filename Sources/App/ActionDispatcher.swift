@@ -238,10 +238,9 @@ enum ActionDispatcher {
             client.prepareForNetworkReset()
             let cleanupOnly = args["cleanup_only"] as? Bool == true
             // UI panel "恢复网络" keeps unlimited time for human password entry;
-            // CLI calls (including `alwaysconnect run` fallback) stay bounded (§161).
-            let cliTimeout: TimeInterval? = source == .cli
-                ? TimeInterval(min(max((args["timeout"] as? Int) ?? 60, 1), 115))
-                : nil
+            // CLI calls stay bounded (110 s default for manual `recover`, or
+            // `run`'s remaining budget, §161).
+            let cliTimeout = NetworkReset.cliTimeout(requested: args["timeout"] as? Int, isCLI: source == .cli)
             NetworkReset.run(cleanupOnly: cleanupOnly, timeout: cliTimeout) { outcome in
                 switch outcome {
                 case .restored(let text):
@@ -265,6 +264,15 @@ enum ActionDispatcher {
                         notifyPreferencesChanged()
                         Observability.record(.restoreFailed, source == .cli ? .cli : .panel)
                         finish(.failure("failed", text))
+                    }
+                case .stillRunning(let text):
+                    // Keep resettingNetwork == true until the root script actually exits (§161).
+                    finish(.failure("busy", text))
+                    NetworkReset.watchUntilRootScriptExits {
+                        client.finishNetworkResetAfterRefresh(persistDisabled: true) {
+                            notifyPreferencesChanged()
+                            Observability.record(.restoreFailed, source == .cli ? .cli : .panel)
+                        }
                     }
                 case .cancelled:
                     client.networkResetCancelled()
@@ -300,6 +308,13 @@ enum ActionDispatcher {
                     client.finishNetworkResetAfterRefresh(persistDisabled: true) {
                         Observability.record(.restoreFailed, .panel)
                         finish(.failure("failed", text))
+                    }
+                case .stillRunning(let text):
+                    finish(.failure("busy", text))
+                    NetworkReset.watchUntilRootScriptExits {
+                        client.finishNetworkResetAfterRefresh(persistDisabled: true) {
+                            Observability.record(.restoreFailed, .panel)
+                        }
                     }
                 }
             }

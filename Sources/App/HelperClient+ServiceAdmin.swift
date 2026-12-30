@@ -244,6 +244,7 @@ extension HelperClient {
             protectedLoginRetryPending: protectedLoginRetry.pending,
             endingApp: endingApp,
             gatewayTrustFailed: gatewayTrustFailed,
+            authRefused: authRefused || terminalReasonCode == 7,
             onDemandPermits: onDemand.permitsConnection()
         )
         switch resume {

@@ -116,13 +116,14 @@ assert '"timeout"' in fallback_body, "runFallback recover must forward optional 
 
 assert 'ControlPrompt.begin("admin")' in net_reset, "NetworkReset.run must mark ControlPrompt(admin)"
 assert 'ControlPrompt.begin("admin")' in force_body, "HelperInstaller.forceRecover must mark ControlPrompt(admin)"
-assert "timeout: cliTimeout" in recover_case, "ActionDispatcher recover must pass bounded timeout for CLI"
-assert "source == .cli" in recover_case and ": nil" in recover_case, "UI manual recover must remain unlimited (timeout: nil)"
+assert "NetworkReset.cliTimeout(" in recover_case, "ActionDispatcher recover must resolve timeout via NetworkReset.cliTimeout"
 assert "finishNetworkResetAfterRefresh(" in recover_case, "ambiguous timeout must refresh real state before clearing resettingNetwork"
+assert "case .stillRunning(" in recover_case and "watchUntilRootScriptExits" in recover_case, "still-running root script must stay locked and watch in background"
 
 svc_admin = (app / "HelperClient+ServiceAdmin.swift").read_text()
 cancel_body = svc_admin.split("func networkResetCancelled()", 1)[1].split("func finishNetworkResetAfterRefresh", 1)[0]
 assert "NetworkReset.cancelResumeAction(" in cancel_body, "networkResetCancelled must resume blocked auto-reconnect"
+assert "authRefused: authRefused || terminalReasonCode == 7" in cancel_body, "networkResetCancelled must pass authRefused guard"
 assert "refreshStatus()" in cancel_body and "refreshHeld()" in cancel_body
 refresh_body = svc_admin.split("func finishNetworkResetAfterRefresh(", 1)[1].split("func networkResetFinished(", 1)[0]
 assert "proxy.getStatus" in refresh_body and "proxy.getNetworkHeld" in refresh_body
@@ -464,10 +465,13 @@ enum ControlPrompt {
 enum PrivilegedBundle {
     static let unsignedMessage = "unsigned"
     static var lastTimeout: TimeInterval?
+    static var hasAbortGuard = false
     static func runRecover(arguments: [String], prompt: String, preferInstalled: Bool = true,
                            timeout: TimeInterval? = nil,
+                           shouldAbortOnTimeout: (() -> Bool)? = nil,
                            completion: @escaping (AdminScript.Result) -> Void) {
         lastTimeout = timeout
+        hasAbortGuard = shouldAbortOnTimeout != nil
         completion(.init(output: "", errorNumber: -1712, errorMessage: "等管理员授权超时，已取消本次恢复网络。"))
     }
 }
@@ -530,8 +534,17 @@ struct NetworkResetClassifyTest {
         }
         expect(ControlPrompt.maxAdminDepth == 1, "NetworkReset.run must enter ControlPrompt(admin)")
         expect(PrivilegedBundle.lastTimeout == 12, "NetworkReset.run must forward timeout")
+        expect(PrivilegedBundle.hasAbortGuard, "NetworkReset.run must supply shouldAbortOnTimeout guard")
         expect(gotOutcome == .failed("等管理员授权超时，已取消本次恢复网络。", executed: false),
                "NetworkReset.run must classify unanswered timeout without root script as not executed")
+
+        // 9b. CLI timeout policy: manual `alwaysconnect recover` defaults to 110s; explicit
+        //     timeout clamped 1..115s; UI panel recovery stays unlimited (nil).
+        expect(NetworkReset.cliTimeout(requested: nil, isCLI: true) == 110, "manual CLI recover must default to 110s")
+        expect(NetworkReset.cliTimeout(requested: 14, isCLI: true) == 14, "CLI recover must respect requested timeout")
+        expect(NetworkReset.cliTimeout(requested: 200, isCLI: true) == 115, "CLI recover timeout must clamp at 115s")
+        expect(NetworkReset.cliTimeout(requested: nil, isCLI: false) == nil, "UI panel recover must have no timeout")
+        expect(NetworkReset.maxRootScriptWait >= 180, "maxRootScriptWait must cover reset-network.sh worst-case command ceilings")
 
         // 10. Ambiguous timeout where admin clicked OK right at deadline: root
         //     reset-network.sh is running -> MUST wait until it exits before returning
@@ -558,6 +571,32 @@ struct NetworkResetClassifyTest {
         expect(activeRootOutcome == .executedUnknown("恢复网络超时，但恢复脚本已启动；已等待收尾并重新核对网络状态。", observedRootScript: true),
                "active root script on timeout must resolve to executedUnknown(observedRootScript: true)")
 
+        // 10b. If root script STILL has not exited after maxWait -> MUST return .stillRunning
+        //      so resettingNetwork stays true (never release reconnect while script cleans network),
+        //      and watchUntilRootScriptExits waits in background until probe stops returning .running.
+        let stillRunningOutcome = NetworkReset.resolveTimeoutOutcome(
+            .init(output: "", errorNumber: -1712, errorMessage: "等管理员授权超时，已取消本次恢复网络。"),
+            probe: { .running },
+            maxWait: 0.03,
+            pollInterval: 0.01,
+            sleep: { _ in }
+        )
+        if case .stillRunning = stillRunningOutcome {} else {
+            fatalError("script still running past maxWait must return .stillRunning, got \(stillRunningOutcome)")
+        }
+        var watchPolls = 0
+        let watchDone = DispatchSemaphore(value: 0)
+        NetworkReset.watchUntilRootScriptExits(
+            probe: { watchPolls += 1; return watchPolls < 3 ? .running : .notRunning },
+            pollInterval: 0.02,
+            onExited: { watchDone.signal() }
+        )
+        let watchDeadline = Date().addingTimeInterval(3)
+        while watchDone.wait(timeout: .now()) != .success && Date() < watchDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        expect(watchPolls == 3, "background watcher must wait until root script exits (got \(watchPolls))")
+
         // 11. Process inspection unavailable (.unknown) -> fail closed as executedUnknown.
         let unknownProbe = NetworkReset.resolveTimeoutOutcome(
             .init(output: "", errorNumber: -1712, errorMessage: "等管理员授权超时，已取消本次恢复网络。"),
@@ -578,30 +617,39 @@ struct NetworkResetClassifyTest {
         expect(markerPolls == 2 && markerTimeout == .executedUnknown("恢复网络超时，但恢复脚本已启动；已等待收尾并重新核对网络状态。", observedRootScript: true),
                "marker-present timeout must wait for root exit and return executedUnknown")
 
-        // 13. ps parser recognizes root-owned reset-network.sh and ignores non-root processes.
+        // 13. ps parser recognizes root-owned reset-network.sh or RootBootstrap marker and ignores non-root processes.
         expect(NetworkReset.parseRootResetScriptProbe("  501 /bin/bash /tmp/reset-network.sh\n    0 /sbin/launchd\n") == .notRunning,
                "non-root reset-network.sh must not count as root reset script")
         expect(NetworkReset.parseRootResetScriptProbe("    0 /bin/bash /Library/Application Support/AlwaysConnect/network-fallback/reset-network.sh --from-app\n") == .running,
                "root-owned reset-network.sh must be detected as running")
+        expect(NetworkReset.parseRootResetScriptProbe("    0 /bin/bash -c ... AC_RESET_STARTED=1 ...\n") == .running,
+               "root-owned RootBootstrap recoverScript must be detected before exec")
 
-        // 14. networkResetCancelled() resumes blocked auto-reconnect and restart recovery (§161).
+        // 14. networkResetCancelled() resumes blocked auto-reconnect and restart recovery,
+        //     but NEVER retries when stopped due to wrong password (authRefused == true).
         expect(NetworkReset.cancelResumeAction(
             restartRecoveryPending: true, helperAvailable: false, awaitingRestartRecovery: true,
             isDisconnected: true, isWaitingForNetwork: false, loginIntentActive: true,
             preparingEngine: false, pendingProtectedStart: false, protectedLoginRetryPending: false,
-            endingApp: false, gatewayTrustFailed: false, onDemandPermits: true
+            endingApp: false, gatewayTrustFailed: false, authRefused: false, onDemandPermits: true
         ) == .scheduleRestartRecovery(wasActive: true), "blocked restart recovery must resume")
         expect(NetworkReset.cancelResumeAction(
             restartRecoveryPending: false, helperAvailable: true, awaitingRestartRecovery: false,
             isDisconnected: true, isWaitingForNetwork: false, loginIntentActive: true,
             preparingEngine: false, pendingProtectedStart: false, protectedLoginRetryPending: false,
-            endingApp: false, gatewayTrustFailed: false, onDemandPermits: true
+            endingApp: false, gatewayTrustFailed: false, authRefused: false, onDemandPermits: true
         ) == .resumeLogin, "blocked login auto-reconnect must resume after cancel")
+        expect(NetworkReset.cancelResumeAction(
+            restartRecoveryPending: false, helperAvailable: true, awaitingRestartRecovery: false,
+            isDisconnected: true, isWaitingForNetwork: false, loginIntentActive: true,
+            preparingEngine: false, pendingProtectedStart: false, protectedLoginRetryPending: false,
+            endingApp: false, gatewayTrustFailed: false, authRefused: true, onDemandPermits: true
+        ) == .none, "wrong-password authRefused must NEVER retry login after cancelling password prompt")
         expect(NetworkReset.cancelResumeAction(
             restartRecoveryPending: false, helperAvailable: true, awaitingRestartRecovery: false,
             isDisconnected: true, isWaitingForNetwork: false, loginIntentActive: false,
             preparingEngine: false, pendingProtectedStart: false, protectedLoginRetryPending: false,
-            endingApp: false, gatewayTrustFailed: false, onDemandPermits: true
+            endingApp: false, gatewayTrustFailed: false, authRefused: false, onDemandPermits: true
         ) == .none, "disconnected user-stopped session must stay disconnected after cancel")
 
         print("PASS NetworkReset classify, timeout root-wait, probe parser, and cancel resume (§161)")
@@ -651,7 +699,22 @@ struct AdminScriptTimeoutTest {
         guard elapsed < 3.0 else {
             fatalError("timed out child took too long to terminate: \(elapsed)s")
         }
-        // 2. Normal fast child succeeds and parses JSON cleanly.
+        // 2. When authorization has already succeeded (shouldAbortOnTimeout returns false
+        //    because root script is running), timeout MUST NOT kill the child; it must
+        //    wait for the child to finish and return the real output (§161).
+        var abortChecked = false
+        let running = AdminScript.runInChild(
+            "ignored",
+            timeout: 0.25,
+            shouldAbortOnTimeout: { abortChecked = true; return false },
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "sleep 0.6; printf '{\"output\":\"AC_RESET_STARTED=1\\\\n== 网络已恢复\"}'"]
+        )
+        guard abortChecked, running?.errorNumber == nil,
+              running?.output.contains("== 网络已恢复") == true else {
+            fatalError("active root script must not be killed at auth timeout, got \(String(describing: running))")
+        }
+        // 3. Normal fast child succeeds and parses JSON cleanly.
         let fast = AdminScript.runInChild(
             "ignored",
             timeout: 5.0,
@@ -661,7 +724,7 @@ struct AdminScriptTimeoutTest {
         guard fast?.output == "ok", fast?.errorNumber == nil else {
             fatalError("fast child should succeed, got \(String(describing: fast))")
         }
-        print("PASS AdminScript timeout terminates hung child without runHere fallback (§161)")
+        print("PASS AdminScript timeout terminates hung child and spares running root script (§161)")
     }
 }
 SWIFT

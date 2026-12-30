@@ -52,11 +52,12 @@ enum PrivilegedBundle {
 
     static func runRecover(arguments: [String], prompt: String, preferInstalled: Bool = true,
                            timeout: TimeInterval? = nil,
+                           shouldAbortOnTimeout: (() -> Bool)? = nil,
                            completion: @escaping (AdminScript.Result) -> Void) {
         guard let source = recoverSource(arguments: arguments, prompt: prompt, preferInstalled: preferInstalled) else {
             completion(AdminScript.Result(output: "", errorNumber: 1, errorMessage: unsignedMessage))
             return
         }
-        AdminScript.run(source, timeout: timeout, completion: completion)
+        AdminScript.run(source, timeout: timeout, shouldAbortOnTimeout: shouldAbortOnTimeout, completion: completion)
     }
 }

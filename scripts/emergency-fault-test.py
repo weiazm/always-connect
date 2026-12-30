@@ -405,6 +405,68 @@ def check_disk_full_and_surviving_daemon(work: Path) -> list[tuple[bool, str]]:
     return results
 
 
+def check_broken_pipe_mid_recovery(work: Path) -> list[tuple[bool, str]]:
+    """Verify reset-network.sh finishes PF, route, and DNS cleanup even if its
+    stdout/stderr pipe reader closes mid-run (e.g. App crash/quit or timeout, §161).
+    Tested under both SIG_DFL and inherited SIG_IGN so bash stdio buffering cannot
+    abort the script or corrupt command substitutions."""
+    import signal
+
+    results: list[tuple[bool, str]] = []
+    for variant in ("reset-network-desktop", "reset-network"):
+        for inherited_ign in (False, True):
+            tag = f"{variant}-{'ign' if inherited_ign else 'dfl'}"
+            sb = _install_emergency_sandbox(work / f"epipe_{tag}")
+            env = dict(os.environ)
+            env["PATH"] = f"{sb['stub_root']}:{env.get('PATH', '/usr/bin:/bin')}"
+            env["ALWAYSCONNECT_TEST_ROOT"] = str(sb["stub_root"])
+            env["ALWAYSCONNECT_RESET_CMD_TIMEOUT"] = "2"
+            cmd = ["/bin/bash", str(sb["scripts_dir"] / "reset-network.sh")]
+            if variant == "reset-network":
+                cmd.extend(["--from-app", "--cleanup-only"])
+
+            def _preexec(ign: bool = inherited_ign) -> None:
+                signal.signal(signal.SIGPIPE, signal.SIG_IGN if ign else signal.SIG_DFL)
+
+            t0 = time.monotonic()
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+                preexec_fn=_preexec,
+            )
+            assert proc.stdout is not None
+            first_line = proc.stdout.readline()
+            # Close reader immediately after first output line while script is running.
+            proc.stdout.close()
+            try:
+                rc = proc.wait(timeout=18.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+                results.append((False, f"HANG (>18s) in broken-pipe {tag}"))
+                continue
+            elapsed = time.monotonic() - t0
+            ok_rec, errs = _check_post_recovery(variant, sb, None, None)
+            scutil_state = json.loads((sb["stub_root"] / "fake-scutil.json").read_text(encoding="utf-8"))
+            dns_keys = scutil_state.get("keys", {})
+            dns_clean = (
+                "State:/Network/Service/utun99/DNS" not in dns_keys
+                and "State:/Network/Service/AlwaysConnect-Proxy/DNS" not in dns_keys
+            )
+            guard_gone = not (sb["support"] / "guard.json").exists()
+            if rc != -signal.SIGPIPE and ok_rec and dns_clean and guard_gone:
+                results.append((True, f"PASS broken-pipe {tag} ({elapsed:.1f}s, rc={rc}): PF/route/DNS all cleaned"))
+            else:
+                results.append((
+                    False,
+                    f"FAIL broken-pipe {tag} (rc={rc}, first={first_line!r}, ok={ok_rec}, errs={errs}, "
+                    f"dns_clean={dns_clean}, guard_gone={guard_gone}, remaining_dns={list(dns_keys)})",
+                ))
+    return results
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--record-only", action="store_true")
@@ -456,6 +518,13 @@ def main() -> int:
                     print(f"FAIL: {msg}", flush=True)
         if args.script is None or args.script.startswith("reset-network"):
             for ok, msg in check_disk_full_and_surviving_daemon(work):
+                if ok:
+                    passed += 1
+                    print(msg, flush=True)
+                else:
+                    failed += 1
+                    print(f"FAIL: {msg}", flush=True)
+            for ok, msg in check_broken_pipe_mid_recovery(work):
                 if ok:
                     passed += 1
                     print(msg, flush=True)

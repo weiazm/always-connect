@@ -30,6 +30,18 @@
 #   reset-network.sh --keep-unloaded         leave the background service unloaded
 #                                            afterwards (the uninstaller, DESIGN.md §31)
 set -u
+# Keep cleaning up if the stdout/stderr pipe reader disappears (e.g. App crash,
+# quit, or authorization timeout). Redirecting both descriptors to /dev/null on
+# the first broken pipe also prevents macOS bash 3.2 from flushing stale EPIPE
+# stdout buffers into later $(...) substitutions, while keeping PIPE as a caught
+# handler so exec'd child pipelines still inherit SIG_DFL (§161).
+on_broken_pipe() {
+    exec >/dev/null 2>&1
+}
+trap on_broken_pipe PIPE
+safe_echo() {
+    echo "$*" || exec >/dev/null 2>&1
+}
 DRY=0
 FROM_APP=0
 CLEANUP_ONLY=0
@@ -54,7 +66,7 @@ SUPPORT="/Library/Application Support/AlwaysConnect"
 ANCHOR=com.apple/300.AlwaysConnect
 # Proxied sites (DESIGN.md §69): their own anchor, route journal and pf reference.
 PROXY_ANCHOR=com.apple/301.AlwaysConnectProxy
-say() { echo "• $*"; }
+say() { safe_echo "• $*"; }
 # Per-command wall-clock ceiling (seconds), implemented with shell built-ins
 # only (no perl/python). Root never reads an untrusted timeout env var;
 # non-root tests only accept plain digits 1..30 (never raw arithmetic expansion).
@@ -638,7 +650,7 @@ web() {
 }
 webok() { case "$(web)" in 200|301|302) return 0;; *) return 1;; esac; }
 
-echo "== AlwaysConnect 恢复网络 $( [ $DRY = 1 ] && echo '(dry-run)')"
+safe_echo "== AlwaysConnect 恢复网络 $( [ $DRY = 1 ] && echo '(dry-run)')"
 
 # Match the classic and bundled daemon forms. The independent deadline worker
 # uses a different subcommand and may be waiting for this very script.
@@ -1086,18 +1098,19 @@ fi
 reload_background_service || true
 
 # 6 verify
+declare -F safe_echo >/dev/null 2>&1 || safe_echo() { echo "$*" || exec >/dev/null 2>&1; }
 [ -n "${FAILED_STEPS:-}" ] && say "以下步骤未能完成或已超时：$FAILED_STEPS"
-[ $DRY = 1 ] && { echo "== dry-run done, nothing changed"; exit 0; }
+[ $DRY = 1 ] && { safe_echo "== dry-run done, nothing changed"; exit 0; }
 if [ "$CLEANUP_ONLY" = 1 ]; then
     if [ "$PROCESSES_CONFIRMED" = 1 ] && [ "${ANCHOR_CONFIRMED:-0}" = 1 ] &&
        [ "${ROUTE_PENDING:-0}${SCOPED_PENDING:-0}${DIRECT_PENDING:-0}${PROXY_PENDING:-0}" = 0000 ]; then
-        echo "== AlwaysConnect 网络状态已清理，正在核对网页连通性。"
+        safe_echo "== AlwaysConnect 网络状态已清理，正在核对网页连通性。"
         exit 0
     fi
     if [ "$PROCESSES_CONFIRMED" = 0 ] && [ "${UNLOADED:-0}" = 1 ] && [ "${KEEP_UNLOADED:-0}" = 0 ]; then
-        echo "== 未能确认 AlwaysConnect 网络状态已清理：残留的后台服务未能停止，后台服务暂未重新登记，请重启电脑（本程序开机时不会封网）。"
+        safe_echo "== 未能确认 AlwaysConnect 网络状态已清理：残留的后台服务未能停止，后台服务暂未重新登记，请重启电脑（本程序开机时不会封网）。"
     else
-        echo "== 未能确认 AlwaysConnect 网络状态已清理。"
+        safe_echo "== 未能确认 AlwaysConnect 网络状态已清理。"
     fi
     exit 1
 fi
@@ -1106,9 +1119,9 @@ if webok; then
     if [ "$FROM_APP" = 0 ] && ! processes_absent app_pids; then PROCESSES_CONFIRMED=0; fi
     if [ "$PROCESSES_CONFIRMED" = 0 ]; then
         if [ "${UNLOADED:-0}" = 1 ] && [ "${KEEP_UNLOADED:-0}" = 0 ]; then
-            echo "== 网页可以打开，但没能确认 AlwaysConnect 已停止，后台服务暂未重新登记。请重启电脑，重启后后台服务会恢复正常（本程序开机时不会封网）。"
+            safe_echo "== 网页可以打开，但没能确认 AlwaysConnect 已停止，后台服务暂未重新登记。请重启电脑，重启后后台服务会恢复正常（本程序开机时不会封网）。"
         else
-            echo "== 网页可以打开，但没能确认 AlwaysConnect 已停止。若再次断网，请重试恢复网络或重启电脑。"
+            safe_echo "== 网页可以打开，但没能确认 AlwaysConnect 已停止。若再次断网，请重试恢复网络或重启电脑。"
         fi
         exit 1
     fi
@@ -1116,7 +1129,7 @@ if webok; then
     # does not prove our rules are gone (they may bite after a network change).
     if [ "${ANCHOR_CONFIRMED:-0}" = 1 ]; then
         if [ "${ROUTE_PENDING:-0}${SCOPED_PENDING:-0}${DIRECT_PENDING:-0}${PROXY_PENDING:-0}" != 0000 ]; then
-            echo "== 网页可以打开，但仍有路由未确认清除，已保留台账供重试。"
+            safe_echo "== 网页可以打开，但仍有路由未确认清除，已保留台账供重试。"
             exit 1
         fi
         def_now=""
@@ -1125,27 +1138,27 @@ if webok; then
         else
             def_now=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
         fi
-        echo "== 网络已恢复：默认路由 ${def_now}，网页可以打开。"
+        safe_echo "== 网络已恢复：默认路由 ${def_now}，网页可以打开。"
         exit 0
     fi
-    echo "== 网页可以打开，但没能确认 AlwaysConnect 的防火墙规则已清除：之后若断网，请重启电脑（本程序开机时不会封网）。"
+    safe_echo "== 网页可以打开，但没能确认 AlwaysConnect 的防火墙规则已清除：之后若断网，请重启电脑（本程序开机时不会封网）。"
     exit 1
 fi
 # Shared PF stays on (§55.7); give the user a next step instead.
 if [ "${ANCHOR_CONFIRMED:-0}" = 1 ]; then
-    echo "== AlwaysConnect 的设置已清除，但网页仍打不开：请检查 Wi-Fi 或网线；仍不行就重启电脑（本程序开机时不会封网）。"
+    safe_echo "== AlwaysConnect 的设置已清除，但网页仍打不开：请检查 Wi-Fi 或网线；仍不行就重启电脑（本程序开机时不会封网）。"
 else
-    echo "== 没能确认 AlwaysConnect 的防火墙规则已清除，网页仍打不开：请重启电脑（本程序开机时不会封网）。"
+    safe_echo "== 没能确认 AlwaysConnect 的防火墙规则已清除，网页仍打不开：请重启电脑（本程序开机时不会封网）。"
 fi
 if [ "$PROCESSES_CONFIRMED" = 0 ] && [ "${UNLOADED:-0}" = 1 ] && [ "${KEEP_UNLOADED:-0}" = 0 ]; then
-    echo "   残留的后台服务或 App 未能停止，后台服务暂未重新登记；请重启电脑，重启后后台服务会恢复正常。"
+    safe_echo "   残留的后台服务或 App 未能停止，后台服务暂未重新登记；请重启电脑，重启后后台服务会恢复正常。"
 fi
-echo "   系统和其他 VPN 的过滤规则保持不变。"
+safe_echo "   系统和其他 VPN 的过滤规则保持不变。"
 def_now=""
 if declare -F capture_bounded >/dev/null 2>&1; then
     capture_bounded "${CMD_TIMEOUT:-4}" def-fail "" route -n get default && def_now=$(printf '%s\n' "$CAP_OUT" | awk '/interface:/{print $2}')
 else
     def_now=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
 fi
-echo "   当前默认路由：${def_now}"
+safe_echo "   当前默认路由：${def_now}"
 exit 1
