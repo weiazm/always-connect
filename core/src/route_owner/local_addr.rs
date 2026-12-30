@@ -356,6 +356,7 @@ pub(crate) fn parse_rt_addrs(rtm_addrs: i32, mut payload: &[u8]) -> (Option<Ipv4
 /// Cross-platform pure parser for a macOS `NET_RT_DUMP` buffer into
 /// `(masked_dst, prefix_len) -> (iface, rt_ifa)`, with an injectable
 /// interface-index resolver for entries lacking `RTA_IFP`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn parse_rt_dump_with(
     buf: &[u8],
     mut resolve_if_index: impl FnMut(u16) -> Option<String>,
@@ -492,6 +493,7 @@ pub(crate) fn check_entry_from_snapshot(
 }
 
 /// Builds a Darwin `PF_ROUTE` `RTM_GET` request packet for `dst`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn build_rtm_get_request(dst: Ipv4Addr, pid: i32, seq: i32) -> [u8; DARWIN_RT_MSGHDR_LEN + 36] {
     const HEADER: usize = DARWIN_RT_MSGHDR_LEN;
     let mut sa = [0u8; 16];
@@ -520,6 +522,7 @@ pub(crate) fn build_rtm_get_request(dst: Ipv4Addr, pid: i32, seq: i32) -> [u8; D
 /// Returns `None` if the message does not match `(expected_pid, expected_seq)`
 /// or `RTM_GET` (caller should keep reading), `Some(None)` if the kernel
 /// reported a non-zero `rtm_errno`, or `Some(Some((iface, ifa)))` on match.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn parse_rtm_get_reply(
     bytes: &[u8],
     expected_pid: i32,
