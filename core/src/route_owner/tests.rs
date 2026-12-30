@@ -952,16 +952,35 @@ fn round2_check_paths_direct_moves_and_failure_accounting_mutants_killed() {
     // 1. direct_moves > 0 with failing repoint_via accounts failed += direct_moves and healthy=false.
     let dir = tempfile::tempdir().unwrap();
     let direct = DirectRoutes::new(dir.path().join(LEDGER), "B1".into(), false);
+    let added = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fail_repoint = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let added_r = std::sync::Arc::clone(&added);
+    let added_w = std::sync::Arc::clone(&added);
     let fail_repoint_cb = std::sync::Arc::clone(&fail_repoint);
-    direct.test_commands(
-        Box::new(move |_| if fail_repoint_cb.load(std::sync::atomic::Ordering::SeqCst) { 1 } else { 0 }),
-        Output {
+    direct.test_attached_networks(vec![(
+        u32::from(Ipv4Addr::new(198, 51, 100, 0)),
+        u32::from(Ipv4Addr::new(198, 51, 100, 255)),
+    )]);
+    direct.test_route_table(
+        Box::new(move |args| {
+            if fail_repoint_cb.load(std::sync::atomic::Ordering::SeqCst) {
+                return 1;
+            }
+            if args.contains(&"add") {
+                added_w.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            0
+        }),
+        Box::new(move || Output {
             ok: true,
-            text: "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n203.0.113.77 198.51.100.9 UGHS en0\n".into(),
-        },
+            text: if added_r.load(std::sync::atomic::Ordering::SeqCst) {
+                "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n203.0.113.77 192.0.2.1 UGHS en0\n".into()
+            } else {
+                "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n".into()
+            },
+        }),
     );
-    assert!(direct.add_via(&["203.0.113.77".into()], "198.51.100.9", Some("en0")));
+    assert!(direct.add_via(&["203.0.113.77".into()], "192.0.2.1", Some("en0")));
     fail_repoint.store(true, std::sync::atomic::Ordering::SeqCst);
     let out_fail = check_paths(
         &direct,
@@ -980,11 +999,15 @@ fn round2_check_paths_direct_moves_and_failure_accounting_mutants_killed() {
     // 2. Fix::Delete failure increments failed += 1 and keeps healthy=false.
     let dir2 = tempfile::tempdir().unwrap();
     let direct2 = DirectRoutes::new(dir2.path().join(LEDGER), "B1".into(), false);
+    direct2.test_attached_networks(vec![(
+        u32::from(Ipv4Addr::new(198, 51, 100, 0)),
+        u32::from(Ipv4Addr::new(198, 51, 100, 255)),
+    )]);
     direct2.test_commands(
         Box::new(|_| 1),
         Output {
             ok: true,
-            text: "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n192.0.2.53 198.51.100.9 UGHS en0\n".into(),
+            text: "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n192.0.2.53 192.0.2.1 UGHS en0\n".into(),
         },
     );
     let out_del_fail = check_paths(

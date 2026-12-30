@@ -685,9 +685,6 @@ fn round2_challenge_remaining_mutants_killed() {
         assert!(!engine.shared.answer_challenge(&mut c, "123456"), "dead child must fail");
         alive.store(true, Ordering::SeqCst);
         assert!(engine.shared.answer_challenge(&mut c, "123456"), "all preconditions met must succeed");
-        c.challenge.stdin = None;
-        c.child = None;
-        let _ = cat3.wait();
 
         // 8. sent_fields 317:89 (at + i -> at - i): leading space inside <auth> sets i=1.
         let names: Vec<&str> = challenge::sent_fields("> <auth> <otp>123</otp></auth>")
@@ -696,7 +693,8 @@ fn round2_challenge_remaining_mutants_killed() {
             .collect();
         assert_eq!(names, vec!["otp"]);
 
-        // 9. MAX_REPLY_BYTES 43:35 (16*1024 vs 16+1024=1040): an open multi-line reply > 1200 bytes is retained.
+        // 9. MAX_REPLY_BYTES 43:35 (16*1024 vs 16+1024=1040): while stdin is open, an
+        // unclosed multi-line reply > 1200 bytes is kept in c.challenge.reply without truncation.
         c.challenge.reply.clear();
         let pad = "x".repeat(1400);
         let big_reply = format!("< <config-auth><message>{pad}</message>");
@@ -707,6 +705,9 @@ fn round2_challenge_remaining_mutants_killed() {
             "reply > 1040 bytes must not be truncated by MAX_REPLY_BYTES (got len={})",
             c.challenge.reply.len()
         );
+        c.challenge.stdin = None;
+        c.child = None;
+        let _ = cat3.wait();
     }
     engine.stop(false, false);
 }

@@ -222,17 +222,32 @@ fn round2_direct_routes_helpers_astray_and_table_mutants_killed() {
     assert!(routes.managed_addresses().is_empty());
     assert!(!dir.path().join("direct-routes").exists());
 
-    // astray() returns entries left pending after a failed repoint.
+    // astray() returns entries left pending after a failed repoint of an owned route.
     let dir_a = tempfile::tempdir().unwrap();
     let r_astray = DirectRoutes::new(dir_a.path().join("direct-routes"), "B1".into(), false);
+    let added = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fail_cmds = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let added_r = std::sync::Arc::clone(&added);
+    let added_w = std::sync::Arc::clone(&added);
     let fail_cmds_cb = std::sync::Arc::clone(&fail_cmds);
-    r_astray.test_commands(
-        Box::new(move |_| if fail_cmds_cb.load(std::sync::atomic::Ordering::SeqCst) { 1 } else { 0 }),
-        crate::network_check::Output {
+    r_astray.test_route_table(
+        Box::new(move |args| {
+            if fail_cmds_cb.load(std::sync::atomic::Ordering::SeqCst) {
+                return 1;
+            }
+            if args.contains(&"add") {
+                added_w.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            0
+        }),
+        Box::new(move || crate::network_check::Output {
             ok: true,
-            text: "Destination Gateway Flags Netif Expire\n203.0.113.10 198.51.100.1 UGHS en0\n".into(),
-        },
+            text: if added_r.load(std::sync::atomic::Ordering::SeqCst) {
+                "Destination Gateway Flags Netif Expire\n203.0.113.10 198.51.100.1 UGHS en0\n".into()
+            } else {
+                "Destination Gateway Flags Netif Expire\n".into()
+            },
+        }),
     );
     assert!(r_astray.add_via(&["203.0.113.10".into()], "198.51.100.1", Some("en0")));
     fail_cmds.store(true, std::sync::atomic::Ordering::SeqCst);
