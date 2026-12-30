@@ -8357,7 +8357,8 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 用户取消密码框（或未签名构建未实际执行恢复脚本）时调用 `networkResetCancelled()`，仅清除 `resettingNetwork` 并恢复 `onDemandDisconnect`，磁盘设置与当前连接原样保留。
   - 密码通过、脚本实际执行完毕（`.restored` 或已执行的 `.failed`）后，由 `networkResetFinished()` 写盘暂停代理与出口保护、清理本地中转与会话/恢复状态（含 `helperUnresponsive`、`awaitingRestartRecovery`、`proxyOnlyRunning`），并触发 `notifyPreferencesChanged()`、`refreshStatus()`、`refreshHeld()`、`pushDirectDomains()`。
   - `forcedRestoreDone()` 补齐 `refreshHeld()` 与 `pushDirectDomains()`，确保强恢复重登记后台服务后规则同步到位。
-- **验证级别**：生产 Swift 代码接线单测（`core/scripts/on-demand-wiring.py` / `scripts/on-demand-test.sh` 与 `scripts/helper-installer-test.sh`，去掉修复前确认失败）。
+  - 恢复执行确认标记：`RootBootstrap.recoverScript` 仅在管理员授权与 root 验签全部通过、即将调用 `reset-network.sh`（并以 `2>&1` 合并输出避免 `osascript` 在非零退出时丢弃 stdout）前一刻输出固定行 `AC_RESET_STARTED=1`。`NetworkReset.classify`（由 `NetworkReset.run` 与 `HelperInstaller.forceRecover` 共用）见到该标记才判定脚本已执行；任何非 `-128` 的系统授权错误、未签名构建或验签失败均不含该标记，按取消处理（`networkResetCancelled()` / `forcedRestoreAbandoned()`）、原样保留磁盘代理与出口保护设置，并把真实错误原因展示给用户。
+- **验证级别**：生产 Swift 代码接线单测（`core/scripts/on-demand-wiring.py` / `scripts/on-demand-test.sh`）、`NetworkReset.classify` 编译单测（`scripts/helper-installer-test.sh`）与 `RootBootstrap.recoverScript` 10 组执行标记行为断言（`scripts/privileged-bundle-test.sh`），去掉修复前均确认失败。
 
 ### 153.3 退出台账空转、退出重入与断开态后台服务崩溃重试（R2-11A/B/C）
 - **R2-11A（退出时台账清理失败导致后台服务常驻空转）**：

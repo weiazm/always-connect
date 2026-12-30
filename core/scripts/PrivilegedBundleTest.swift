@@ -46,10 +46,12 @@ import Foundation
         precondition(RootBootstrap.leafPinRequirement(from: "identifier \"com.alwaysconnect.app\"") == nil)
         let recover = PrivilegedBundle.recoverBootstrap(bundle: bundle, requirement: requirement, arguments: ["--from-app"])
         let verifyHelper = recover.range(of: "/usr/bin/codesign --verify --strict -R='certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"' \"$helper\"")!
-        let checkInstalled = recover.range(of: "exec /bin/bash \"$installed\" '--from-app'")!
+        let checkInstalled = recover.range(of: "exec /bin/bash \"$installed\" '--from-app' 2>&1")!
+        let markerInstalled = recover.range(of: "printf '%s\\n' 'AC_RESET_STARTED=1'")!
+        precondition(verifyHelper.lowerBound < markerInstalled.lowerBound && markerInstalled.lowerBound < checkInstalled.lowerBound)
         let tailInstalled = recover.range(of: "\nrun_verified_installed\n")!
         let tailSnapshot = recover.range(of: "\nrun_verified_snapshot", range: tailInstalled.upperBound..<recover.endIndex)!
-        precondition(verifyHelper.lowerBound < checkInstalled.lowerBound && tailInstalled.lowerBound < tailSnapshot.lowerBound)
+        precondition(tailInstalled.lowerBound < tailSnapshot.lowerBound)
         // §153.4 (low item 4): when the installed helper is older than the running
         // App, prefer the verified bundled snapshot first and fall back to the
         // installed root-private copy only when SNAPSHOT_UNAVAILABLE=1 (never via
