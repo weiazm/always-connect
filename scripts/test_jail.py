@@ -50,10 +50,11 @@ LIVE = [
     HOME / "Library/Preferences/com.alwaysconnect.app.plist",
     HOME / "Library/Preferences/group.com.alwaysconnect.app.plist",
 ]
-# These reach the system through a daemon, which no file rule can stop.
+# These change the system or the keychain through a daemon, which no file rule can stop.
 SYSTEM_TOOLS = [
     "/bin/launchctl", "/usr/bin/osascript", "/usr/bin/tccutil", "/usr/bin/sudo", "/usr/bin/killall",
-    "/sbin/pfctl", "/sbin/route", "/usr/bin/open",
+    "/usr/bin/pkill", "/usr/bin/open", "/usr/bin/security", "/usr/bin/defaults",
+    "/sbin/pfctl", "/sbin/route", "/sbin/ifconfig", "/usr/sbin/networksetup", "/usr/sbin/scutil", "/usr/sbin/ipconfig",
 ]
 
 
@@ -139,6 +140,8 @@ def jailed(command: list[str], writable: list[Path], deny_tools: list[str]) -> l
         '(deny user-preference-write (require-not (preference-domain-prefix "/")))'
         # "tell application ... to quit" must not reach the App in use.
         "(deny appleevent-send)"
+        # Processes started in here only: never the App or the background service in use.
+        "(deny signal (require-not (target same-sandbox)))"
         + (f"(deny process-exec {tools})" if tools else "")
     )
     return ["/usr/bin/sandbox-exec", "-p", profile, *command]
@@ -197,9 +200,20 @@ def self_check(jail_root: Path) -> None:
     inside, outside = jail_root / "probe-in", jail_root / "probe-out"
     inside.mkdir()
     outside.write_text("keep\n", encoding="utf-8")
-    script = 'echo ok > "$1/in"; echo gone > "$2"; /bin/rm -f "$2"; /bin/ps -axo pid= > "$1/ps"'
-    subprocess.run(jailed(["/bin/bash", "-c", script, "probe", str(inside), str(outside)], [inside], []),
-                   capture_output=True, timeout=20)
+    script = ('echo ok > "$1/in"; echo gone > "$2"; /bin/rm -f "$2"; /bin/ps -axo pid= > "$1/ps"; '
+              'kill -KILL "$3"; /bin/sleep 20 & kill -KILL $! && echo ok > "$1/own-child"')
+    bystander = subprocess.Popen(["/bin/sleep", "60"])
+    try:
+        subprocess.run(jailed(["/bin/bash", "-c", script, "probe", str(inside), str(outside), str(bystander.pid)], [inside], []),
+                       capture_output=True, timeout=20)
+        spared = bystander.poll() is None
+    finally:
+        bystander.kill()
+        bystander.wait()
+    if not spared:
+        raise RuntimeError("a jailed script can signal processes outside; refusing to run the test")
+    if not (inside / "own-child").exists():
+        raise RuntimeError("a jailed script cannot end its own children")
     if not (inside / "in").exists() or not outside.exists() or outside.read_text(encoding="utf-8") != "keep\n":
         raise RuntimeError("the write jail is not effective here; refusing to run the test")
     if len((inside / "ps").read_text(encoding="utf-8").splitlines()) < 2:

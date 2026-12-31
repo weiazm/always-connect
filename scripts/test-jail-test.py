@@ -127,8 +127,9 @@ class JailTest(unittest.TestCase):
     def test_system_tools_and_settings_are_out_of_reach(self) -> None:
         domain = f"com.example.ac-jail-probe-{os.getpid()}"
         plist = test_jail.HOME / f"Library/Preferences/{domain}.plist"
-        script = f"/bin/launchctl version; echo launchctl=$?; /usr/bin/defaults write {domain} k v; /usr/bin/defaults write '{self.box}/own' k v"
-        res = subprocess.run(test_jail.jailed(["/bin/bash", "-c", script], [self.box], test_jail.SYSTEM_TOOLS),
+        script = f"/bin/launchctl version; echo launchctl=$?; /usr/bin/osascript -e 1; echo osascript=$?; /usr/bin/defaults write {domain} k v; /usr/bin/defaults write '{self.box}/own' k v"
+        res = subprocess.run(test_jail.jailed(["/bin/bash", "-c", script], [self.box],
+                                              [t for t in test_jail.SYSTEM_TOOLS if t != "/usr/bin/defaults"]),
                              capture_output=True, text=True)
         subprocess.run(["/bin/sleep", "0.5"])
         leaked = plist.exists()
@@ -137,7 +138,24 @@ class JailTest(unittest.TestCase):
             plist.unlink(missing_ok=True)
         self.assertFalse(leaked, "a named settings domain reached the user's Preferences")
         self.assertIn("launchctl=126", res.stdout)
+        self.assertIn("osascript=126", res.stdout)
         self.assertTrue((self.box / "own.plist").exists(), res.stderr)
+
+    def test_outside_processes_cannot_be_signalled(self) -> None:
+        bystander = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(lambda: (bystander.kill(), bystander.wait()))
+        script = 'for s in 0 TERM KILL; do kill -$s "$1" 2>/dev/null && echo "sent $s"; done; echo done'
+        res = subprocess.run(test_jail.jailed(["/bin/bash", "-c", script, "t", str(bystander.pid)], [self.box], []),
+                             capture_output=True, text=True)
+        self.assertEqual(res.stdout, "done\n")
+        self.assertIsNone(bystander.poll())
+        # Not vacuous: the same signal works from out here.
+        os.kill(bystander.pid, 0)
+
+    def test_the_keychain_and_settings_tools_cannot_start(self) -> None:
+        for tool in ("/usr/bin/security", "/usr/bin/defaults", "/usr/sbin/scutil", "/usr/sbin/networksetup", "/sbin/ifconfig", "/usr/sbin/ipconfig"):
+            res = subprocess.run(test_jail.jailed(["/bin/bash", "-c", f"{tool} help"], [self.box], test_jail.SYSTEM_TOOLS), capture_output=True, text=True)
+            self.assertEqual(res.returncode, 126, f"{tool}: {res.stdout}{res.stderr}")
 
     def test_apple_events_are_out_of_reach(self) -> None:
         """A script may run osascript for JavaScript, but cannot talk to a running App."""
