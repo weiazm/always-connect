@@ -1,14 +1,21 @@
 """DROP-23: Pre-protection Skywalk QUIC residual reminder regression (DESIGN §163).
 
 Verifies the user-approved reminder design (2026-12-31, "不加开机任务，只提醒"):
-  1. Before AlwaysConnect starts (`net.filter_state` empty), an ordinary user
-     app opens an established `NWConnection(.quic)` over `en0` (`Port > 1`).
+  1. Before AlwaysConnect starts (`net.filter_state` empty):
+     - An ordinary user program (`quic-reminder-probe`) opens an established
+       `NWConnection(.quic)` over `en0` (`Port > 1`).
+     - A non-Safari app bundle (`/tmp/NotSafariViewer.app/Contents/MacOS/
+       com.apple.WebKit.Networking`, whose Skywalk process name starts with
+       `com.apple.WebKit`) opens a second established QUIC connection.
   2. AlwaysConnect installs/starts and arms drop protection; the leaked QUIC
      packet count is recorded honestly as the known XNU Skywalk limit.
-  3. `status --json`, `checkup` (`protection.pre_flows`), and `split status`
-     (panel data) all report the residual user app name and reminder text.
-  4. After the user app exits, the reminder clears (`user_flow_count == 0`,
-     app name gone from `user_apps`).
+  3. `status --json`, `checkup` (`protection.pre_flows`), and redacted `diag
+     export` all report `NotSafariViewer` and `quic-reminder-probe` (and NEVER
+     mislabel `NotSafariViewer`'s WebKit helper as `Safari`!), with zero IPs.
+  4. After both user probes exit, the panel/notification `notice` clears to
+     `null` (staying completely quiet even when macOS system daemons such as
+     `parsecd` still hold pre-boot connections, while `status --json` still
+     truthfully reports `system_flow_count`).
   5. A brand-new QUIC flow opened *after* `net.filter_state == "pf"` uses
      kernel BSD (`Port = 1`) and produces zero user-app false alarms.
 """
@@ -27,7 +34,9 @@ from lifecycle_cases import _seed_hold_account
 import usernet
 
 PROBE_PORT = 14433
+WEBKIT_PROBE_PORT = 14434
 PROBE_PREFIX = "quic-reminder-pr"
+NON_SAFARI_APP = "NotSafariViewer"
 
 
 def _run_opt(guest, *args, timeout=12):
@@ -55,7 +64,11 @@ def _san_line(line):
 
 
 def _probe_flow_lines(sw_text):
-    return [_san_line(ln.strip()) for ln in sw_text.splitlines() if PROBE_PREFIX in ln or f".{PROBE_PORT}" in ln]
+    return [
+        _san_line(ln.strip())
+        for ln in sw_text.splitlines()
+        if PROBE_PREFIX in ln or "com.apple.WebKit" in ln or f".{PROBE_PORT}" in ln or f".{WEBKIT_PROBE_PORT}" in ln
+    ]
 
 
 def case_drop_23(guest, case_dir):
@@ -87,24 +100,63 @@ def case_drop_23(guest, case_dir):
             [str(probe_host), "server", "127.0.0.1", str(PROBE_PORT), str(p12), "testpass"],
             stdout=srv_log, stderr=subprocess.STDOUT,
         )
+        srv2_log_path = tmp / "srv2.log"
+        srv2_log = open(srv2_log_path, "w+")
+        srv2 = subprocess.Popen(
+            [str(probe_host), "server", "127.0.0.1", str(WEBKIT_PROBE_PORT), str(p12), "testpass"],
+            stdout=srv2_log, stderr=subprocess.STDOUT,
+        )
         try:
-            # 2. Launch user-space QUIC probe BEFORE installing AlwaysConnect.
+            # Wait for both host QUIC listeners to become ready before launching guest clients.
+            for _ in range(30):
+                if ("SRV_STATE ready" in srv_log_path.read_text(errors="ignore")
+                        and "SRV_STATE ready" in srv2_log_path.read_text(errors="ignore")):
+                    break
+                time.sleep(0.15)
+            # 2a. Launch ordinary user-space QUIC probe BEFORE installing AlwaysConnect.
             guest.call(
                 "/bin/sh", "-c",
                 f"nohup {shlex.quote(probe_guest)} client {usernet.SECOND_HOP} {PROBE_PORT} 90 250 "
                 f">/tmp/drop23-cli.log 2>&1 < /dev/null & echo $! > /tmp/drop23-cli.pid",
                 timeout=10,
             )
+            # 2b. Launch a non-Safari app bundle whose helper binary is named
+            #     `com.apple.WebKit.Networking` so Skywalk reports `com.apple.WebKit.<pid>`.
+            #     Responsible-PID / executable-path resolution must identify it as
+            #     `NotSafariViewer`, NEVER mislabeling it as `Safari`.
+            webkit_bin = f"/tmp/{NON_SAFARI_APP}.app/Contents/MacOS/com.apple.WebKit.Networking"
+            guest.call(
+                "/bin/sh", "-c",
+                f"rm -rf /tmp/{NON_SAFARI_APP}.app && "
+                f"mkdir -p /tmp/{NON_SAFARI_APP}.app/Contents/MacOS && "
+                f"cp {shlex.quote(probe_guest)} {shlex.quote(webkit_bin)} && "
+                f"chmod 755 {shlex.quote(webkit_bin)}",
+                timeout=12,
+            )
+            guest.call(
+                "/bin/sh", "-c",
+                f"nohup {shlex.quote(webkit_bin)} client {usernet.SECOND_HOP} {WEBKIT_PROBE_PORT} 90 250 "
+                f">/tmp/drop23-wk.log 2>&1 < /dev/null & echo $! > /tmp/drop23-wk.pid",
+                timeout=10,
+            )
+
             sw_before = ""
-            for _ in range(20):
+            for _ in range(25):
                 time.sleep(0.4)
                 sw_before = _run_opt(guest, "/usr/sbin/skywalkctl", "flow", "-n", timeout=15)
-                if any("MULTIPLE" in ln and PROBE_PREFIX in ln for ln in sw_before.splitlines()):
+                lines = sw_before.splitlines()
+                has_probe = any("MULTIPLE" in ln and PROBE_PREFIX in ln for ln in lines)
+                has_wk = any("MULTIPLE" in ln and "com.apple.WebKit" in ln for ln in lines)
+                if has_probe and has_wk:
                     break
             flows_before = _probe_flow_lines(sw_before)
-            if not any("MULTIPLE" in ln and PROBE_PREFIX in ln for ln in flows_before):
+            if not (any("MULTIPLE" in ln and PROBE_PREFIX in ln for ln in flows_before)
+                    and any("MULTIPLE" in ln and "com.apple.WebKit" in ln for ln in flows_before)):
                 cli_tail = _run_opt(guest, "/bin/cat", "/tmp/drop23-cli.log", timeout=6)
-                raise RuntimeError(f"DROP-23: pre-PF QUIC flow did not establish; flows={flows_before} cli={cli_tail[-300:]}")
+                wk_tail = _run_opt(guest, "/bin/cat", "/tmp/drop23-wk.log", timeout=6)
+                raise RuntimeError(
+                    f"DROP-23: pre-PF QUIC flows did not establish; flows={flows_before} cli={cli_tail[-200:]} wk={wk_tail[-200:]}"
+                )
 
             # 3. Install and start AlwaysConnect, then arm drop protection (blocking hold).
             guest.installed_version = host.install(guest)
@@ -139,7 +191,6 @@ def case_drop_23(guest, case_dir):
             guest.call("/usr/bin/defaults", "write", "group.com.alwaysconnect.app", "username", "-string", "vm-fixture", timeout=8)
             t_block = time.time()
             guest.call(guest.cli, "connect", timeout=15)
-            # Wait for pf blocking anchor to arm so the blocking window is real.
             for _ in range(20):
                 rules = _run_opt(guest, "/sbin/pfctl", "-a", host.PROTECTION_ANCHOR, "-sr", timeout=8)
                 if "block drop out quick all" in rules:
@@ -147,7 +198,8 @@ def case_drop_23(guest, case_dir):
                 time.sleep(0.4)
             time.sleep(2.0)
 
-            # 4. Verify all three surfaces report the residual user app truthfully.
+            # 4. Verify status --json, checkup, and diag export report BOTH user apps
+            #    truthfully and NEVER mislabel NotSafariViewer's WebKit helper as Safari.
             st_detected = _cli_json(guest, "status", "--json", timeout=20)
             pre_det = st_detected.get("pre_protection_flows")
             if not isinstance(pre_det, dict):
@@ -157,11 +209,15 @@ def case_drop_23(guest, case_dir):
             if pre_det.get("filter_state_before") != "empty":
                 raise RuntimeError(f"DROP-23: expected filter_state_before=='empty', got {pre_det}")
             user_apps = pre_det.get("user_apps") or []
-            if not any(PROBE_PREFIX in app for app in user_apps):
-                raise RuntimeError(f"DROP-23: probe app missing from status user_apps={user_apps}; full={pre_det}")
+            if not any(NON_SAFARI_APP in app for app in user_apps):
+                raise RuntimeError(f"DROP-23: non-Safari WebKit app missing from user_apps={user_apps}; full={pre_det}")
+            if not any("quic-reminder-probe" in app or PROBE_PREFIX in app for app in user_apps):
+                raise RuntimeError(f"DROP-23: probe app missing from user_apps={user_apps}; full={pre_det}")
+            if any(app == "Safari" for app in user_apps):
+                raise RuntimeError(f"DROP-23: non-Safari WebKit helper was mislabeled as Safari: user_apps={user_apps}")
             notice_det = pre_det.get("notice") or ""
-            if PROBE_PREFIX not in notice_det or "退出再打开" not in notice_det:
-                raise RuntimeError(f"DROP-23: status notice missing app name or guidance: {notice_det!r}")
+            if "退出再打开" not in notice_det or "Safari" in notice_det:
+                raise RuntimeError(f"DROP-23: status notice wrong or mislabeled Safari: {notice_det!r}")
 
             checkup_det = _cli_json(guest, "--json", "checkup", timeout=25)
             checkup_rows = checkup_det.get("results") or checkup_det.get("items") or []
@@ -171,31 +227,38 @@ def case_drop_23(guest, case_dir):
             if pre_row.get("passed") is not False or pre_row.get("warning") is not True:
                 raise RuntimeError(f"DROP-23: expected protection.pre_flows warning=true/passed=false, got {pre_row}")
 
-            # Also verify redacted diagnostic bundle records program name + count and ZERO IPs.
+            # Verify redacted diagnostic bundle records app names and ZERO IPv4 addresses.
             diag_path = "/tmp/drop23-diag.txt"
             guest.call("/bin/rm", "-f", diag_path, timeout=6)
             guest.call(guest.cli, "diag", "export", diag_path, timeout=20)
             diag_text = guest.call("/bin/cat", diag_path, capture_output=True, timeout=6).stdout
-            diag_pre_line = next((ln for ln in diag_text.splitlines() if ln.startswith("[pre_protection_flows]")), "")
-            if not diag_pre_line or PROBE_PREFIX not in diag_pre_line:
-                raise RuntimeError(f"DROP-23: diag export missing [pre_protection_flows] probe name: {diag_pre_line!r}")
+            diag_pre_line = next((ln for ln in diag_text.splitlines() if ln.startswith("开机前用户态旧连接：")), "")
+            if not diag_pre_line or NON_SAFARI_APP not in diag_pre_line:
+                raise RuntimeError(f"DROP-23: diag export missing pre-protection flows line/app name: {diag_pre_line!r}")
             if re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", diag_pre_line):
-                raise RuntimeError(f"DROP-23: diag export leaked IPv4 address in [pre_protection_flows]: {diag_pre_line!r}")
+                raise RuntimeError(f"DROP-23: diag export leaked IPv4 address: {diag_pre_line!r}")
 
-            # 5. Quit the probe app and verify the user-app reminder clears promptly.
-            guest.call("/bin/sh", "-c", "kill $(cat /tmp/drop23-cli.pid 2>/dev/null) 2>/dev/null || true", timeout=6)
+            # 5. Quit BOTH user probes and verify the panel/notification notice clears
+            #    completely to null (even if system daemons still hold pre-boot flows!).
+            guest.call(
+                "/bin/sh", "-c",
+                "kill $(cat /tmp/drop23-cli.pid /tmp/drop23-wk.pid 2>/dev/null) 2>/dev/null || true",
+                timeout=6,
+            )
             st_cleared = None
             for _ in range(15):
                 time.sleep(0.5)
                 st_cleared = _cli_json(guest, "status", "--json", timeout=20)
                 pre_c = st_cleared.get("pre_protection_flows") or {}
-                if pre_c.get("user_flow_count") == 0 and not any(PROBE_PREFIX in a for a in (pre_c.get("user_apps") or [])):
+                if pre_c.get("user_flow_count") == 0 and not (pre_c.get("user_apps") or []):
                     break
             pre_c = (st_cleared or {}).get("pre_protection_flows") or {}
-            if pre_c.get("user_flow_count") != 0 or any(PROBE_PREFIX in a for a in (pre_c.get("user_apps") or [])):
-                raise RuntimeError(f"DROP-23: reminder did not clear after probe exited: {pre_c}")
-            if PROBE_PREFIX in (pre_c.get("notice") or ""):
-                raise RuntimeError(f"DROP-23: stale probe name remained in notice after exit: {pre_c}")
+            if pre_c.get("user_flow_count") != 0 or (pre_c.get("user_apps") or []):
+                raise RuntimeError(f"DROP-23: user reminder did not clear after probes exited: {pre_c}")
+            if pre_c.get("notice") is not None:
+                raise RuntimeError(
+                    f"DROP-23: panel/notification notice must be null when only system or zero flows remain: {pre_c}"
+                )
 
             # 6. Disconnect and open a brand-new QUIC flow AFTER net.filter_state=='pf':
             #    must use kernel BSD (Port=1) and trigger ZERO user-app false alarms.
@@ -211,7 +274,7 @@ def case_drop_23(guest, case_dir):
             st_post_pf = _cli_json(guest, "status", "--json", timeout=20)
             pre_post = st_post_pf.get("pre_protection_flows") or {}
             guest.call("/bin/sh", "-c", "kill $(cat /tmp/drop23-cli2.pid 2>/dev/null) 2>/dev/null || true", timeout=6)
-            if pre_post.get("user_flow_count", -1) != 0 or (pre_post.get("user_apps") or []):
+            if pre_post.get("user_flow_count", -1) != 0 or (pre_post.get("user_apps") or []) or pre_post.get("notice") is not None:
                 raise RuntimeError(f"DROP-23: post-PF QUIC flow caused false alarm: {pre_post}")
 
             # Count leaked packets observed during the blocking window (honest known limit).
@@ -230,18 +293,27 @@ def case_drop_23(guest, case_dir):
                 "filter_state_after_install": filter_after_install,
                 "flows_before_install": flows_before,
                 "leaked_quic_packets_observed_during_block": leaked_after_block,
-                "status_while_probe_alive": pre_det,
-                "checkup_row_while_probe_alive": pre_row,
-                "status_after_probe_exit": pre_c,
+                "status_while_probes_alive": pre_det,
+                "checkup_row_while_probes_alive": pre_row,
+                "diag_pre_flows_line": diag_pre_line,
+                "status_after_probes_exit": pre_c,
+                "system_only_notice_is_quiet": pre_c.get("notice") is None,
                 "status_with_post_pf_quic": pre_post,
             }
             (case_dir / "skywalk-experiment.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             return report
         finally:
-            guest.call("/bin/sh", "-c", "kill $(cat /tmp/drop23-cli.pid /tmp/drop23-cli2.pid 2>/dev/null) 2>/dev/null || true", timeout=6)
+            guest.call(
+                "/bin/sh", "-c",
+                f"kill $(cat /tmp/drop23-cli.pid /tmp/drop23-wk.pid /tmp/drop23-cli2.pid 2>/dev/null) 2>/dev/null || true; "
+                f"rm -rf /tmp/{NON_SAFARI_APP}.app",
+                timeout=8,
+            )
             with suppress(Exception):
                 guest.call(guest.cli, "disconnect", timeout=12)
-            srv.terminate()
-            with suppress(Exception):
-                srv.wait(timeout=3)
+            for proc in (srv, srv2):
+                proc.terminate()
+                with suppress(Exception):
+                    proc.wait(timeout=3)
             srv_log.close()
+            srv2_log.close()

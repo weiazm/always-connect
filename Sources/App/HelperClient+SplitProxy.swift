@@ -47,7 +47,10 @@ extension HelperClient {
             guard let decoded = try? JSONDecoder().decode(PreProtectionFlows.self, from: Data(text.utf8)) else { return }
             if self.preProtectionFlows != decoded { self.preProtectionFlows = decoded }
             self.syncPreProtectionNotice()
-            if notifyIfNeeded, let notice = self.activePreProtectionNotice, !notice.isEmpty,
+            if notifyIfNeeded,
+               decoded.status == "detected",
+               decoded.userFlowCount > 0,
+               let notice = self.activePreProtectionNotice, !notice.isEmpty,
                ProfileStore.consumePreProtectionNotification(bootSession: decoded.bootSession ?? "") {
                 Notifier.shared.notifyPreProtectionFlows(notice)
             }

@@ -8386,9 +8386,9 @@ timeout_sec = 220
 harness = "batch"
 title = "开机前残留 QUIC 用户态连接提醒、退出消退与无残留不误报"
 steps = [
-  "在干净克隆刚开机且 AlwaysConnect 尚未安装、net.filter_state 为空时，启动 quic-reminder-probe 与宿主机建立真实 QUIC 连接，核实其在物理网卡走用户态 Skywalk（Port > 1）",
-  "安装启动 AlwaysConnect 并启用断线保护进入封网，记录该既有 QUIC 的漏包数作为已知限制，并检查 alwaysconnect status --json 与 checkup --json",
-  "退出 quic-reminder-probe 后复查 status --json，确认残留提醒消失；随后在 net.filter_state 已含 pf 后新建 QUIC 连接，复查确认无误报",
+  "在干净基线克隆刚开机且 AlwaysConnect 尚未安装、net.filter_state 为空时，分别启动 quic-reminder-probe 与放在非 Safari .app 内的 com.apple.WebKit.Networking 探针建立真实 QUIC 连接，核实均在物理网卡走用户态 Skywalk（Port > 1）",
+  "安装启动 AlwaysConnect 并启用断线保护进入封网，记录既有 QUIC 漏包数作为已知限制，检查 alwaysconnect status --json、checkup --json 与 diag export 均报出两程序名且非 Safari 的 WebKit 程序绝不误报为 Safari",
+  "退出两个用户探针后复查 status --json，确认即使仍有系统后台残留，面板与通知字段 notice 也归 null 保持安静；随后在 net.filter_state 已含 pf 后新建 QUIC 连接，复查确认无误报",
 ]
 expect = [
   "存在开机前残留 QUIC 时，status --json 的 pre_protection_flows 报出 detected、filter_state_before=empty、程序名与退出重开指引，checkup 报出 protection.pre_flows（warning=true, passed=false）",

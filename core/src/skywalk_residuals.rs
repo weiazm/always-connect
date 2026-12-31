@@ -2,24 +2,31 @@
 //!
 //! Before AlwaysConnect first touches its pf anchor (`com.apple/300.AlwaysConnect`)
 //! after a macOS reboot, `net.filter_state` has no `pf` flag, so macOS allows
-//! processes (both system daemons and user apps such as Safari/browsers using
-//! HTTP/3 QUIC) to open user-space Skywalk flowswitch channels (`Port > 1`)
-//! that bypass `ip_output()` and `pf_test(PF_OUT)`.
+//! processes (both system daemons and user apps such as browsers using HTTP/3
+//! QUIC) to open user-space Skywalk flowswitch channels (`Port > 1`) that
+//! bypass `ip_output()` and `pf_test(PF_OUT)` as well as VPN `utun` tunnels.
 //!
 //! Once AlwaysConnect touches the anchor, `net.filter_state` flips to include
 //! `pf` until reboot and all *new* flows use the kernel BSD stack (`Port = 1`).
 //! Already-open user-space flows cannot be revoked non-destructively on release
-//! macOS, so this module:
+//! macOS, so per maintainer decision (2026-12-31, "不加开机任务，只提醒") this module:
 //!   1. Records `net.filter_state` *before* the Helper's first anchor touch.
-//!   2. Runs `/usr/sbin/skywalkctl flow -n` ONLY at three explicit moments
+//!   2. Runs `/usr/sbin/skywalkctl flow -n` ONLY at explicit on-demand moments
 //!      (never on a background polling timer):
 //!        - right after Helper startup finishes touching the anchor,
-//!        - when blocking starts or the VPN tunnel connects,
-//!        - when the user opens the panel or runs a checkup.
-//!   3. Parses macOS 15 / 26 / 27 output formats in Rust, treats missing
-//!      command or unrecognized output as `Unknown` (never as "none"),
-//!      separates user apps from system daemons, and never retains IP
-//!      addresses, ports, or PIDs in its reported status.
+//!        - when blocking starts or the VPN tunnel connects (plus one 15 s
+//!          confirmation check before posting a once-per-boot notification),
+//!        - when the user opens the panel (re-checking every 5 s while visible
+//!          ONLY if user apps have residuals) or runs checkup / CLI status.
+//!   3. Parses macOS 15 / 26 / 27 output formats in Rust, uses in-memory PID ->
+//!      responsible PID -> executable path lookup to distinguish user apps from
+//!      system daemons and obtain accurate app display names (never retaining
+//!      PIDs, IPs, or ports in state or logs), and treats any unparseable
+//!      physical-NIC row or command failure as `Unknown` (never as `Clear`).
+//!   4. Keeps panel and notifications completely quiet for system-only flows,
+//!      `Checking`, and `Unknown` (surfacing those only in Checkup, `status
+//!      --json`, and redacted diagnostics); panel & notifications fire ONLY
+//!      when a user-quittable app has residual pre-protection flows.
 
 use crate::network_check::{read_command, Item, Output};
 use serde::Serialize;
@@ -30,6 +37,10 @@ use std::time::Duration;
 
 const SKYWALKCTL: &str = "/usr/sbin/skywalkctl";
 const READ_TIMEOUT: Duration = Duration::from_millis(1500);
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,19 +57,21 @@ pub enum FilterState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResidualStatus {
-    /// Confirmed zero live user-space flows on physical NICs (or `pf` was
-    /// already present before startup and no residual flows were observed).
+    /// Startup check has not completed yet — never misreported as `Clear`.
+    #[default]
+    Checking,
+    /// Confirmed zero live user-space flows on physical NICs and zero
+    /// unparseable physical-NIC rows.
     Clear,
     /// One or more live user-space flows remain on physical NICs.
     Detected,
-    /// Could not verify (e.g. `skywalkctl` missing/failed/unrecognized format
-    /// when `net.filter_state` was not already `pf` before startup).
-    #[default]
+    /// Could not verify (`skywalkctl` missing/failed/unrecognized header or
+    /// unparseable physical-NIC rows with no user apps detected).
     Unknown,
 }
 
 /// Sanitized snapshot safe for XPC status, UI, and diagnostic exports:
-/// contains ONLY process names and counts, NEVER IP addresses, ports, or PIDs.
+/// contains ONLY app/process names and counts, NEVER IP addresses, ports, or PIDs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -69,6 +82,8 @@ pub struct Snapshot {
     pub user_flow_count: usize,
     pub system_processes: Vec<String>,
     pub system_flow_count: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unparsed_physical_rows: usize,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub boot_session: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,13 +99,14 @@ pub struct Snapshot {
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
-            status: ResidualStatus::Clear,
+            status: ResidualStatus::Checking,
             filter_state_before: FilterState::Unknown,
             user_apps: Vec::new(),
             user_display_apps: Vec::new(),
             user_flow_count: 0,
             system_processes: Vec::new(),
             system_flow_count: 0,
+            unparsed_physical_rows: 0,
             boot_session: String::new(),
             panel_notice: None,
             notice_protection: None,
@@ -104,9 +120,11 @@ impl Default for Snapshot {
 pub enum ParseOutcome {
     Parsed {
         user_apps: Vec<String>,
+        user_display_apps: Vec<String>,
         user_flow_count: usize,
         system_processes: Vec<String>,
         system_flow_count: usize,
+        unparsed_physical_rows: usize,
     },
     Unrecognized(&'static str),
 }
@@ -224,22 +242,24 @@ pub fn evaluate(filter_state_before: FilterState, outcome: ParseOutcome) -> Snap
     let mut snap = match outcome {
         ParseOutcome::Parsed {
             user_apps,
+            user_display_apps,
             user_flow_count,
             system_processes,
             system_flow_count,
+            unparsed_physical_rows,
         } => {
-            let total = user_flow_count + system_flow_count;
-            let status = if total > 0 {
+            // Any unparseable physical-NIC row when no user apps were detected
+            // MUST yield Unknown (never silently pretend Clear, because the
+            // unparseable row could be an active user-app QUIC flow).
+            let status = if user_flow_count > 0 {
+                ResidualStatus::Detected
+            } else if unparsed_physical_rows > 0 {
+                ResidualStatus::Unknown
+            } else if system_flow_count > 0 {
                 ResidualStatus::Detected
             } else {
                 ResidualStatus::Clear
             };
-            let user_display_apps: Vec<String> = user_apps
-                .iter()
-                .map(|raw| display_app_name(raw))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
             Snapshot {
                 status,
                 filter_state_before,
@@ -248,6 +268,7 @@ pub fn evaluate(filter_state_before: FilterState, outcome: ParseOutcome) -> Snap
                 user_flow_count,
                 system_processes,
                 system_flow_count,
+                unparsed_physical_rows,
                 boot_session,
                 panel_notice: None,
                 notice_protection: None,
@@ -256,22 +277,18 @@ pub fn evaluate(filter_state_before: FilterState, outcome: ParseOutcome) -> Snap
             }
         }
         ParseOutcome::Unrecognized(_) => {
-            // If `pf` was already active before Helper first touched the anchor,
-            // we do not falsely alarm when skywalkctl cannot be parsed; otherwise
-            // we MUST report Unknown (never pretend "none").
-            let status = if filter_state_before == FilterState::PfPresent {
-                ResidualStatus::Clear
-            } else {
-                ResidualStatus::Unknown
-            };
+            // Even when `filter_state_before` is `PfPresent`, Helper can restart
+            // mid-boot while pre-boot flows are still open, so command/format
+            // failure MUST report Unknown (never Clear).
             Snapshot {
-                status,
+                status: ResidualStatus::Unknown,
                 filter_state_before,
                 user_apps: Vec::new(),
                 user_display_apps: Vec::new(),
                 user_flow_count: 0,
                 system_processes: Vec::new(),
                 system_flow_count: 0,
+                unparsed_physical_rows: 0,
                 boot_session,
                 panel_notice: None,
                 notice_protection: None,
@@ -288,8 +305,7 @@ pub fn evaluate(filter_state_before: FilterState, outcome: ParseOutcome) -> Snap
 }
 
 /// Run `/usr/sbin/skywalkctl flow -n` synchronously once, update the cached
-/// snapshot, and return it. Intended for on-demand moments (startup worker,
-/// block/connect worker, panel open, checkup) — NEVER a polling timer.
+/// snapshot, and return it. Intended for on-demand moments — NEVER a polling timer.
 pub fn refresh_now() -> Snapshot {
     let args = vec!["flow".to_owned(), "-n".to_owned()];
     let out = read_command(SKYWALKCTL, &args, READ_TIMEOUT);
@@ -302,6 +318,21 @@ pub(crate) fn refresh_from_output(out: &Output) -> Snapshot {
     } else {
         ParseOutcome::Unrecognized("command_failed")
     };
+    if let ParseOutcome::Parsed {
+        unparsed_physical_rows,
+        ..
+    } = &outcome
+    {
+        if *unparsed_physical_rows > 0 && !cfg!(test) {
+            crate::network_guard::log(&format!(
+                "[skywalk] unrecognized physical-NIC flow rows={unparsed_physical_rows}"
+            ));
+        }
+    } else if let ParseOutcome::Unrecognized(reason) = &outcome {
+        if !cfg!(test) {
+            crate::network_guard::log(&format!("[skywalk] unable to read flows reason={reason}"));
+        }
+    }
     let mut st = store().lock().unwrap_or_else(|e| e.into_inner());
     let fs = st.filter_state_before;
     let snap = evaluate(fs, outcome);
@@ -312,8 +343,7 @@ pub(crate) fn refresh_from_output(out: &Output) -> Snapshot {
 
 /// Trigger a single non-blocking background refresh (coalesced so at most one
 /// subprocess runs at a time). When `only_if_unresolved` is true, skips work
-/// once residuals are confirmed `Clear` (since no new user-space Skywalk flows
-/// can be created until reboot once `net.filter_state` contains `pf`).
+/// once residuals are confirmed `Clear`.
 pub fn refresh_async(only_if_unresolved: bool) {
     if cfg!(test) {
         return;
@@ -340,13 +370,14 @@ pub fn refresh_async(only_if_unresolved: bool) {
             let snap = refresh_now();
             if snap.status != ResidualStatus::Clear {
                 crate::network_guard::log(&format!(
-                    "[skywalk] pre-protection residuals status={:?} filter_before={:?} user_apps={:?} user_flows={} sys_procs={} sys_flows={}",
+                    "[skywalk] pre-protection residuals status={:?} filter_before={:?} user_apps={:?} user_flows={} sys_procs={} sys_flows={} unparsed={}",
                     snap.status,
                     snap.filter_state_before,
-                    snap.user_apps,
+                    snap.user_display_apps,
                     snap.user_flow_count,
                     snap.system_processes.len(),
-                    snap.system_flow_count
+                    snap.system_flow_count,
+                    snap.unparsed_physical_rows
                 ));
             }
         });
@@ -369,8 +400,8 @@ impl Drop for InFlightReset {
     }
 }
 
-/// Read the cached snapshot without spawning any subprocess. Used by
-/// `getSplitStatus` so status reads remain O(1) and never poll.
+/// Read the cached snapshot without spawning any subprocess. Before the first
+/// scan completes, `status` is `Checking` (never `Clear`).
 pub fn cached_snapshot() -> Snapshot {
     store()
         .lock()
@@ -379,9 +410,12 @@ pub fn cached_snapshot() -> Snapshot {
         .clone()
 }
 
+/// Return serialized cached snapshot for `getSplitStatus` only after at least
+/// one real `skywalkctl` scan has completed; while unchecked, returns `None`
+/// so callers never mistake an uninitialized default for `Clear`.
 pub fn cached_snapshot_json() -> Option<String> {
     let st = store().lock().unwrap_or_else(|e| e.into_inner());
-    if !st.checked_once && !st.recorded_before_touch {
+    if !st.checked_once {
         return None;
     }
     serde_json::to_string(&st.snapshot).ok()
@@ -390,19 +424,34 @@ pub fn cached_snapshot_json() -> Option<String> {
 /// Build the Checkup (`体检`) `Item` from a snapshot.
 pub fn checkup_item(snap: &Snapshot) -> Item {
     const TITLE: &str = "开机前旧连接";
+    const LAUNCH_TIP: &str = "在「设置 → 通用」打开「开机时自动打开」，能减少这种情况。";
     match snap.status {
+        ResidualStatus::Checking => {
+            Item::new("protection.pre_flows", TITLE, false, "正在确认有没有开机前的旧连接…").info()
+        }
         ResidualStatus::Clear => {
             Item::new("protection.pre_flows", TITLE, true, "未发现开 AlwaysConnect 之前残留的用户态连接")
         }
         ResidualStatus::Detected => {
             let detail = format_checkup_detail(snap);
-            Item::new("protection.pre_flows", TITLE, false, detail).warn()
+            if snap.user_flow_count > 0 {
+                Item::new("protection.pre_flows", TITLE, false, detail).warn()
+            } else {
+                // System-only residuals: informational in Checkup, quiet in panel/notifications.
+                Item::new("protection.pre_flows", TITLE, false, detail).info()
+            }
         }
         ResidualStatus::Unknown => {
-            let detail = format!(
-                "{}。在「设置 → 通用」打开「开机时自动打开」，能减少这种情况。",
-                unknown_notice(NoticeContext::VpnAndProtection)
-            );
+            let detail = if snap.unparsed_physical_rows > 0 {
+                format!(
+                    "没能确认有没有开机前的旧连接（有 {} 条网络记录未能识别）；如需彻底隔离，退出再打开正在联网的程序就好。{LAUNCH_TIP}",
+                    snap.unparsed_physical_rows
+                )
+            } else {
+                format!(
+                    "没能确认有没有开机前的旧连接，它们可能不走 Cisco VPN，断线保护也拦不住；如需彻底隔离，退出再打开正在联网的程序就好。{LAUNCH_TIP}"
+                )
+            };
             Item::new("protection.pre_flows", TITLE, false, detail).warn()
         }
     }
@@ -424,68 +473,40 @@ pub enum NoticeContext {
     VpnOnly,
 }
 
-fn unknown_notice(ctx: NoticeContext) -> &'static str {
-    match ctx {
-        NoticeContext::ProtectionOnly => {
-            "没能确认有没有开机前的旧连接，断线保护可能拦不住之前已打开的 QUIC 连接；如需彻底隔离，退出再打开正在联网的程序就好"
-        }
-        NoticeContext::VpnAndProtection => {
-            "没能确认有没有开机前的旧连接，它们可能不走 Cisco VPN，断线保护也拦不住；如需彻底隔离，退出再打开正在联网的程序就好"
-        }
-        NoticeContext::VpnOnly => {
-            "没能确认有没有开机前的旧连接，它们可能仍走本地网络、不走 Cisco VPN；如需全部走 VPN，退出再打开正在联网的程序就好"
-        }
-    }
-}
-
-/// Plain-Chinese compact panel/notification reminder (never asks user to quit
-/// system daemons; separates user apps and system processes; matches wording
-/// to whether VPN and/or drop protection is active).
+/// Plain-Chinese compact panel/notification reminder.
+///
+/// Only emitted when at least one user-quittable app has residual flows:
+/// - `Clear`, `Checking`, `Unknown`, and system-only `Detected` ALL return `None`
+///   so the panel and notifications never bother the user when there is nothing
+///   actionable for them to quit and reopen (DESIGN §163).
 pub fn format_notice(snap: &Snapshot, ctx: NoticeContext) -> Option<String> {
-    match snap.status {
-        ResidualStatus::Clear => None,
-        ResidualStatus::Unknown => Some(unknown_notice(ctx).to_owned()),
-        ResidualStatus::Detected => {
-            let apps = if snap.user_display_apps.is_empty() {
-                &snap.user_apps
-            } else {
-                &snap.user_display_apps
-            };
-            let user_n = apps.len();
-            let sys_flows = snap.system_flow_count;
-            let effect = match ctx {
-                NoticeContext::ProtectionOnly => "断线保护拦不住",
-                NoticeContext::VpnAndProtection => "不走 Cisco VPN，断线保护也拦不住",
-                NoticeContext::VpnOnly => "仍走本地网络，不走 Cisco VPN",
-            };
-            let sys_effect = match ctx {
-                NoticeContext::ProtectionOnly => "断线保护暂时拦不住",
-                NoticeContext::VpnAndProtection => "暂不走 Cisco VPN、断线保护也拦不住",
-                NoticeContext::VpnOnly => "暂不走 Cisco VPN",
-            };
-            match (user_n, sys_flows) {
-                (0, 0) => None,
-                (1, 0) => Some(format!(
-                    "{} 还有开 AlwaysConnect 之前的旧连接，{effect}；退出再打开它就好",
-                    apps[0]
-                )),
-                (n, 0) => Some(format!(
-                    "{} 等 {} 个程序还有开 AlwaysConnect 之前的旧连接，{effect}；退出再打开它们就好",
-                    apps[0], n
-                )),
-                (0, s) => Some(format!(
-                    "系统后台另有开机前的旧连接（{s} 条），{sys_effect}；通常几十秒到几分钟内会自行结束，不用手动处理"
-                )),
-                (1, _) => Some(format!(
-                    "{} 还有开 AlwaysConnect 之前的旧连接，{effect}，退出再打开它就好；另有系统自己的旧连接，通常几十秒到几分钟内会自行结束",
-                    apps[0]
-                )),
-                (n, _) => Some(format!(
-                    "{} 等 {} 个程序还有开 AlwaysConnect 之前的旧连接，{effect}，退出再打开它们就好；另有系统自己的旧连接，通常几十秒到几分钟内会自行结束",
-                    apps[0], n
-                )),
-            }
-        }
+    if snap.status != ResidualStatus::Detected || snap.user_flow_count == 0 {
+        return None;
+    }
+    let apps = if snap.user_display_apps.is_empty() {
+        &snap.user_apps
+    } else {
+        &snap.user_display_apps
+    };
+    let user_n = apps.len();
+    if user_n == 0 {
+        return None;
+    }
+    let effect = match ctx {
+        NoticeContext::ProtectionOnly => "断线保护拦不住",
+        NoticeContext::VpnAndProtection => "不走 Cisco VPN，断线保护也拦不住",
+        NoticeContext::VpnOnly => "仍走本地网络，不走 Cisco VPN",
+    };
+    if user_n == 1 {
+        Some(format!(
+            "{} 还有开 AlwaysConnect 之前的旧连接，{effect}；退出再打开它就好",
+            apps[0]
+        ))
+    } else {
+        Some(format!(
+            "{} 等 {} 个程序还有开 AlwaysConnect 之前的旧连接，{effect}；退出再打开它们就好",
+            apps[0], user_n
+        ))
     }
 }
 
@@ -532,13 +553,174 @@ fn format_checkup_detail(snap: &Snapshot) -> String {
     }
 }
 
-/// Map 16-char truncated / XPC helper process names back to user-recognized
-/// application names so the user knows which app to quit and reopen.
+// ---------------------------------------------------------------------------
+// In-memory PID -> responsible PID -> executable path -> App identity (§163)
+// PIDs are used strictly transiently inside this module and NEVER stored.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProcessClass {
+    System(String),
+    UserApp { raw: String, display: String },
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_responsible_exec_path(pid: u32) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    type RespFn = unsafe extern "C" fn(libc::pid_t) -> libc::pid_t;
+    type ProcPidPathFn = unsafe extern "C" fn(libc::c_int, *mut libc::c_void, u32) -> libc::c_int;
+
+    let raw_pid = i32::try_from(pid).ok()?;
+    if raw_pid <= 0 {
+        return None;
+    }
+
+    let lookup_sym = |name: &str| -> *mut libc::c_void {
+        let Ok(c) = CString::new(name) else {
+            return std::ptr::null_mut();
+        };
+        unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) }
+    };
+
+    let pidpath_sym = lookup_sym("proc_pidpath");
+    if pidpath_sym.is_null() {
+        return None;
+    }
+    let proc_pidpath: ProcPidPathFn = unsafe { std::mem::transmute(pidpath_sym) };
+
+    let read_path = |target: i32| -> Option<String> {
+        let mut buf = [0u8; 4096];
+        let n = unsafe { proc_pidpath(target, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if n <= 0 {
+            return None;
+        }
+        let slice = &buf[..(n as usize).min(buf.len())];
+        let cstr = CStr::from_bytes_until_nul(slice).ok();
+        let s = match cstr {
+            Some(c) => c.to_str().ok()?,
+            None => std::str::from_utf8(slice).ok()?,
+        };
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+
+    let own_path = read_path(raw_pid);
+    let resp_sym = lookup_sym("responsibility_get_pid_responsible_for_pid");
+    let resp_path = if !resp_sym.is_null() {
+        let get_resp: RespFn = unsafe { std::mem::transmute(resp_sym) };
+        let rpid = unsafe { get_resp(raw_pid) };
+        if rpid > 1 && rpid != raw_pid {
+            read_path(rpid)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    choose_effective_exec_path(own_path, resp_path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_responsible_exec_path(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Prefer `resp_path` ONLY when the responsible process is a real user-quittable
+/// `.app` bundle (e.g. `Mail.app` or `Safari.app` owning `com.apple.WebKit.Networking`).
+/// Generic system launchers like `/sbin/launchd` or `/usr/libexec/sshd-session`
+/// must NOT override a user binary's own path.
+pub(crate) fn choose_effective_exec_path(
+    own_path: Option<String>,
+    resp_path: Option<String>,
+) -> Option<String> {
+    if let Some(ref rp) = resp_path {
+        if is_user_app_bundle_path(rp) {
+            return resp_path;
+        }
+    }
+    own_path.or(resp_path)
+}
+
+fn is_user_app_bundle_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    !trimmed.contains(".appex/")
+        && !trimmed.contains(".xpc/")
+        && !trimmed.starts_with("/System/Library/")
+        && !trimmed.starts_with("/Library/Apple/")
+        && outermost_app_bundle_name(trimmed).is_some()
+}
+
+/// Classify a resolved executable path (already mapped via responsible PID) as
+/// either a macOS system daemon/extension or a user-quittable application with
+/// its display name.
+pub(crate) fn classify_exec_path(path: &str, fallback_raw: &str) -> ProcessClass {
+    let trimmed = path.trim();
+    // Standalone app extensions/widgets (`.appex/`) and XPC services (`.xpc/`)
+    // whose responsible process is themselves (not a foreground `.app`) are
+    // background system components the user cannot quit like a normal app.
+    if trimmed.contains(".appex/") || trimmed.contains(".xpc/") {
+        return ProcessClass::System(basename_or(trimmed, fallback_raw));
+    }
+    // System directories: daemons, frameworks, CoreServices, Apple-private bins.
+    // Note: `/System/Applications/*.app` and `/System/Volumes/Preboot/Cryptexes/
+    // App/System/Applications/*.app` (Safari, Mail, Messages, etc.) are user apps!
+    if trimmed.starts_with("/System/Library/")
+        || trimmed.starts_with("/Library/Apple/")
+        || trimmed.starts_with("/usr/libexec/")
+        || trimmed.starts_with("/usr/sbin/")
+        || trimmed.starts_with("/sbin/")
+        || trimmed.starts_with("/usr/bin/")
+        || trimmed.starts_with("/bin/")
+    {
+        return ProcessClass::System(basename_or(trimmed, fallback_raw));
+    }
+    // Find the outermost `.app/` bundle component (handles helper bundles nested
+    // inside Chrome/Electron/Safari frameworks, e.g. `.../Google Chrome.app/.../
+    // Google Chrome Helper.app/...` -> `Google Chrome`).
+    if let Some(app_name) = outermost_app_bundle_name(trimmed) {
+        return ProcessClass::UserApp {
+            raw: fallback_raw.to_owned(),
+            display: app_name,
+        };
+    }
+    let name = basename_or(trimmed, fallback_raw);
+    if is_system_process(&name) {
+        return ProcessClass::System(name);
+    }
+    ProcessClass::UserApp {
+        raw: fallback_raw.to_owned(),
+        display: display_app_name(&name),
+    }
+}
+
+fn outermost_app_bundle_name(path: &str) -> Option<String> {
+    for component in path.split('/') {
+        if let Some(stem) = component.strip_suffix(".app") {
+            if !stem.is_empty() {
+                return Some(stem.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn basename_or(path: &str, fallback: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+/// Fallback display-name mapping used ONLY when PID->responsible->path lookup
+/// is unavailable (e.g. process already exited mid-scan or unit test without
+/// live PIDs). Never blindly blames Safari for generic `com.apple.WebKit.*`!
 pub fn display_app_name(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
-    if lower == "com.apple.webkit"
-        || lower.starts_with("com.apple.webkit.")
-        || lower == "com.apple.safari"
+    if lower == "com.apple.webkit" || lower.starts_with("com.apple.webkit.") {
+        return "Safari 或其他显示网页的程序".to_owned();
+    }
+    if lower == "com.apple.safari"
         || lower.starts_with("com.apple.safari.")
         || lower == "safari"
     {
@@ -575,10 +757,21 @@ pub fn display_app_name(raw: &str) -> String {
 // skywalkctl flow -n parser (macOS 15 / 26 / 27)
 // ---------------------------------------------------------------------------
 
-/// Parse `skywalkctl flow -n` output across macOS 15, 26, and 27 column
-/// layouts. Returns `Unrecognized` if the header is missing or rows do not
-/// match the expected structure (fail-safe: caller treats as `Unknown`).
+/// Parse `skywalkctl flow -n` output across macOS 15, 26, and 27 layouts,
+/// using live in-memory responsible-PID + executable-path resolution on macOS.
 pub fn parse_skywalk_flows(text: &str) -> ParseOutcome {
+    if cfg!(test) {
+        parse_skywalk_flows_with(text, |_| None)
+    } else {
+        parse_skywalk_flows_with(text, resolve_responsible_exec_path)
+    }
+}
+
+/// Core parser with injectable PID->executable-path resolver (pure, unit-testable).
+pub(crate) fn parse_skywalk_flows_with(
+    text: &str,
+    resolve_pid: impl Fn(u32) -> Option<String>,
+) -> ParseOutcome {
     let mut lines = text.lines();
     let mut header_found = false;
     for line in lines.by_ref() {
@@ -590,10 +783,6 @@ pub fn parse_skywalk_flows(text: &str) -> ParseOutcome {
             header_found = true;
             break;
         }
-        // Any non-empty line before the header that looks like an error (e.g.
-        // "sysctlbyname for buffer length failed") means we cannot trust this
-        // output unless a valid header follows with valid rows; if an error
-        // line appears and no header follows, we return Unrecognized below.
     }
     if !header_found {
         return ParseOutcome::Unrecognized("missing_header");
@@ -601,7 +790,9 @@ pub fn parse_skywalk_flows(text: &str) -> ParseOutcome {
 
     let mut parsed_rows = 0usize;
     let mut unparsed_rows = 0usize;
+    let mut unparsed_physical_rows = 0usize;
     let mut user_apps = BTreeSet::new();
+    let mut user_display_apps = BTreeSet::new();
     let mut user_flow_count = 0usize;
     let mut system_processes = BTreeSet::new();
     let mut system_flow_count = 0usize;
@@ -611,12 +802,14 @@ pub fn parse_skywalk_flows(text: &str) -> ParseOutcome {
         if trimmed.is_empty() {
             continue;
         }
-        // Ignore trailing legend lines if a future macOS prints them.
         if trimmed.starts_with("Flow flags") || trimmed.starts_with("t:track") {
             break;
         }
         let Some(row) = parse_flow_row(raw_line) else {
             unparsed_rows += 1;
+            if unparsed_line_may_be_physical(trimmed) {
+                unparsed_physical_rows += 1;
+            }
             continue;
         };
         parsed_rows += 1;
@@ -631,38 +824,130 @@ pub fn parse_skywalk_flows(text: &str) -> ParseOutcome {
         if is_kernel_task(row.process) {
             continue;
         }
-        // Skip listeners and dead/nonviable/closed flows.
         if is_listener_or_inactive(row.remote_addr, row.flags, row.local_state, row.remote_state) {
             continue;
         }
-        // Skip loopback / link-local / multicast / broadcast destinations.
         if is_non_routable_local_remote(row.remote_addr) {
             continue;
         }
 
-        let norm = normalize_process_name(row.process);
-        if norm.is_empty() {
+        let Some(class) = classify_process_field(row.process, &resolve_pid) else {
             continue;
-        }
-        if is_system_process(&norm) {
-            system_processes.insert(norm);
-            system_flow_count += 1;
-        } else {
-            user_apps.insert(norm);
-            user_flow_count += 1;
+        };
+        match class {
+            ProcessClass::System(name) => {
+                system_processes.insert(name);
+                system_flow_count += 1;
+            }
+            ProcessClass::UserApp { raw, display } => {
+                user_apps.insert(raw);
+                user_display_apps.insert(display);
+                user_flow_count += 1;
+            }
         }
     }
 
     let total_rows = parsed_rows + unparsed_rows;
-    if total_rows > 0 && (parsed_rows == 0 || unparsed_rows * 2 > total_rows) {
+    if total_rows > 0 && parsed_rows == 0 {
         return ParseOutcome::Unrecognized("unrecognized_rows");
     }
 
     ParseOutcome::Parsed {
         user_apps: user_apps.into_iter().collect(),
+        user_display_apps: user_display_apps.into_iter().collect(),
         user_flow_count,
         system_processes: system_processes.into_iter().collect(),
         system_flow_count,
+        unparsed_physical_rows,
+    }
+}
+
+/// Returns true unless the unparseable line clearly names a non-physical
+/// interface (like `lo0` or `utun4`). Any unparseable row mentioning `en<N>`
+/// or lacking a recognizable interface token counts as potentially physical.
+fn unparsed_line_may_be_physical(line: &str) -> bool {
+    let mut saw_non_physical = false;
+    for tok in line.split_whitespace() {
+        if is_physical_interface(tok) {
+            return true;
+        }
+        if is_non_physical_interface(tok) {
+            saw_non_physical = true;
+        }
+    }
+    !saw_non_physical
+}
+
+fn is_non_physical_interface(s: &str) -> bool {
+    let prefixes = [
+        "lo", "utun", "awdl", "llw", "bridge", "anpi", "ap", "ipsec", "stf", "gif", "xhc", "feth",
+    ];
+    let lower = s.to_ascii_lowercase();
+    prefixes.iter().any(|p| {
+        lower
+            .strip_prefix(p)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn classify_process_field(
+    raw_field: &str,
+    resolve_pid: &impl Fn(u32) -> Option<String>,
+) -> Option<ProcessClass> {
+    let (outer_name, outer_pid, inner_name, inner_pid) = split_process_and_pids(raw_field);
+    if outer_name.is_empty() {
+        return None;
+    }
+    // Prefer delegated inner process PID when present (e.g. `trustd.190(appstored.137)`),
+    // otherwise resolve the outer PID via responsible-PID -> executable path.
+    let candidate_pid = inner_pid.or(outer_pid);
+    let fallback_raw = inner_name.unwrap_or(outer_name);
+    if let Some(pid) = candidate_pid {
+        if let Some(exec_path) = resolve_pid(pid) {
+            return Some(classify_exec_path(&exec_path, fallback_raw));
+        }
+    }
+    // Fallback when PID lookup is unavailable (exited process / unit test).
+    if is_system_process(outer_name) {
+        Some(ProcessClass::System(outer_name.to_owned()))
+    } else if let Some(inner) = inner_name {
+        if is_system_process(inner) {
+            Some(ProcessClass::System(inner.to_owned()))
+        } else {
+            Some(ProcessClass::UserApp {
+                raw: inner.to_owned(),
+                display: display_app_name(inner),
+            })
+        }
+    } else {
+        Some(ProcessClass::UserApp {
+            raw: outer_name.to_owned(),
+            display: display_app_name(outer_name),
+        })
+    }
+}
+
+fn split_name_pid(s: &str) -> (&str, Option<u32>) {
+    let trimmed = s.trim();
+    match trimmed.rsplit_once('.') {
+        Some((name, pid_str)) if !name.is_empty() && is_digits(pid_str) => {
+            (name.trim(), pid_str.parse::<u32>().ok().filter(|&p| p > 0))
+        }
+        _ => (trimmed, None),
+    }
+}
+
+fn split_process_and_pids(raw: &str) -> (&str, Option<u32>, Option<&str>, Option<u32>) {
+    let trimmed = raw.trim();
+    if let Some((outer, rest)) = trimmed.split_once('(') {
+        let (outer_name, outer_pid) = split_name_pid(outer);
+        let inner_raw = rest.trim_end_matches(')').trim();
+        let (inner_name, inner_pid) = split_name_pid(inner_raw);
+        let inner_opt = (!inner_name.is_empty()).then_some(inner_name);
+        (outer_name, outer_pid, inner_opt, inner_pid)
+    } else {
+        let (outer_name, outer_pid) = split_name_pid(trimmed);
+        (outer_name, outer_pid, None, None)
     }
 }
 
@@ -717,7 +1002,6 @@ fn parse_flow_row(line: &str) -> Option<ParsedRow<'_>> {
     }
     let remote_addr = tokens[2].1;
 
-    // Locate Skywalk flags bitmap token (e.g. `tc-q------------_`, `--lq------------_`).
     let flags_idx = tokens
         .iter()
         .enumerate()
@@ -729,16 +1013,7 @@ fn parse_flow_row(line: &str) -> Option<ParsedRow<'_>> {
     }
     let flags = tokens[flags_idx].1;
 
-    // Immediately before Flags:
-    //   macOS 26/27: `... <NetIf> <Port> <Adv> <Flags>` (Adv is digits or `-`)
-    //   macOS 15:    `... <NetIf> <Port> <Flags>`
-    let (netif, port_str) = if is_digits(tokens[flags_idx - 1].1)
-        && flags_idx >= 3
-        && is_digits(tokens[flags_idx - 2].1)
-        && is_iface_name(tokens[flags_idx - 3].1)
-    {
-        (tokens[flags_idx - 3].1, tokens[flags_idx - 2].1)
-    } else if (tokens[flags_idx - 1].1 == "-" || is_digits(tokens[flags_idx - 1].1))
+    let (netif, port_str) = if (tokens[flags_idx - 1].1 == "-" || is_digits(tokens[flags_idx - 1].1))
         && flags_idx >= 3
         && is_digits(tokens[flags_idx - 2].1)
         && is_iface_name(tokens[flags_idx - 3].1)
@@ -769,7 +1044,6 @@ fn parse_flow_row(line: &str) -> Option<ParsedRow<'_>> {
         }
         cursor += 1;
     }
-    // Skip up to 2 optional RTT entries (e.g. `12`, `12ms`, `0.5ms`, `0.22 ms`, `-`).
     for _ in 0..2 {
         if cursor < tokens.len() && is_rtt_token(tokens[cursor].1) {
             let tok = tokens[cursor].1;
@@ -885,18 +1159,14 @@ fn is_rtt_token(s: &str) -> bool {
 }
 
 /// Physical network cards on macOS (`en<digits>`, avoiding any hardcoded unit
-/// literal per arch-guard DESIGN §134.2). Virtual, loopback, tunnel, peer-to-peer
-/// and bridge interfaces are excluded.
+/// name per DESIGN §134.2).
 fn is_physical_interface(netif: &str) -> bool {
-    netif
-        .strip_prefix("en")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    let bytes = netif.as_bytes();
+    bytes.len() >= 3 && &bytes[..2] == b"en" && bytes[2..].iter().all(|b| b.is_ascii_digit())
 }
 
 fn is_kernel_task(process: &str) -> bool {
-    process == "kernel_task"
-        || process.starts_with("kernel_task.")
-        || process.starts_with("kernel_task(")
+    process.starts_with("kernel_task")
 }
 
 fn is_listener_or_inactive(
@@ -905,23 +1175,25 @@ fn is_listener_or_inactive(
     local_state: Option<&str>,
     remote_state: Option<&str>,
 ) -> bool {
-    if remote_addr == "*.*" || remote_addr == "*" || flags.contains('l') {
+    if remote_addr == "*.*" || remote_addr == "*" || remote_addr.starts_with("*.") {
         return true;
     }
-    if flags
-        .bytes()
-        .any(|b| matches!(b, b'A' | b'N' | b'W' | b'T' | b'D'))
+    if flags.contains('l') || flags.contains('A') || flags.contains('N') || flags.contains('W')
+        || flags.contains('T') || flags.contains('D')
     {
         return true;
     }
-    matches!(local_state, Some("CLOSED" | "TIME_WAIT" | "LISTEN"))
-        || matches!(remote_state, Some("CLOSED" | "TIME_WAIT"))
+    for st in [local_state, remote_state].into_iter().flatten() {
+        if matches!(st, "CLOSED" | "LISTEN" | "TIME_WAIT" | "NO_TRAFFIC") {
+            return true;
+        }
+    }
+    false
 }
 
 fn strip_port(addr: &str) -> &str {
-    // skywalkctl prints `1.2.3.4.443` or `2001:db8::1.443` or `*.*`.
     match addr.rsplit_once('.') {
-        Some((ip, port)) if is_digits(port) || port == "*" => ip,
+        Some((ip, port)) if !ip.is_empty() && (port == "*" || is_digits(port)) => ip,
         _ => addr,
     }
 }
@@ -953,16 +1225,11 @@ fn is_non_routable_local_remote(remote_addr: &str) -> bool {
 
 /// Strip PID and delegated-process suffix, never keeping numeric PIDs or IPs.
 pub fn normalize_process_name(raw: &str) -> String {
-    let outer = raw.split('(').next().unwrap_or(raw).trim();
-    let without_pid = match outer.rsplit_once('.') {
-        Some((name, pid)) if !name.is_empty() && is_digits(pid) => name,
-        _ => outer,
-    };
-    without_pid.trim().to_owned()
+    let (name, _, _, _) = split_process_and_pids(raw);
+    name.to_owned()
 }
 
-/// Classify macOS system daemons (including 16-char `MAXCOMLEN` truncated names
-/// observed in `skywalkctl flow -n`) separately from user-launched applications.
+/// Fallback system-daemon classifier used only when PID->path lookup fails.
 pub fn is_system_process(name: &str) -> bool {
     const SYSTEM_DAEMONS: &[&str] = &[
         "networkservicepr",
@@ -1041,8 +1308,6 @@ pub fn is_system_process(name: &str) -> bool {
         "usernoted",
         "webbookmarksd",
         "WiFiAgent",
-        "cloudd",
-        "apsd",
         "AssetCacheLocato",
         "ControlCenter",
         "NotificationCent",
@@ -1061,186 +1326,5 @@ pub fn is_system_process(name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn en_iface(n: u32) -> String {
-        format!("en{n}")
-    }
-
-    #[test]
-    fn parses_macos_27_layout_and_separates_user_vs_system() {
-        let iface = en_iface(0);
-        let sample = format!(
-            "Proto Local Address                                 Remote Address                                InBytes      OutBytes     InPkts/InSPkts     OutPkts/OutSPkts   SvC NetIf    Port Adv Flags             Local State  Remote State Local RTT  Remote RTT Process.PID\n\
-             quic4 192.0.2.2.54000                               198.51.100.1.443                              4646         6117         18/0               19/0               BE  {iface}      25   0   tc-q------------_  MULTIPLE     MULTIPLE                           Safari.681\n\
-             quic4 192.0.2.2.54001                               198.51.100.2.443                              4646         6117         18/0               19/0               BE  {iface}      26   0   tc-q------------_  MULTIPLE     MULTIPLE                           Google Chrome H.712\n\
-             quic4 192.0.2.2.49791                               198.51.100.3.443                              5758         6850         10/0               12/0               BE  {iface}      18   0   tc-q------------_  MULTIPLE     MULTIPLE                           networkservicepr.570\n\
-             tcp4  192.0.2.2.52858                               198.51.100.4.443                              1200         3400         5/0                6/0                BE  {iface}      10   0   tc-qwe----------_  ESTABLISHED  ESTABLISHED                        trustd.190(appstored.137)\n\
-             tcp4  192.0.2.2.52859                               198.51.100.5.443                              1200         3400         5/0                6/0                BE  {iface}      1    0   tc-qwe----------_  ESTABLISHED  ESTABLISHED                        kernel_task.0(curl.900)\n\
-             quic6 *.52606                                       *.*                                           0            0            0/0                0/0                BE  {iface}      9    0   --lq------------_                                                  replicatord.519\n\
-             quic6 2001:db8:1::2.58632                           2001:db8:2::1.443                             0            0            0/0                0/0                BE  {iface}      24   0   tc-q------------_  CLOSED       CLOSED                             ClosedApp.100\n\
-             quic6 2001:db8:1::2.58633                           2001:db8:2::1.443                             100          200          2/0                3/0                BE  utun4    4    0   tc-q------------_  MULTIPLE     MULTIPLE                           TunnelApp.101\n\
-             udp4  192.0.2.2.5353                                224.0.0.251.5353                              100          200          2/0                3/0                BE  {iface}      14   0   tc-q------------_  SINGLE       SINGLE                             mDNSUser.102\n"
-        );
-        let parsed = parse_skywalk_flows(&sample);
-        assert_eq!(
-            parsed,
-            ParseOutcome::Parsed {
-                user_apps: vec!["Google Chrome H".into(), "Safari".into()],
-                user_flow_count: 2,
-                system_processes: vec!["networkservicepr".into(), "trustd".into()],
-                system_flow_count: 2,
-            }
-        );
-    }
-
-    #[test]
-    fn parses_macos_15_layout_without_adv_or_rtt() {
-        let iface = en_iface(0);
-        let sample = format!(
-            "Proto Local Address             Remote Address            InBytes  OutBytes InPkts OutPkts SvC NetIf Port Flags             Local State Remote State Process.PID\n\
-             quic6 2001:db8:1::2.59794       2001:db8:2::1.443         5051     5227     18     18      BE  {iface}   14   tc-q------------_ MULTIPLE    MULTIPLE     com.apple.WebKit.441\n\
-             tcp4  192.0.2.2.60000           198.51.100.9.443          100      200      2      3       BE  {iface}   15   tc-qweN---------_ ESTABLISHED ESTABLISHED  DeadNonviable.442\n"
-        );
-        let parsed = parse_skywalk_flows(&sample);
-        assert_eq!(
-            parsed,
-            ParseOutcome::Parsed {
-                user_apps: vec!["com.apple.WebKit".into()],
-                user_flow_count: 1,
-                system_processes: vec![],
-                system_flow_count: 0,
-            }
-        );
-        let snap = evaluate(FilterState::Empty, parsed);
-        assert_eq!(snap.status, ResidualStatus::Detected);
-        let notice = snap.panel_notice.unwrap();
-        assert!(notice.contains("Safari"), "notice={notice}");
-        assert!(notice.contains("退出再打开它就好"), "notice={notice}");
-    }
-
-    #[test]
-    fn parses_macos_26_layout_with_rtt_values() {
-        let iface = en_iface(1);
-        let sample = format!(
-            "Proto Local Address Remote Address InBytes OutBytes InPkts/InSPkts OutPkts/OutSPkts SvC NetIf Port Adv Flags Local State Remote State Local RTT Remote RTT Process.PID\n\
-             quic4 192.0.2.2.50000 198.51.100.10.443 1000 2000 5/0 6/0 BE {iface} 12 0 tc-q------------_ MULTIPLE MULTIPLE 14ms 18ms WeatherWidget.555\n"
-        );
-        let parsed = parse_skywalk_flows(&sample);
-        assert_eq!(
-            parsed,
-            ParseOutcome::Parsed {
-                user_apps: vec![],
-                user_flow_count: 0,
-                system_processes: vec!["WeatherWidget".into()],
-                system_flow_count: 1,
-            }
-        );
-        let snap = evaluate(FilterState::Empty, parsed);
-        let notice = snap.panel_notice.unwrap();
-        assert!(notice.contains("系统后台"), "notice={notice}");
-        assert!(
-            !notice.contains("退出再打开"),
-            "system-only notice must never ask user to quit system processes: {notice}"
-        );
-    }
-
-    #[test]
-    fn valid_empty_table_is_clear_while_missing_or_garbage_is_unknown() {
-        let empty_table = "Proto Local Address Remote Address InBytes OutBytes InPkts/InSPkts OutPkts/OutSPkts SvC NetIf Port Adv Flags Local State Remote State Process.PID\n";
-        let clear = evaluate(FilterState::Empty, parse_skywalk_flows(empty_table));
-        assert_eq!(clear.status, ResidualStatus::Clear);
-        assert_eq!(clear.panel_notice, None);
-
-        let perm_err = "sysctlbyname for buffer length failed: Operation not permitted\n";
-        let unk = evaluate(FilterState::Empty, parse_skywalk_flows(perm_err));
-        assert_eq!(unk.status, ResidualStatus::Unknown);
-        assert!(unk.panel_notice.is_some());
-
-        let garbage = "Proto Local Remote NetIf Port Flags Process\ncompletely broken unparseable line\n";
-        let unk2 = evaluate(FilterState::Unknown, parse_skywalk_flows(garbage));
-        assert_eq!(unk2.status, ResidualStatus::Unknown);
-        assert!(unk2.panel_notice.is_some());
-
-        // When `pf` was ALREADY present before startup, unparseable output does not false-alarm.
-        let pf_already = evaluate(FilterState::PfPresent, parse_skywalk_flows(perm_err));
-        assert_eq!(pf_already.status, ResidualStatus::Clear);
-    }
-
-    #[test]
-    fn snapshot_json_contains_no_addresses_ports_or_pids() {
-        let iface = en_iface(0);
-        let sample = format!(
-            "Proto Local Address Remote Address InBytes OutBytes InPkts/InSPkts OutPkts/OutSPkts SvC NetIf Port Adv Flags Local State Remote State Local RTT Remote RTT Process.PID\n\
-             quic4 192.0.2.88.54321 198.51.100.77.443 500 600 4/0 5/0 BE {iface} 20 0 tc-q------------_ MULTIPLE MULTIPLE Safari.9876\n\
-             quic4 192.0.2.88.54322 198.51.100.78.443 500 600 4/0 5/0 BE {iface} 21 0 tc-q------------_ MULTIPLE MULTIPLE Chrome.9877\n\
-             quic4 192.0.2.88.54323 198.51.100.79.443 500 600 4/0 5/0 BE {iface} 22 0 tc-q------------_ MULTIPLE MULTIPLE networkservicepr.9878\n"
-        );
-        let snap = evaluate(FilterState::Empty, parse_skywalk_flows(&sample));
-        let json = serde_json::to_string(&snap).unwrap();
-        for forbidden in ["192.0.2.88", "198.51.100.77", "54321", "9876", "9877", "9878"] {
-            assert!(!json.contains(forbidden), "leaked {forbidden} in {json}");
-        }
-        assert!(json.contains("Safari"));
-        assert!(json.contains("Chrome"));
-        assert!(json.contains("networkservicepr"));
-        let notice = snap.panel_notice.as_deref().unwrap();
-        assert!(notice.contains("等 2 个程序"), "notice={notice}");
-        assert!(notice.contains("另有系统自己的旧连接"), "notice={notice}");
-        let vpn_only = snap.notice_vpn_only.as_deref().unwrap();
-        assert!(vpn_only.contains("不走 Cisco VPN"), "vpn_only={vpn_only}");
-        assert!(!vpn_only.contains("断线保护"), "vpn_only must not mention 断线保护: {vpn_only}");
-        let vpn_and_prot = snap.notice_vpn_and_protection.as_deref().unwrap();
-        assert!(vpn_and_prot.contains("不走 Cisco VPN，断线保护也拦不住"), "vpn_and_prot={vpn_and_prot}");
-        let item = checkup_item(&snap);
-        assert!(item.detail.contains("开机时自动打开"), "detail={}", item.detail);
-    }
-
-    #[test]
-    fn webkit_and_safari_deduplicate_to_one_display_app_name() {
-        let iface = en_iface(0);
-        let sample = format!(
-            "Proto Local Address Remote Address InBytes OutBytes InPkts/InSPkts OutPkts/OutSPkts SvC NetIf Port Adv Flags Local State Remote State Local RTT Remote RTT Process.PID\n\
-             quic4 192.0.2.2.50001 198.51.100.1.443 100 200 1/0 1/0 BE {iface} 20 0 tc-q------------_ MULTIPLE MULTIPLE Safari.100\n\
-             quic4 192.0.2.2.50002 198.51.100.2.443 100 200 1/0 1/0 BE {iface} 21 0 tc-q------------_ MULTIPLE MULTIPLE com.apple.WebKit.101\n"
-        );
-        let snap = evaluate(FilterState::Empty, parse_skywalk_flows(&sample));
-        assert_eq!(snap.user_display_apps, vec!["Safari".to_owned()]);
-        assert_eq!(snap.user_flow_count, 2);
-        let notice = snap.panel_notice.as_deref().unwrap();
-        assert!(notice.starts_with("Safari 还有"), "should count as 1 app, got: {notice}");
-        assert!(!notice.contains("等 2 个程序"), "notice={notice}");
-    }
-
-    #[test]
-    fn parses_macos_27_spaced_rtt_units_without_corrupting_process_name() {
-        let iface = en_iface(0);
-        // Real macOS 27 `skywalkctl flow -n` prints RTT with a space before `ms`
-        // (e.g. `0.13 ms     0.22 ms`), plus `-` placeholders for missing state/RTT.
-        let sample = format!(
-            "Proto Local Address                                 Remote Address                                InBytes      OutBytes     InPkts/InSPkts     OutPkts/OutSPkts   SvC NetIf    Port Adv Flags             Local State  Remote State Local RTT  Remote RTT Process.PID\n\
-             tcp4  192.0.2.2.50101                               198.51.100.1.443                              1200         900          8/0                7/0                BE  {iface}     10   0 tc-qwe----------_ ESTABLISHED  ESTABLISHED  0.13 ms     0.22 ms parsecd.560\n\
-             tcp4  192.0.2.2.50102                               198.51.100.2.443                              800          600          4/0                3/0                BE  {iface}     11   0 tc-qwe----------_ ESTABLISHED  -            -           0.45 ms com.apple.geod.591\n\
-             quic4 192.0.2.2.50103                               198.51.100.3.14433                            2400         3600         12/0               14/0               BE  {iface}     14   0 tc-q------------_ MULTIPLE     -            -           -       quic-reminder-pr.888\n\
-             tcp4  192.0.2.2.50104                               198.51.100.4.443                              500          500          2/0                2/0                BE  {iface}     15   0 tc-qwe----------_ ESTABLISHED  ESTABLISHED  1.5 ms      2.8 ms  Google Chrome Helper.991\n"
-        );
-        let snap = evaluate(FilterState::Empty, parse_skywalk_flows(&sample));
-        assert_eq!(snap.status, ResidualStatus::Detected);
-        assert_eq!(snap.user_display_apps, vec!["Google Chrome".to_owned(), "quic-reminder-pr".to_owned()]);
-        assert_eq!(snap.user_flow_count, 2);
-        assert_eq!(snap.system_processes, vec!["com.apple.geod".to_owned(), "parsecd".to_owned()]);
-        assert_eq!(snap.system_flow_count, 2);
-        assert!(!snap.user_apps.iter().any(|a| a.contains("ms")));
-    }
-
-    #[test]
-    fn filter_state_parser_handles_all_forms() {
-        assert_eq!(parse_filter_state(Some("")), FilterState::Empty);
-        assert_eq!(parse_filter_state(Some("socket")), FilterState::Empty);
-        assert_eq!(parse_filter_state(Some("pf")), FilterState::PfPresent);
-        assert_eq!(parse_filter_state(Some("pf,ipf")), FilterState::PfPresent);
-        assert_eq!(parse_filter_state(Some("socket pf")), FilterState::PfPresent);
-        assert_eq!(parse_filter_state(None), FilterState::Unknown);
-    }
-}
+#[path = "skywalk_residuals_tests.rs"]
+mod tests;

@@ -23,12 +23,14 @@ struct DisplayConsistencyHarness {
 
     @MainActor
     static func renderColorCounts<V: View>(
-        _ view: V, width: CGFloat = 340, height: CGFloat = 88, savePNG: URL? = nil
+        _ view: V, width: CGFloat = 340, height: CGFloat = 88, savePNG: URL? = nil, lightMode: Bool = false
     ) -> (red: Int, green: Int, orange: Int) {
         let content = Group {
             if savePNG != nil {
-                view.frame(width: width, height: height)
-                    .background(Color(NSColor(red: 0.14, green: 0.14, blue: 0.15, alpha: 1)))
+                let bg = lightMode
+                    ? Color(NSColor(red: 0.95, green: 0.95, blue: 0.96, alpha: 1))
+                    : Color(NSColor(red: 0.14, green: 0.14, blue: 0.15, alpha: 1))
+                view.frame(width: width, height: height).background(bg)
             } else {
                 view.frame(width: width, height: height)
             }
@@ -38,7 +40,7 @@ struct DisplayConsistencyHarness {
             contentRect: NSRect(x: -10_000, y: -10_000, width: width, height: height),
             styleMask: [.borderless], backing: .buffered, defer: false
         )
-        window.appearance = NSAppearance(named: .darkAqua)
+        window.appearance = NSAppearance(named: lightMode ? .aqua : .darkAqua)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
@@ -477,7 +479,9 @@ struct DisplayConsistencyHarness {
               "[R4-B2] Settings remoteSnapshot round-trip agrees on switchIsOn=\(client.switchIsOn) stateLine='\(client.stateLine)'")
 
         // §163: Pre-protection Skywalk residual reminder wording matches context
-        // (dropProtection × VPN connected) and stays compact inside PanelView.
+        // (dropProtection × VPN connected), stays silent for system-only and
+        // unknown states, reports "checking" before first scan, falls back to
+        // cache on timeout, and stays compact inside PanelView (dark + light).
         let samplePre = HelperClient.PreProtectionFlows(
             status: "detected",
             filterStateBefore: "empty",
@@ -486,14 +490,54 @@ struct DisplayConsistencyHarness {
             userFlowCount: 9,
             systemProcesses: ["nsurlsessiond"],
             systemFlowCount: 2,
+            unparsedPhysicalRows: 0,
             bootSession: "test-boot",
-            panelNotice: "Safari、Google Chrome 等 4 个程序还有开 AlwaysConnect 之前的旧连接，断线保护拦不住；退出再打开它们就好。另有系统自己的连接，通常几十秒到几分钟内会自行结束，不用手动处理。",
-            noticeProtection: "Safari、Google Chrome 等 4 个程序还有开 AlwaysConnect 之前的旧连接，断线保护拦不住；退出再打开它们就好。另有系统自己的连接，通常几十秒到几分钟内会自行结束，不用手动处理。",
-            noticeVpnAndProtection: "Safari、Google Chrome 等 4 个程序还有开 AlwaysConnect 之前的旧连接，不走 Cisco VPN，断线保护也拦不住；退出再打开它们就好。另有系统自己的连接，通常几十秒到几分钟内会自行结束，不用手动处理。",
-            noticeVpnOnly: "Safari、Google Chrome 等 4 个程序还有开 AlwaysConnect 之前的旧连接，仍走本地网络，不走 Cisco VPN；退出再打开它们就好。另有系统自己的连接，通常几十秒到几分钟内会自行结束，不用手动处理。"
+            panelNotice: "Safari 等 4 个程序还有开 AlwaysConnect 之前的旧连接，断线保护拦不住；退出再打开它们就好",
+            noticeProtection: "Safari 等 4 个程序还有开 AlwaysConnect 之前的旧连接，断线保护拦不住；退出再打开它们就好",
+            noticeVpnAndProtection: "Safari 等 4 个程序还有开 AlwaysConnect 之前的旧连接，不走 Cisco VPN，断线保护也拦不住；退出再打开它们就好",
+            noticeVpnOnly: "Safari 等 4 个程序还有开 AlwaysConnect 之前的旧连接，仍走本地网络，不走 Cisco VPN；退出再打开它们就好"
         )
-        client.preProtectionFlows = samplePre
         var settings = ProfileStore.loadAppSettings()
+        // Case 0: Before first scan (preProtectionFlows == nil) -> status --json never claims "clear"
+        client.preProtectionFlows = nil
+        client.syncPreProtectionNotice()
+        let preUnchecked = ControlStatus.snapshot()["pre_protection_flows"] as? [String: Any] ?? [:]
+        check((preUnchecked["status"] as? String) != "clear" && client.preProtectionNotice == nil,
+              "[§163] unchecked preProtectionFlows never reports clear (got '\(preUnchecked["status"] ?? "nil")')")
+
+        // Case 1: System-only residuals -> panel & notifications stay completely quiet
+        client.preProtectionFlows = HelperClient.PreProtectionFlows(
+            status: "detected", filterStateBefore: "empty",
+            userApps: [], userDisplayApps: [], userFlowCount: 0,
+            systemProcesses: ["parsecd", "networkservicepr"], systemFlowCount: 3,
+            unparsedPhysicalRows: 0, bootSession: "test-boot",
+            panelNotice: nil, noticeProtection: nil, noticeVpnAndProtection: nil, noticeVpnOnly: nil
+        )
+        settings.dropProtection = true
+        ProfileStore.saveAppSettings(settings)
+        client.applyRemoteSnapshot("{\"state\":4,\"detail\":\"tunnel up\",\"helperAvailable\":true,\"networkVerdict\":\"ok\"}")
+        client.syncPreProtectionNotice()
+        let sysSnap = ControlStatus.snapshot()["pre_protection_flows"] as? [String: Any] ?? [:]
+        check(client.preProtectionNotice == nil && (sysSnap["notice"] is NSNull)
+              && (sysSnap["system_flow_count"] as? Int) == 3,
+              "[§163] system-only residuals stay silent in panel/status notice while keeping system_flow_count=3")
+
+        // Case 2: Unknown status -> panel & notifications stay quiet, status --json reports unknown
+        client.preProtectionFlows = HelperClient.PreProtectionFlows(
+            status: "unknown", filterStateBefore: "empty",
+            userApps: [], userDisplayApps: [], userFlowCount: 0,
+            systemProcesses: [], systemFlowCount: 0,
+            unparsedPhysicalRows: 1, bootSession: "test-boot",
+            panelNotice: nil, noticeProtection: nil, noticeVpnAndProtection: nil, noticeVpnOnly: nil
+        )
+        client.syncPreProtectionNotice()
+        let unkSnap = ControlStatus.snapshot()["pre_protection_flows"] as? [String: Any] ?? [:]
+        check(client.preProtectionNotice == nil && (unkSnap["status"] as? String) == "unknown"
+              && (unkSnap["unparsed_physical_rows"] as? Int) == 1,
+              "[§163] unknown status stays silent in panel while status --json reports unknown + unparsed_physical_rows=1")
+
+        // Case 3: Context-matched wording for user apps
+        client.preProtectionFlows = samplePre
         // Case A: dropProtection=false, disconnected -> no notice
         settings.dropProtection = false
         ProfileStore.saveAppSettings(settings)
@@ -519,26 +563,66 @@ struct DisplayConsistencyHarness {
         check((client.preProtectionNotice ?? "").contains("断线保护拦不住")
               && !(client.preProtectionNotice ?? "").contains("不走 Cisco VPN"),
               "[§163] dropProtection=on & blocking mentions drop protection only")
-        // Case E: Offscreen full PanelView render with preProtectionNotice stays compact (§152.3)
-        let previewPanel = PanelView(
-            manager: client,
-            profile: profile,
-            onStart: {},
-            onStop: {},
-            preview: PanelPreview(
-                speed: PanelSpeed.Totals(ready: true, total: [180_000, 42_000], vpn: [180_000, 42_000], direct: [0, 0], proxy: [0, 0]),
-                preProtectionNotice: samplePre.noticeProtection
-            )
+
+        // Case 4 (Item 8): Under load, ControlStatus.within(seconds:) times out promptly
+        // and serves the cached pre_protection_flows without blocking `status --json`.
+        let deadlineStart = Date()
+        let sem = DispatchSemaphore(value: 0)
+        Task.detached {
+            await ControlStatus.within(seconds: 0.2) {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            sem.signal()
+        }
+        let pumpUntil = Date().addingTimeInterval(1.0)
+        while sem.wait(timeout: .now()) != .success && Date() < pumpUntil {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        let elapsed = Date().timeIntervalSince(deadlineStart)
+        let cachedAfterTimeout = ControlStatus.snapshot()["pre_protection_flows"] as? [String: Any] ?? [:]
+        check(elapsed < 0.65 && (cachedAfterTimeout["user_flow_count"] as? Int) == 9,
+              "[§163] status refresh timeout falls back to cached preProtectionFlows without blocking (elapsed=\(String(format: "%.2f", elapsed))s)")
+
+        // Case 5: Offscreen full PanelView renders (dark + light) stay compact (§152.3)
+        let totals = PanelSpeed.Totals(ready: true, total: [180_000, 42_000], vpn: [180_000, 42_000], direct: [0, 0], proxy: [0, 0])
+        let previewBlock = PanelView(
+            manager: client, profile: profile, onStart: {}, onStop: {},
+            preview: PanelPreview(speed: totals, preProtectionNotice: samplePre.noticeProtection)
         )
-        let panelHost = NSHostingView(rootView: previewPanel.frame(width: 312))
-        let fittedHeight = panelHost.fittingSize.height
-        check(fittedHeight > 120 && fittedHeight <= 520,
-              "[§163] PanelView with 4-app preProtectionNotice stays compact (height=\(Int(fittedHeight))pt)")
+        let fittedBlock = NSHostingView(rootView: previewBlock.frame(width: 312)).fittingSize.height
+        check(fittedBlock > 120 && fittedBlock <= 480,
+              "[§163] PanelView with 4-app preProtectionNotice stays compact (height=\(Int(fittedBlock))pt)")
         if let dir = dumpDir {
-            let _ = renderColorCounts(
-                previewPanel, width: 312, height: max(360, ceil(fittedHeight) + 8),
-                savePNG: dir.appendingPathComponent("panel-pre-flows-dark.png")
+            let hBlock = max(360, ceil(fittedBlock) + 8)
+            _ = renderColorCounts(previewBlock, width: 312, height: hBlock,
+                                  savePNG: dir.appendingPathComponent("panel-pre-flows-dark.png"), lightMode: false)
+            _ = renderColorCounts(previewBlock, width: 312, height: hBlock,
+                                  savePNG: dir.appendingPathComponent("panel-pre-flows-light.png"), lightMode: true)
+
+            // VPN connected + drop protection ON with reminder (dark + light)
+            client.applyRemoteSnapshot("{\"state\":4,\"detail\":\"tunnel up\",\"helperAvailable\":true,\"networkVerdict\":\"ok\"}")
+            let previewVpn = PanelView(
+                manager: client, profile: profile, onStart: {}, onStop: {},
+                preview: PanelPreview(speed: totals, preProtectionNotice: samplePre.noticeVpnAndProtection)
             )
+            let hVpn = max(360, ceil(NSHostingView(rootView: previewVpn.frame(width: 312)).fittingSize.height) + 8)
+            _ = renderColorCounts(previewVpn, width: 312, height: hVpn,
+                                  savePNG: dir.appendingPathComponent("panel-pre-flows-vpn-dark.png"), lightMode: false)
+            _ = renderColorCounts(previewVpn, width: 312, height: hVpn,
+                                  savePNG: dir.appendingPathComponent("panel-pre-flows-vpn-light.png"), lightMode: true)
+
+            // System-only quiet panel (dark + light)
+            client.preProtectionFlows = nil
+            client.syncPreProtectionNotice()
+            let previewQuiet = PanelView(
+                manager: client, profile: profile, onStart: {}, onStop: {},
+                preview: PanelPreview(speed: totals, preProtectionNotice: nil)
+            )
+            let hQuiet = max(340, ceil(NSHostingView(rootView: previewQuiet.frame(width: 312)).fittingSize.height) + 8)
+            _ = renderColorCounts(previewQuiet, width: 312, height: hQuiet,
+                                  savePNG: dir.appendingPathComponent("panel-system-only-dark.png"), lightMode: false)
+            _ = renderColorCounts(previewQuiet, width: 312, height: hQuiet,
+                                  savePNG: dir.appendingPathComponent("panel-system-only-light.png"), lightMode: true)
         }
         client.preProtectionFlows = nil
         client.syncPreProtectionNotice()

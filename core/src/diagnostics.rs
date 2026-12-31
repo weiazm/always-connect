@@ -278,6 +278,7 @@ fn pre_protection_flows(row: &Value, out: &mut String) {
         return;
     }
     let status = match row["status"].as_str() {
+        Some("checking") => "正在确认",
         Some("clear") => "无残留",
         Some("detected") => "发现残留",
         Some("unknown") => "未知",
@@ -290,11 +291,22 @@ fn pre_protection_flows(row: &Value, out: &mut String) {
     };
     let user_flows = row["userFlowCount"].as_u64().unwrap_or(0);
     let sys_flows = row["systemFlowCount"].as_u64().unwrap_or(0);
-    let user_apps: Vec<String> = list(&row["userApps"]).iter().take(16).filter_map(safe_proc_name).collect();
+    let unparsed = row["unparsedPhysicalRows"].as_u64().unwrap_or(0);
+    let raw_user = if !list(&row["userDisplayApps"]).is_empty() {
+        list(&row["userDisplayApps"])
+    } else {
+        list(&row["userApps"])
+    };
+    let user_apps: Vec<String> = raw_user.iter().take(16).filter_map(safe_proc_name).collect();
     let sys_procs: Vec<String> = list(&row["systemProcesses"]).iter().take(16).filter_map(safe_proc_name).collect();
+    let extra = if unparsed > 0 {
+        format!("，未识别物理网卡记录 {unparsed} 条")
+    } else {
+        String::new()
+    };
     writeln!(
         out,
-        "开机前用户态旧连接：{status}（启动前 filter_state={before}，用户程序 {user_flows} 条 [{}]，系统后台 {sys_flows} 条 [{}]）",
+        "开机前用户态旧连接：{status}（启动前 filter_state={before}，用户程序 {user_flows} 条 [{}]，系统后台 {sys_flows} 条 [{}]{extra}）",
         user_apps.join("、"),
         sys_procs.join("、")
     )

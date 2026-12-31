@@ -8722,26 +8722,28 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 ### 163.3 用户决定与提醒方案（2026-12-31）
 - 用户明确选择**「不加开机小任务，只提醒」**（继续严守 §25.6 开机不运行我们的程序，且不杀其他进程、不做网卡 down/up、不放松断线保护、不新增自动断开 VPN）。
 - **核心逻辑全在 Rust**（`core/src/skywalk_residuals.rs`）：
-  1. **启动前采样**：`NetworkGuard::adopt_at_start` 首次触碰锚点**之前**经 `sysctlbyname("net.filter_state")` 记下启动前状态（`empty` / `pf_present` / `unknown`）；触碰完成后立即在独立短线程跑一次 `/usr/sbin/skywalkctl flow -n`。
-  2. **三时机查询，严禁后台常驻轮询**：仅在（a）后台服务启动后、（b）开始封网或连上 VPN 时、（c）用户打开面板或运行体检时查询；面板开着且正显示残留提醒时复用面板既有 2 s 活动计时器以便用户退出重开程序后 2 s 内消失，残留消失或面板关闭后立即停止（零后台唤醒）。
-  3. **macOS 15 / 26 / 27 格式解析与失败兜底**：按表头 + `NetIf / Port / [Adv] / Flags / [State] / [RTT] / Process.PID` 结构解析，过滤物理网卡（`en<数字>`）、用户态（`Port > 1` 且非 `kernel_task`）、排除监听与已失效/本地多播流；命令缺失、失败或表头/行格式不认识时（若启动前 `net.filter_state` 不含 `pf`）一律返回 `unknown` 并提示「没能确认有没有开机前的旧连接」，绝不当成没有。
-  4. **程序名映射与用户/系统分离**：把 `com.apple.WebKit*` / `com.apple.Safari*` 映回 `Safari`、`Google Chrome*` 映回 `Google Chrome` 并去重；系统后台（`networkservicepr`、`parsecd`、`com.apple.geod`、`WeatherWidget` 等）单独用一句「另有系统自己的旧连接，通常几十秒到几分钟内会自行结束，不用手动处理」说明，绝不让用户退出系统进程。
-  5. **按实际网络状态匹配措辞与通知**：
-     - 断线保护关且未连 VPN：面板不提醒、不发通知；
-     - 断线保护关且连着 VPN：只说「仍走本地网络，不走 Cisco VPN」，不提断线保护；
-     - 断线保护开且连着 VPN：说「不走 Cisco VPN，断线保护也拦不住」；
-     - 断线保护开（含封网）：说「断线保护拦不住」。
-     - 连上 VPN 或进入封网时若存在残留，经既有 `Notifier` 发一次系统通知（按 `kern.bootsessionuuid` 每次开机最多一次，不弹窗）。
+  1. **启动前采样与初始态**：`NetworkGuard::adopt_at_start` 首次触碰锚点**之前**经 `sysctlbyname("net.filter_state")` 记下启动前状态（`empty` / `pf_present` / `unknown`）；触碰完成后立即在独立短线程跑一次 `/usr/sbin/skywalkctl flow -n`。首次扫描完成前状态为 `checking` 且 `cached_snapshot_json()` 返回 `None`，绝不在未查完前误报 `clear`。
+  2. **按需查询，严禁后台常驻轮询**：仅在（a）后台服务启动后、（b）开始封网或连上 VPN 时（并安排一次性的 15 s 延迟复查，若仍有用户程序残留再发通知，避免切网瞬态误报）、（c）用户打开面板（仅在存在用户程序残留时复用既有活动计时器按 5 s 节流复查，无用户残留或关闭面板即停止）或运行体检 / CLI `status`（`ControlStatus` 并发在 0.5 s 内刷新，高负载超时回落缓存不阻塞）时查询。
+  3. **macOS 15 / 26 / 27 格式解析与严格失败兜底**：按表头 + `NetIf / Port / [Adv] / Flags / [State] / [RTT(支持带空格单位如 0.22 ms)] / Process.PID` 结构解析，过滤物理网卡（`en<数字>`）、用户态（`Port > 1` 且非 `kernel_task`）、排除监听与已失效/本地多播流。物理网卡上**任意一行**解析失败且未发现其他用户程序残留时，一律按 `unknown` 处理并在日志记录未识别条数（不记原始行与 IP）；即使启动前 `filter_state` 已含 `pf`（后台服务同次开机重启），命令失败或表头无法识别也返回 `unknown`，绝不当成 `clear`。
+  4. **按 PID 追责主程序与路径归类（PID 仅驻内存）**：用行尾 PID 在内存里经 `responsibility_get_pid_responsible_for_pid` + `proc_pidpath` 查负责它的主程序路径：`/System/Library/`、`/Library/Apple/`、`/usr/libexec/`、`/usr/sbin/`、`/sbin/`、`/usr/bin/`、`/bin/` 以及独立 `.appex/`（如桌面小组件）、`.xpc/` 自动归为系统进程；位于 `.app` 包（含 `/Applications/`、`~/Applications/`、`/System/Applications/` 及 Cryptexes 下的 `Safari.app` 等）的取最外层 `.app` 显示名，不会把 Mail 等其他程序的 `com.apple.WebKit.Networking` 误报成 Safari。仅当 PID 查不到时才回落名称判断，并将 `com.apple.WebKit*` 显示为「Safari 或其他显示网页的程序」。PID 仅在内存中使用，绝不进状态、JSON、诊断包或日志。
+  5. **不打扰原则与场景化措辞**：
+     - **仅系统残留**、**正在确认（`checking`）**、**没能确认（`unknown`）** 三种情况：**面板和系统通知一律保持安静**，只在体检、`status --json` 与诊断包里如实写出；
+     - 面板与通知**仅在存在用户可退出重开的程序残留**时出现：
+       - 断线保护关且未连 VPN：面板不提醒、不发通知；
+       - 断线保护关且连着 VPN：只说「仍走本地网络，不走 Cisco VPN」，不提断线保护；
+       - 断线保护开且连着 VPN：说「不走 Cisco VPN，断线保护也拦不住」；
+       - 断线保护开（含封网）：说「断线保护拦不住」。
+     - 连上 VPN 或进入封网后 15 s 复查若仍有用户程序残留，经既有 `Notifier` 发一次系统通知（按 `kern.bootsessionuuid` 每次开机最多一次，不弹窗）。
   6. **面板、体检、CLI、设置与诊断包**：
-     - 面板：紧凑单条提示（`lineLimit(3)`，位于滚动区 `details` 内，与 §152.3 高度锁兼容，不因网站/程序数量撑高面板）；
-     - 体检：`protection.pre_flows` 项（含在「设置 → 通用」打开「开机时自动打开」可减少这种情况的提示）；连接页「断线了怎么办」脚注同步提示；
-     - CLI：`alwaysconnect status --json` 返回脱敏 `pre_protection_flows`（`status`、`filter_state_before`、`user_apps`、`user_flow_count`、`system_flow_count`、`notice`）；
-     - 诊断包：`core/src/diagnostics.rs` 仅记录状态、启动前 `filter_state`、过滤后程序名与条数，零 IP/端口/PID；
+     - 面板：紧凑单条提示（`lineLimit(4)`，位于滚动区 `details` 内，与 §152.3 高度锁兼容，不因网站/程序数量撑高面板）；
+     - 体检：`protection.pre_flows` 项（用户程序残留或 `unknown` 标为「留意」，仅系统残留标为「提示」，无残留标为「通过」，并附在「设置 → 通用」打开「开机时自动打开」的建议）；连接页「断线了怎么办」脚注同步提示；
+     - CLI：`alwaysconnect status --json` 返回脱敏 `pre_protection_flows`（`status`、`filter_state_before`、`user_apps`、`user_flow_count`、`system_flow_count`、`unparsed_physical_rows`、`notice`）；
+     - 诊断包：`core/src/diagnostics.rs` 仅记录状态、启动前 `filter_state`、程序显示名与条数（及未识别条数），零 IP/端口/PID；
      - GitHub Actions：`scripts/ci-macos-e2e-runner.sh` 在 `macos-15` / `macos-15-intel` / `macos-26` 上只读记录 `net.filter_state` 与 `skywalkctl flow -n` 表头格式（零流表原始行与 IP）。
 
 ### 163.4 验证级别
-- **Rust 单测**（`core/src/skywalk_residuals.rs`、`core/src/diagnostics.rs`）：覆盖 macOS 15 / 26 / 27 输出格式、WebKit→Safari 去重、系统与用户分离、三种场景措辞、命令失败/格式不认识报 `unknown`、JSON 与诊断包零 IP/端口/PID 泄漏。
-- **本机构建与门禁**：`scripts/build-local.sh --tests`、`arch-guard-check.py`、`ffi-abi-check.py`、`feature-coverage-check-test.sh`、`scan.py`。
-- **离屏截图**：验证带残留提醒行的深色面板布局与高度未撑爆。
-- **虚拟机实测（`DROP-23`）**：开机前建真实 `NWConnection(.quic)`，启动 AlwaysConnect 并封网后核实 `status --json`、体检 `protection.pre_flows`、面板状态均如实报出程序名，退出探针后提醒消失、无残留时不误报，同时记录 QUIC 漏包作为已知限制。
+- **Rust 单测**（`core/src/skywalk_residuals_tests.rs`、`core/src/diagnostics.rs`）：覆盖 macOS 15 / 26 / 27（含带空格 RTT 单位）输出格式、PID→主程序路径归类（Mail 的 WebKit 不误报 Safari、未知 `/System/Library` 守护进程与 `.appex` 自动归系统、无 PID 时 WebKit 退回「Safari 或其他显示网页的程序」）、仅系统残留与 `unknown` 面板静默、单条未识别物理网卡行与 `PfPresent` 失败报 `unknown`、未查前为 `checking` 且缓存返回 `None`、JSON 与诊断包零 IP/端口/PID 泄漏。
+- **本机构建与门禁**：`scripts/build-local.sh --tests`、`scripts/display-consistency-test.sh`（含 `ControlStatus` 超时回落缓存断言与四态措辞矩阵）、`arch-guard-check.py`、`ffi-abi-check.py`、`feature-coverage-check-test.sh`、`scan.py`。
+- **离屏截图（深色 + 浅色）**：验证封网提醒、连上 VPN 提醒与仅系统残留静默三种面板的深/浅色布局与紧凑高度（§152.3）。
+- **虚拟机实测（`DROP-23`）**：开机前建真实 `NWConnection(.quic)`（含普通程序与伪装为 `com.apple.WebKit.Networking` 的非 Safari `.app`），启动 AlwaysConnect 并封网后核实 `status --json`、体检 `protection.pre_flows`、脱敏诊断包均如实报出程序名且不误报为 Safari；两探针退出后即使仍有系统后台残留，面板/通知 `notice` 归 `null` 保持安静；`net.filter_state` 含 `pf` 后新建 QUIC 零误报；同时如实记录 QUIC 漏包作为已知限制。
 - **GitHub 机器只读核验（未运行，待推 PR 后由 CI 执行）**：`macos-15`、`macos-15-intel`、`macos-26` 的 `net.filter_state` 与 `skywalkctl flow -n` 表头格式检查。

@@ -167,6 +167,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         var userFlowCount: Int
         var systemProcesses: [String]
         var systemFlowCount: Int
+        var unparsedPhysicalRows: Int?
         var bootSession: String?
         var panelNotice: String?
         var noticeProtection: String?
@@ -184,10 +185,14 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     @Published var preProtectionFlows: PreProtectionFlows?
     @Published var preProtectionNotice: String?
 
-    /// Context-matched reminder text: never mentions 断线保护 when it is off,
-    /// and stays nil when both VPN and drop protection are off (§163).
+    /// Context-matched reminder text: ONLY shown when user-quittable apps have
+    /// residual flows (system-only, checking, and unknown stay quiet in panel &
+    /// notifications), never mentions 断线保护 when it is off, and stays nil when
+    /// both VPN and drop protection are off (§163).
     var activePreProtectionNotice: String? {
-        guard let flows = preProtectionFlows else { return nil }
+        guard let flows = preProtectionFlows,
+              flows.status == "detected",
+              flows.userFlowCount > 0 else { return nil }
         if showsConnected {
             return protectsDrops ? (flows.noticeVpnAndProtection ?? flows.panelNotice) : flows.noticeVpnOnly
         }
@@ -200,6 +205,23 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     func syncPreProtectionNotice() {
         let next = activePreProtectionNotice
         if preProtectionNotice != next { preProtectionNotice = next }
+    }
+
+    /// One-shot 15 s delayed check before notifying on connect/block (§163):
+    /// many pre-boot flows drop on their own right after network transition;
+    /// re-checking once after 15 s avoids transient notifications without polling.
+    var preProtectionNotifyWork: DispatchWorkItem?
+
+    func schedulePreProtectionNotificationCheck() {
+        preProtectionNotifyWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.preProtectionNotifyWork = nil
+            guard self.showsConnected || self.protectsDrops || self.networkHeld else { return }
+            self.refreshPreProtectionFlows(notifyIfNeeded: true)
+        }
+        preProtectionNotifyWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
     }
     @Published var egressLine: String?
     @Published var egressLevel: EgressProtection.Level = .unknown
@@ -792,7 +814,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         syncPreProtectionNotice()
         if (parsed == .connected && old != .connected) || (networkHeld && old == .disconnected) {
-            refreshPreProtectionFlows(notifyIfNeeded: true)
+            refreshPreProtectionFlows(notifyIfNeeded: false)
+            schedulePreProtectionNotificationCheck()
+        } else if parsed == .disconnected && !networkHeld {
+            preProtectionNotifyWork?.cancel()
+            preProtectionNotifyWork = nil
         }
         updateHoldReminder()
         // Session info (DESIGN.md §十九): the retry count is live
