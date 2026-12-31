@@ -1293,7 +1293,7 @@ wait_for(observer_limit, 'The guest observer exceeded its deadline') do
       when 'renew-dhcp'
         raise 'Unexpected DHCP renewal request' unless case_id == 'DROP-02' && worker&.alive? && route
         answer(directory, name, account, dhcp_renew(account, route))
-      when 'restore-dhcp-service'
+      when /\Arestore-dhcp-service(?:-[0-9]{1,2})?\z/
         allowed = (%w[DROP-05 DROP-06].include?(case_id) && File.file?(File.join(directory, 'capture-result.reply'))) ||
                   %w[OFF-01 CHAOS-01 OWN-TUN-35 OWN-TUN-37].include?(case_id) ||
                   (case_id == 'DROP-02' && File.file?(File.join(directory, 'renew-dhcp.reply')))

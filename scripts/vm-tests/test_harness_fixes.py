@@ -968,7 +968,7 @@ puts JSON.generate({ helper_ok: helper_ok, helper_stale: helper_stale, cases: ca
         self.assertIn("id == 'OFF-01' ||", body)
         self.assertNotIn("(id == 'OFF-01' && !https_probe", body)
         obs_src = (Path(__file__).parent / "protection_cases.py").read_text()
-        obs_start = obs_src.index("when 'restore-dhcp-service'")
+        obs_start = obs_src.index("when /\\Arestore-dhcp-service(?:-[0-9]{1,2})?\\z/")
         obs_end = obs_src.index("rescue StandardError", obs_start)
         obs_body = obs_src[obs_start:obs_end]
         self.assertIn("target_route = route || (%w[OFF-01 CHAOS-01 OWN-TUN-35 OWN-TUN-37].include?(case_id) ? network : nil)", obs_body)
