@@ -882,7 +882,8 @@ def case_chaos_01(scratch)
               protection_request(id, req_name, seconds: 34)
               unless overlap_next
                 wait_until(20, 'App did not reconnect to restarted helper') do
-                  connected_timed_capture(CLI, '--json', 'status', limit: 3)[:ok]
+                  connected_timed_capture(CLI, '--json', 'status', limit: 3)[:ok] &&
+                    connected_timed_capture(CLI, '--json', 'logs', '--source', 'helper', '--since', '60s', limit: 4)[:ok]
                 end
               end
             when 'freeze_helper'
