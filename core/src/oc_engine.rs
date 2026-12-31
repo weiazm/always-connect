@@ -656,6 +656,8 @@ pub(super) struct LiveChild {
     pub(super) alive: Arc<AtomicBool>,
     pub(super) has_tunnel: bool,
     pub(super) stop_signaled: bool,
+    /// No thread could start to end this child if it ignores the signal (§169).
+    pub(super) kill_unarmed: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]

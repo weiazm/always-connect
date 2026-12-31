@@ -2987,3 +2987,108 @@ fn r5_1_every_blocking_load_entry_point_is_registered_and_clears_old_states() {
     let expected_static: BTreeSet<&'static str> = BLOCKING_ENTRY_POINTS.iter().copied().collect();
     assert_eq!(exercised, expected_static);
 }
+
+/// §169: a grace clock whose thread could not start.
+struct GraceFixture {
+    _dir: tempfile::TempDir,
+    guard: Arc<Guard>,
+    fired: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl GraceFixture {
+    fn new(grace: Duration) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = write_pfctl_stub(dir.path(), "");
+        let guard = Arc::new(Guard::new(Settings { support_dir: dir.path().to_owned(), boot: Some("B1".into()),
+            grace, pfctl: Some(tool.to_string_lossy().into_owned()) }));
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&fired);
+        guard.set_on_grace_expired(Arc::new(move || { count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+        guard.owner_attached();
+        let holder = guard.new_own_holder();
+        let inputs = Inputs { tunnel_if: "utun5".into(), gateway_ips: vec!["192.0.2.1".into()], physical_if: "en0".into(), ..Inputs::default() };
+        assert_eq!(guard.apply(&holder, false, &inputs), None);
+        Self { _dir: dir, guard, fired }
+    }
+
+    fn fired(&self) -> usize { self.fired.load(std::sync::atomic::Ordering::SeqCst) }
+    fn clock(&self) -> Option<Grace> { self.guard.state.lock().unwrap().grace }
+    fn wait_fired(&self) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while self.fired() == 0 && Instant::now() < limit { std::thread::sleep(Duration::from_millis(5)); }
+        assert_eq!(self.fired(), 1);
+    }
+}
+
+#[test]
+fn grace_without_a_thread_goes_on_with_the_time_left() {
+    let f = GraceFixture::new(Duration::from_millis(600));
+    crate::threads::fail_next("ac-guard-grace", 1);
+    let left_at = Instant::now();
+    assert!(f.guard.owner_lost(false));
+    let armed = f.clock().expect("the clock runs even without a thread");
+    assert!(!armed.ticking);
+    std::thread::sleep(Duration::from_millis(200));
+    f.guard.check_grace();
+    let resumed = f.clock().expect("not released early");
+    assert!(resumed.ticking);
+    assert_eq!(resumed.deadline, armed.deadline, "still counts from when the App left");
+    assert_eq!(f.fired(), 0, "not released early");
+    f.wait_fired();
+    assert!(left_at.elapsed() >= Duration::from_millis(600));
+    assert!(f.guard.is_holding_locked(), "the clock itself never touches the rules");
+}
+
+#[test]
+fn grace_ends_from_the_check_when_no_thread_ever_starts() {
+    let f = GraceFixture::new(Duration::from_millis(80));
+    crate::threads::fail_next("ac-guard-grace", usize::MAX);
+    crate::threads::fail_next("ac-guard-release", usize::MAX);
+    f.guard.owner_lost(false);
+    f.guard.check_grace();
+    assert_eq!(f.fired(), 0, "not released early");
+    std::thread::sleep(Duration::from_millis(100));
+    f.guard.check_grace();
+    assert_eq!(f.fired(), 1);
+    f.guard.check_grace();
+    assert_eq!(f.fired(), 1, "one release per clock");
+}
+
+#[test]
+fn grace_without_a_thread_stops_when_the_app_returns_or_the_hold_is_released() {
+    for released in [false, true] {
+        let f = GraceFixture::new(Duration::from_millis(80));
+        crate::threads::fail_next("ac-guard-grace", 1);
+        f.guard.owner_lost(false);
+        if released { assert!(!f.guard.release(None, reason::USER)); } else { f.guard.owner_attached(); }
+        std::thread::sleep(Duration::from_millis(100));
+        f.guard.check_grace();
+        assert!(f.clock().is_none());
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(f.fired(), 0, "released={released}");
+    }
+}
+
+#[test]
+fn a_grace_thread_does_nothing_after_the_release() {
+    let f = GraceFixture::new(Duration::from_millis(120));
+    f.guard.owner_lost(false);
+    assert!(f.clock().is_some_and(|c| c.ticking));
+    assert!(!f.guard.release(None, reason::USER));
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(f.fired(), 0);
+    assert!(!f.guard.is_holding_locked());
+}
+
+#[test]
+fn firewall_commands_work_when_no_helper_thread_starts() {
+    let f = GraceFixture::new(Duration::from_secs(120));
+    for name in ["ac-pfctl-in", "ac-pfctl-out", "ac-pfctl-err"] { crate::threads::fail_next(name, usize::MAX); }
+    let rules = f._dir.path().join("rules");
+    let holder = f.guard.new_own_holder();
+    let inputs = Inputs { tunnel_if: "utun6".into(), gateway_ips: vec!["192.0.2.2".into()], physical_if: "en0".into(), ..Inputs::default() };
+    assert_eq!(f.guard.apply(&holder, false, &inputs), None);
+    assert!(std::fs::read_to_string(&rules).unwrap().contains("192.0.2.2"), "rules reached pfctl without a writer thread");
+    assert!(!f.guard.release(None, reason::USER), "released without threads");
+    assert_eq!(std::fs::read_to_string(&rules).unwrap(), "");
+}

@@ -30,12 +30,14 @@ use crate::lock_order::{LockRank, OrderedCondvar, OrderedMutex, OrderedMutexGuar
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod grace;
 mod login_deadline;
 mod login_flow;
 mod login_networks;
 mod pfctl;
 mod state_cleanup;
 pub use login_deadline::LoginDeadlineStatus;
+use grace::Grace;
 use login_deadline::LoginDeadline;
 use login_networks::{lan_left_out, own_lan_addresses, LoginNetworks};
 use pfctl::{PfStatus, Pfctl, PFCTL_UNLOAD_LIMIT};
@@ -229,8 +231,8 @@ struct State {
     suppressed_own_generation: u64,
     active_own: Option<String>,
     owner_present: bool,
-    /// Grace clock: Some(generation) while one runs.
-    grace: Option<u64>,
+    /// Grace clock: Some while one runs.
+    grace: Option<Grace>,
     grace_generation: u64,
     dtls_flow_generation: u64,
     login_deadline: Option<LoginDeadline>,
@@ -1238,41 +1240,6 @@ impl Guard {
             reason::UPGRADE => crate::event_history::Detail::Upgrade,
             _ => crate::event_history::Detail::Other,
         }
-    }
-
-    fn start_grace(self: &Arc<Self>, s: &mut State) {
-        if s.grace.is_some() {
-            return;
-        }
-        s.grace_generation += 1;
-        let generation = s.grace_generation;
-        s.grace = Some(generation);
-        let me = Arc::clone(self);
-        let grace = self.settings.grace;
-        let _ = std::thread::Builder::new().name("ac-guard-grace".into()).stack_size(64 * 1024).spawn(move || {
-            let deadline = std::time::Instant::now() + grace;
-            let mut st = me.state.lock().unwrap();
-            loop {
-                if st.grace != Some(generation) {
-                    return; // cancelled or replaced
-                }
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                st = me.grace_wake.wait_timeout(st, left).unwrap().0;
-            }
-            st.grace = None;
-            if st.owner_present {
-                return;
-            }
-            drop(st);
-            log(&format!("guard: no App for {} s, releasing", grace.as_secs()));
-            let hook = me.on_grace_expired.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                std::thread::spawn(move || hook());
-            }
-        });
     }
 
     fn ensure_dir(&self) {

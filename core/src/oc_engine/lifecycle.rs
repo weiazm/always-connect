@@ -89,22 +89,24 @@ impl Shared {
             live.stop_signaled = true;
             (live.pid, live.generation, Arc::clone(&live.alive), live.has_tunnel)
         };
-        let (pid, _generation, alive, has_tunnel) = target;
+        let (pid, generation, alive, has_tunnel) = target;
         unsafe { libc::kill(pid, if keep_session { libc::SIGHUP } else { libc::SIGTERM }) };
         let grace = if has_tunnel { 3.0 } else { 1.0 };
-        let _ = std::thread::Builder::new()
-            .name("ac-stop-kill".into())
-            .stack_size(32 * 1024)
-            .spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs_f64(grace);
-                while Instant::now() < deadline {
-                    if !alive.load(Ordering::SeqCst) { return; }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                if alive.load(Ordering::SeqCst) {
-                    Engine::kill_child_group(pid);
-                }
-            });
+        let started = crate::threads::start("ac-stop-kill", 32 * 1024, move || {
+            let deadline = Instant::now() + Duration::from_secs_f64(grace);
+            while Instant::now() < deadline {
+                if !alive.load(Ordering::SeqCst) { return; }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if alive.load(Ordering::SeqCst) {
+                Engine::kill_child_group(pid);
+            }
+        });
+        if started.is_err() {
+            if let Some(live) = self.child_pid.lock().unwrap().as_mut().filter(|l| l.generation == generation) {
+                live.kill_unarmed = true;
+            }
+        }
     }
 
     pub(super) fn publish(&self, c: &Core) {
@@ -673,6 +675,12 @@ impl Shared {
         self.install_manual_flag(c);
         if c.child_alive() {
             self.signal_child_stop(keep_session);
+            // No thread to end a child that ignores the signal: the engine does (§169).
+            let unarmed = self.child_pid.lock().unwrap().as_ref()
+                .filter(|l| l.kill_unarmed).map(|l| (l.pid, l.generation));
+            if let Some((pid, generation)) = unarmed {
+                self.after(Self::stop_kill_grace(c), Event::StopKill { pid, generation });
+            }
         } else {
             self.finish_manual_stop(c);
         }

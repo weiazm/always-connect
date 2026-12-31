@@ -108,6 +108,7 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
             guard let self else { return }
             ac_network_events_flush(0)
             HelperSession.trimLog()
+            NetworkGuard.shared.checkGrace()
             self.stepIdleExit(checks: &self.idleChecks, retries: &self.idleLedgerRetries, allowLedgerRetry: true)
         }
         timer.resume()

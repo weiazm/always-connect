@@ -110,6 +110,7 @@ fn round2_oc_engine_and_hand_back_mutants_killed() {
         alive: alive.clone(),
         has_tunnel: false,
         stop_signaled: false,
+        kill_unarmed: false,
     });
     engine.kill_child();
     assert!(sleeper.try_wait().unwrap().is_none(), "alive=false must not signal child");

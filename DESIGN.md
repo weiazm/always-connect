@@ -8758,3 +8758,33 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **离屏截图（深色 + 浅色）**：验证封网提醒、连上 VPN 提醒与仅系统残留静默三种面板的深/浅色布局与紧凑高度（§152.3）。
 - **虚拟机实测（`DROP-23`）**：开机前建真实 `NWConnection(.quic)`（含普通程序与伪装为 `com.apple.WebKit.Networking` 的非 Safari `.app`），启动 AlwaysConnect 并封网后核实 `status --json`、体检 `protection.pre_flows`、脱敏诊断包均如实报出程序名且不误报为 Safari；两探针退出后即使仍有系统后台残留，面板/通知 `notice` 归 `null` 保持安静；`net.filter_state` 含 `pf` 后新建 QUIC 零误报；同时如实记录 QUIC 漏包作为已知限制。
 - **GitHub 机器只读核验（未运行，待推 PR 后由 CI 执行）**：`macos-15`、`macos-15-intel`、`macos-26` 的 `net.filter_state` 与 `skywalkctl flow -n` 表头格式检查。
+
+## 一百六十九、系统起不了线程时，放行与断开收尾照样完成（2026-12-31）
+
+### 169.1 起因
+- 对账时读代码发现：App 离开后的 2 分钟放行计时靠一个单独的线程，起线程失败被忽略。计时标记已经记下，线程却没有，之后也不会再起，网络会一直封到 App 回来。只有系统或本进程的线程耗尽时才会碰到，没有在真实环境里复现过。0.7.33 也有。
+- 顺着查 `core/src` 里所有起线程的地方，负责放行、恢复直连、断开收尾的还有四处，同批处理（169.2）；其余见 169.3。
+
+### 169.2 做法
+- **放行计时**（`network_guard/grace.rs`）：截止时刻在 App 离开那一刻就定下，和有没有线程无关。起线程失败时记日志，由后台服务每 15 秒的检查（`check_grace`）补起，用剩余时间，不重新计时；到了截止时刻还起不来，就由这次检查直接放行，最多晚 15 秒左右。App 已回来或已经放行时计时作废，迟到的线程按编号核对后直接退出。计时本身不碰防火墙，只通知后台服务走正常的放行流程。
+- **放行通知**：原来为它另起一个线程，起不来会崩掉计时线程。现在起不来就在当前线程通知。
+- **`pfctl`、`route`、`scutil`**（`pfctl.rs`、`child_io.rs` 的 `run_bounded`）：原来用辅助线程收发数据，起不来会直接崩溃。现在起不来就在当前线程收发，时限不变。
+- **结束不听话的 `openconnect`**（`ac-stop-kill`）：线程起不来时，由引擎自己的定时器到点结束它。
+- **等 `openconnect` 退出**（`ac-engine-wait`）：改成先起线程、再启动 `openconnect`。线程起不来就按启动失败重试，不会留下一个没人知道它已退出的进程。
+- 起线程统一经 `core/src/threads.rs`，只有测试能注入失败。
+
+### 169.3 其余「起线程失败被忽略」的地方（只列出，没有改）
+| 位置 | 失败后的影响 |
+|---|---|
+| `ac-engine-netwatch`（`split.rs`） | 这次连接不再跟随换网，也没有 60 秒的防火墙复查；重连后恢复 |
+| `ac-path-probe`、`ac-portal-probe`（`split.rs`） | 本次连接不再探测网关，断网换路和酒店登录页的提示不出现 |
+| `ac-engine-pipe`（`process.rs`） | 读不到 `openconnect` 的输出，它会因管道关闭退出，引擎照常重试 |
+| `ac-engine`（`oc_engine.rs`） | 直接崩溃，后台服务由系统重新拉起并接管拦截 |
+| `ac-proxy-handover`、`ac-proxy-idle`、`ac-proxy-watch`、`ac-proxy-retry`、`ac-proxy-address`（`split_proxy/managed`） | 代理进程晚收回，或出错后不自动重试；断开和退出时照样结束它 |
+| `ac-proxy-stderr`、`ac-proxy-reprobe`、`egress-steer` | 少一条出错原因，或少一次重测、换地址 |
+| `ac-skywalk-check`、`ac-dns-self-probe`、`ac-network-snapshot` | 少一次提醒、自检或留证 |
+| 体检与出口检测里的并发检查（`network_check.rs`、`proxy_only.rs`、`leak_probe.rs`） | 用的是会崩溃的写法；只在手动体检或检测时运行 |
+
+### 169.4 验证级别
+- Rust 单测 `DROP-24`：注入起线程失败，覆盖按剩余时间补起、一直起不来时到点放行、App 回来或放行后不再计时、无辅助线程时防火墙与系统命令照常完成、忽略停止信号的 `openconnect` 被结束、没有等待线程时不启动 `openconnect`。去掉修复后 6 条失败。
+- 没有在真实系统上耗尽线程验证。常驻开销：没有新增计时器，只在已有的 15 秒检查里多看一次状态。

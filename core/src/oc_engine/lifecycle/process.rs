@@ -344,7 +344,30 @@ impl Shared {
         c.driver.on_authenticated();
         let label = if c.fed == Credential::Cookie { "cookie" } else { "password" };
         self.report(c, &format!("spawning openconnect (attempt {}, credential {label})", c.attempts));
-        let mut child = match crate::child_io::spawn(&mut cmd) {
+        // The thread that notices openconnect's end comes first: without it a
+        // child would run that this engine can never see finish (§169).
+        type Running = (std::process::Child, u64, Arc<AtomicBool>, mpsc::Receiver<()>);
+        let (running_tx, running_rx) = mpsc::channel::<Running>();
+        let me = Arc::downgrade(self);
+        let waiter = crate::threads::start("ac-engine-wait", 64 * 1024, move || {
+            let Ok((mut child, generation, alive, done_rx)) = running_rx.recv() else { return };
+            let _ = child.wait();
+            alive.store(false, Ordering::SeqCst);
+            // What the pipes still hold first — but never wait on a write
+            // end something else inherited (a hang is worse than a lost
+            // straggler line; the deciding lines come well before exit).
+            let deadline = Instant::now() + Duration::from_millis(500);
+            for _ in 0..2 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if done_rx.recv_timeout(left).is_err() {
+                    break;
+                }
+            }
+            if let Some(me) = me.upgrade() {
+                me.send(Event::Exited { generation });
+            }
+        });
+        let mut child = match waiter.and_then(|()| crate::child_io::spawn(&mut cmd)) {
             Ok(child) => child,
             Err(e) => {
                 wipe(&mut credential);
@@ -363,6 +386,7 @@ impl Shared {
             alive: Arc::clone(&alive),
             has_tunnel: false,
             stop_signaled: false,
+            kill_unarmed: false,
         });
         c.out_buffer.clear();
         c.err_buffer.clear();
@@ -412,24 +436,7 @@ impl Shared {
             });
         }
         drop(done_tx);
-        let me = Arc::downgrade(self);
-        let _ = std::thread::Builder::new().name("ac-engine-wait".into()).stack_size(64 * 1024).spawn(move || {
-            let _ = child.wait();
-            alive.store(false, Ordering::SeqCst);
-            // What the pipes still hold first — but never wait on a write
-            // end something else inherited (a hang is worse than a lost
-            // straggler line; the deciding lines come well before exit).
-            let deadline = Instant::now() + Duration::from_millis(500);
-            for _ in 0..2 {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if done_rx.recv_timeout(left).is_err() {
-                    break;
-                }
-            }
-            if let Some(me) = me.upgrade() {
-                me.send(Event::Exited { generation });
-            }
-        });
+        let _ = running_tx.send((child, generation, alive, done_rx));
     }
 
     // MARK: Output

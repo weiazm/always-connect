@@ -9021,6 +9021,32 @@ refs = ["DESIGN §156.4"]
 notes = "2026-12-31 review4-b R4-B4：更新收尾的最后一遍清理对所有子进程发 SIGTERM，剩下的 openconnect 会登出，更新后多要一次手机确认（0.7.33 也有）。"
 
 [[case]]
+id = "DROP-24"
+feature = "drop-protection"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test network_guard"
+timeout_sec = 180
+title = "系统起不了线程时，App 离开 2 分钟后照样恢复直连，断开也能收尾"
+run = [
+  "cd core && cargo test network_guard",
+  "cd core && cargo test child_io",
+  "cd core && cargo test oc_engine::storm_tests",
+]
+expect = [
+  "计时线程起不来时，后台服务的定期检查按剩余时间接着计；一直起不来也在时间到后放行，不提前",
+  "App 已回来或已经放行后，不会再有计时动作",
+  "清防火墙规则、恢复路由和 DNS 的命令没有辅助线程也能完成；忽略停止信号的 openconnect 仍会被结束",
+]
+refs = ["DESIGN §一百六十九"]
+notes = "2026-12-31 对账时读代码发现：起线程失败被忽略，放行计时永远不走。没有在真实环境里碰到过。"
+
+[[case]]
 id = "EDGE-06"
 feature = "split-direct"
 type = "regression"
