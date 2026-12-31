@@ -139,15 +139,50 @@ end
 def case_obs_01(scratch)
   previous = obs_incidents.map { |row| row['id'] }
   incident = nil
-  receipt = vm_fault_run(scratch, seconds: 120, offline: 55) do |finish|
-    VMFaults.with_fault('router-arp', seconds: 40) do
-      incident = wait_until(30, 'No automatic router ARP snapshot within 30 seconds') do
-        Open3.capture3('/sbin/ping', '-c', '1', '-W', '350', '203.0.113.31')
-        row = obs_incidents.find { |entry| entry['reason'] == 'router-arp-failure' && !previous.include?(entry['id']) }
-        if row
-          log = cli_json('logs', '--source', 'helper', '--since', '2m').dig('result', 'lines')
-          row if log.any? { |line| line.include?('[net] router-arp-failure') }
+  seen_snapshot = nil
+  receipt = vm_fault_run(scratch, seconds: 140, offline: 75) do |finish|
+    VMFaults.with_fault('router-arp', seconds: 55) do
+      # Product writes the router-arp-failure snapshot immediately, but buffers
+      # `[net] router-arp-failure` for WINDOW=10s and flushes on HelperDaemon's
+      # idleTimer (15s repeating + 3s leeway). Wait 45s to cover worst-case ARP
+      # detection + aggregation + flush phase, and dump incidents + helper logs
+      # on timeout while separating missing snapshot from missing log line.
+      begin
+        incident = wait_until(45, 'No automatic router ARP snapshot within 45 seconds') do
+          Open3.capture3('/sbin/ping', '-c', '1', '-W', '350', '203.0.113.31')
+          row = obs_incidents.find { |entry| entry['reason'] == 'router-arp-failure' && !previous.include?(entry['id']) }
+          if row
+            seen_snapshot ||= row
+            log = cli_json('logs', '--source', 'helper', '--since', '2m').dig('result', 'lines') || []
+            row if log.any? { |line| line.include?('[net] router-arp-failure') }
+          end
         end
+      rescue RuntimeError
+        current = begin
+          obs_incidents
+        rescue StandardError
+          []
+        end
+        new_incidents = current.reject { |entry| previous.include?(entry['id']) }
+        seen_snapshot ||= new_incidents.find { |entry| entry['reason'] == 'router-arp-failure' }
+        helper_lines = begin
+          cli_json('logs', '--source', 'helper', '--since', '3m').dig('result', 'lines') || []
+        rescue StandardError
+          []
+        end
+        message = if seen_snapshot
+                    'Router ARP snapshot was recorded, but [net] router-arp-failure did not flush to helper log within 45 seconds'
+                  else
+                    'No automatic router ARP snapshot within 45 seconds'
+                  end
+        raise VMFaults::Error.new(
+          'fail',
+          message,
+          snapshot_id: seen_snapshot&.dig('id'),
+          new_incidents: new_incidents.first(10),
+          service_log: own_log_excerpt(helper_lines, limit: 40, pattern: /\[net\]|snapshot|incident|arp|router|\[guard\]|\[service\]/i),
+          service_log_tail: own_log_excerpt(helper_lines, limit: 12, pattern: /./)
+        )
       end
     end
     wait_until(18, 'The restored router did not pass the checkup') do

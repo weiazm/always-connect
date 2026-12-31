@@ -166,24 +166,22 @@ class _ShareImportConsole:
     def open_preview(self, filename, *, downloads=False):
         from lifecycle_cases import _open_panel
 
-        read_panel = _open_panel(self.guest)
-
-        def settings_button():
-            rows = read_panel()
-            footer = max((row for row in rows if "恢复网络" in row["text"]),
-                         key=lambda row: row["y"], default=None)
-            if footer is None:
-                return None
-            x, y = footer["x"], footer["y"]
-            settings = next(
-                (row for row in rows
-                 if row["text"].strip() in {"设置", "没置"}
-                 and 0.04 < x - row["x"] < 0.25 and abs(row["y"] - y) < 0.022),
-                None,
-            )
-            return settings or {"x": max(0.0, x - 0.15), "y": y}
-
-        self.click(self.host.await_condition(9, "The menu panel toolbar was not visible", settings_button))
+        _open_panel(self.guest)
+        # Use word-level OCR (`self.rows("恢复网络")` / `self.rows("设置")`) rather
+        # than whole-line OCR from `_open_panel`: Vision merges the toolbar line
+        # into one string ("※ 设置 山 诊断包⑤ 恢复网络"), whose line center would
+        # shift `x - 0.15` off the left edge of the panel.
+        footer = self.host.await_condition(
+            9, "The menu panel toolbar was not visible",
+            lambda: max(self.rows("恢复网络"), key=lambda row: row["y"], default=None),
+        )
+        x, y = footer["x"], footer["y"]
+        settings = next(
+            (row for label in ("设置", "没置") for row in self.rows(label)
+             if max(0.0, x - 0.23) <= row["x"] <= x - 0.04 and abs(row["y"] - y) < 0.022),
+            None,
+        )
+        self.click(settings or {"x": max(0.0, x - 0.15), "y": y})
         self.click(self.wait("通用", 12))
         for _ in range(4):
             row = self.visible("导入…")

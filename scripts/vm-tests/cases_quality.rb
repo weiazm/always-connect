@@ -241,7 +241,11 @@ def case_egr_16(scratch)
     quality_stage(id, 'restart')
     wait_until(15, 'The matching service did not return') { cli_json('status').dig('helper', 'matches_bundle') }
     cli('egress', 'set', 'off')
-    quality_stage(id, 'paused', vm_egress_status.slice('on', 'active', 'level'))
+    paused_status = wait_until(5, 'The CLI did not report paused protection') do
+      st = vm_egress_status.slice('on', 'active', 'level')
+      st if !st['on'] && !st['active']
+    end
+    quality_stage(id, 'paused', paused_status)
     { normal_and_blocked_at_origin: true, egress_paused: true }
   end
 end
