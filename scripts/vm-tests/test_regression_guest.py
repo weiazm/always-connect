@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -38,8 +39,10 @@ class RegressionGuestTests(unittest.TestCase):
                                     call=lambda *args, **kwargs: SimpleNamespace(stdout="26.6"))
             run(guest, output)
 
-        host = SimpleNamespace(clone_test=clone,
-                               run_case=lambda _g, _o, row_id, _dns: {"status": next(results[row_id])})
+        import host as real_host
+        run_case = getattr(self, "run_case", None) or (lambda _g, _o, row_id, _dns: {"status": next(results[row_id])})
+        host = SimpleNamespace(clone_test=clone, run_case=run_case, failure_report=real_host.failure_report,
+                               _format_error_detail=real_host._format_error_detail)
         unit = Unit("mixed", (row("PRX-01"), row("DNS-01", group="dns")), "shared")
         with (
             patch.object(regression_guest, "prepare_fixtures", return_value=nullcontext()),
@@ -57,6 +60,29 @@ class RegressionGuestTests(unittest.TestCase):
         self.assertEqual(self.boots, ["guest-1"])
         self.assertEqual(self.checkpoints, [("PRX-01",), ("DNS-01",)])
         self.assertTrue(all(item["status"] == "pass" for item in report["cases"].values()))
+
+    def test_a_case_stopped_by_a_command_keeps_the_command_and_its_output(self):
+        # DNS-23, 2026-12-31: the batch report said only "CalledProcessError" and
+        # the clone's files were gone, so the failing command was never known.
+        import host as real_host
+
+        def stopped(_guest, _output, _case, _dns):
+            raise subprocess.CalledProcessError(
+                36, ("ssh", "guest", "/usr/bin/security", "import", "-P", real_host.CSTP_KEYCHAIN_PASSWORD),
+                output="1 key read\n", stderr="first line\nSecKeychainItemImport: not permitted\n")
+
+        self.run_case = stopped
+        report = self._shared_run([], {})
+        attempt = report["cases"]["PRX-01"]["attempts"][0]
+        self.assertEqual(attempt["status"], "blocked")
+        self.assertIn("exit 36: SecKeychainItemImport: not permitted", attempt["notes"])
+        failure = attempt["failure"]
+        self.assertEqual(failure["exit"], 36)
+        self.assertIn("/usr/bin/security import -P ***", failure["command"])
+        self.assertEqual(failure["stdout"], "1 key read")
+        self.assertIn("first line", failure["stderr"])
+        self.assertTrue(failure["at"][-1].endswith(" stopped"), failure["at"])
+        self.assertNotIn(real_host.CSTP_KEYCHAIN_PASSWORD, json.dumps(failure))
 
     def test_failed_gate_retires_guest_and_product_failure_retries_fresh(self):
         report = self._shared_run([{"ok": False, "errors": ["changed"]}, {"ok": True}, {"ok": True}],

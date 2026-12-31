@@ -328,6 +328,12 @@ extension HelperSession {
         }
     }
 
+    /// openconnect's raw lines go to the log in the test harness only: they can
+    /// name the gateway, and the installed service must not obey its environment (§153.5).
+    static func logsChildOutput(testing: Bool, environment: [String: String]) -> Bool {
+        testing && environment["ALWAYSCONNECT_DEBUG_CHILD_OUTPUT"] == "1"
+    }
+
     func pruneEngineIfUnused(_ engineId: UInt64) {
         if handoverState.activeEngine != engineId && handoverState.stoppingEngine != engineId {
             enginesById.removeValue(forKey: engineId)
@@ -424,8 +430,8 @@ extension HelperSession {
             config.loginGateways = login?.gateways ?? []
             if let login { config.physicalIf = login.physical }
         }
-        config.debugChildOutput =
-            TestSeam.isActive && ProcessInfo.processInfo.environment["ALWAYSCONNECT_DEBUG_CHILD_OUTPUT"] == "1"
+        config.debugChildOutput = Self.logsChildOutput(
+            testing: TestSeam.isActive, environment: ProcessInfo.processInfo.environment)
         Self.trimLog()
         let instance = CLIOrchestrator(config: config)
         enginesById[engineId] = instance

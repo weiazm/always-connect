@@ -276,6 +276,36 @@ func testRetryStopsAtCapAndStopsWhenNewResetStarts() {
            "cancelling service sync ignores pending retry work items")
 }
 
+/// R2-11C (DESIGN §153.3): the background service crashes while Cisco is off
+/// (proxies only, or a held network) and takes a while to come back.
+func testDisconnectedCrashRecoveryKeepsAskingUntilTheServiceAnswers() {
+    func run(_ client: HelperClient) -> TimeInterval {
+        client.scheduleRestartRecovery(wasActive: false)
+        var elapsed: TimeInterval = 0
+        while !client.recoverySteps.isEmpty, elapsed < 120 {
+            let (delay, work) = client.recoverySteps.removeFirst()
+            elapsed += delay
+            work()
+        }
+        return elapsed
+    }
+    let client = HelperClient()
+    client.state = .disconnected
+    client.helperAvailable = false
+    client.statusResponses = [.transportError, .timedOut, .transportError, .value((0, ""))]
+    _ = run(client)
+    expect(client.statusCalls == 4, "a disconnected crash recovery asks again until the service answers (\(client.statusCalls))")
+    expect(client.helperAvailable && !client.restartRecoveryPending, "the answer ends the recovery")
+    expect(client.pushDirectDomainsCalls == 1, "rules and proxies are sent to the restarted service once")
+
+    let silent = HelperClient()
+    silent.state = .disconnected
+    silent.statusResponses = Array(repeating: .timedOut, count: 20)
+    let elapsed = run(silent)
+    expect(silent.statusCalls == 6 && elapsed < 60, "a service that never answers is asked 6 times, then left (\(silent.statusCalls), \(elapsed) s)")
+    expect(!silent.restartRecoveryPending && silent.recoverySteps.isEmpty, "nothing keeps running afterwards")
+}
+
 @main
 struct Main {
     static func main() {
@@ -289,6 +319,7 @@ struct Main {
         testBusyServiceSlowReplyKeepsConnectionAliveWithoutOwnerGone()
         testWaitUntilServiceAnswersPacesImmediateTransportErrors()
         testRetryStopsAtCapAndStopsWhenNewResetStarts()
+        testDisconnectedCrashRecoveryKeepsAskingUntilTheServiceAnswers()
         if failures > 0 {
             fputs("FAILED: \(failures) assertions\n", stderr)
             exit(1)

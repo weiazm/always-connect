@@ -80,18 +80,22 @@ impl Pfctl {
             }
             String::from_utf8(bytes).map_err(|_| ())
         }
+        // Without a helper thread each pipe is served here instead: rules and
+        // answers fit in the pipe, and giving the network back must still work
+        // when no thread can start (§169).
+        let stdin = std::sync::Mutex::new(child.stdin.take());
+        let stdout = std::sync::Mutex::new(child.stdout.take());
+        let stderr = std::sync::Mutex::new(child.stderr.take());
+        let write = || match (stdin.lock().unwrap().take(), input) {
+            (Some(mut pipe), Some(input)) => pipe.write_all(input.as_bytes()).map_err(|_| ()),
+            _ => Ok(()),
+        };
+        let read_out = || read(stdout.lock().unwrap().take().ok_or(())?);
+        let read_err = || read(stderr.lock().unwrap().take().ok_or(())?);
         std::thread::scope(|scope| {
-            let writer = child.stdin.take().zip(input).map(|(mut pipe, input)| {
-                scope.spawn(move || pipe.write_all(input.as_bytes()).map_err(|_| ()))
-            });
-            let out = scope.spawn({
-                let pipe = child.stdout.take().unwrap();
-                move || read(pipe)
-            });
-            let err = scope.spawn({
-                let pipe = child.stderr.take().unwrap();
-                move || read(pipe)
-            });
+            let writer = input.map(|_| crate::threads::start_scoped(scope, "ac-pfctl-in", write).map_err(|_| write()));
+            let out = crate::threads::start_scoped(scope, "ac-pfctl-out", read_out);
+            let err = crate::threads::start_scoped(scope, "ac-pfctl-err", read_err);
             let ok = loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break status.success(),
@@ -110,12 +114,14 @@ impl Pfctl {
             if !ok {
                 return Err(());
             }
-            if let Some(writer) = writer {
-                writer.join().map_err(|_| ())??;
+            match writer {
+                Some(Ok(writer)) => writer.join().map_err(|_| ())??,
+                Some(Err(written)) => written?,
+                None => (),
             }
             Ok(crate::pf_verify::PfOutput {
-                stdout: out.join().map_err(|_| ())??,
-                stderr: err.join().map_err(|_| ())??,
+                stdout: out.map_or_else(|_| read_out(), |out| out.join().map_err(|_| ())?)?,
+                stderr: err.map_or_else(|_| read_err(), |err| err.join().map_err(|_| ())?)?,
             })
         })
     }

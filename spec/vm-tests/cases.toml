@@ -9109,6 +9109,78 @@ refs = ["DESIGN §156.4"]
 notes = "2026-12-31 review4-b R4-B4：更新收尾的最后一遍清理对所有子进程发 SIGTERM，剩下的 openconnect 会登出，更新后多要一次手机确认（0.7.33 也有）。"
 
 [[case]]
+id = "DROP-24"
+feature = "drop-protection"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test network_guard"
+timeout_sec = 180
+title = "系统起不了线程时，App 离开 2 分钟后照样恢复直连，断开也能收尾"
+run = [
+  "cd core && cargo test network_guard",
+  "cd core && cargo test child_io",
+  "cd core && cargo test oc_engine::storm_tests",
+]
+expect = [
+  "计时线程起不来时，后台服务的定期检查按剩余时间接着计；一直起不来也在时间到后放行，不提前",
+  "App 已回来或已经放行后，不会再有计时动作",
+  "清防火墙规则、恢复路由和 DNS 的命令没有辅助线程也能完成；忽略停止信号的 openconnect 仍会被结束",
+]
+refs = ["DESIGN §一百六十九"]
+notes = "2026-12-31 对账时读代码发现：起线程失败被忽略，放行计时永远不走。没有在真实环境里碰到过。"
+
+[[case]]
+id = "SVC-25"
+feature = "background-service"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/service-restart-sync-test.sh"
+timeout_sec = 180
+title = "没连 VPN 时后台服务崩溃，App 会一直问到它回来"
+run = [
+  "scripts/service-restart-sync-test.sh",
+]
+expect = [
+  "前三次没有回应时继续问，回应后只补发一次规则与代理",
+  "一直没有回应时问 6 次后停下，不留重试",
+]
+refs = ["DESIGN §153.3"]
+notes = "R2-11C：以前只试一次就放弃，原来的用例没有真正跑到重试。"
+
+[[case]]
+id = "SEC-10"
+feature = "process-boundary"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh service-stop-forgets-passwords"
+timeout_sec = 180
+title = "正式后台服务不理会调试变量，停止时清掉内存里的密码"
+run = [
+  "scripts/session-test.sh service-stop-forgets-passwords",
+]
+expect = [
+  "不在测试环境时，ALWAYSCONNECT_DEBUG_CHILD_OUTPUT 不起作用",
+  "停止时清空运行中、排队中和交接中的密码",
+]
+refs = ["DESIGN §153.5"]
+notes = "R4-C2：原来只检查源码文字。"
+
+[[case]]
 id = "EDGE-06"
 feature = "split-direct"
 type = "regression"

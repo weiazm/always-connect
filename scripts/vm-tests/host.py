@@ -2904,6 +2904,37 @@ def provision_fault_worker(guest):
                private_policy, "/private/etc/sudoers.d/alwaysconnect-vm-faults")
 
 
+FIXTURE_SECRETS = (CSTP_KEYCHAIN_PASSWORD, CSTP_FIXTURE_PASSWORD, "synthetic-vm-password")
+
+
+def failure_report(error):
+    """What stopped a case: where, which command, its exit and last output.
+
+    The clone's own files are deleted with it; this goes into the batch report."""
+    secrets = list(FIXTURE_SECRETS)
+    with suppress(OSError):
+        secrets.append(password())
+
+    def shown(value, limit):
+        text = value.decode(errors="replace") if isinstance(value, bytes) else str(value or "")
+        for secret in secrets:
+            text = text.replace(secret, "***")
+        return text.strip()[-limit:]
+
+    frames = [f"{Path(frame.filename).name}:{frame.lineno} {frame.name}"
+              for frame in traceback.extract_tb(error.__traceback__)]
+    report = {"error": type(error).__name__, "at": frames[-8:]}
+    if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        command = error.cmd if isinstance(error.cmd, (list, tuple)) else [error.cmd]
+        report["command"] = shown(" ".join(map(str, command)), 600)
+        report["exit"] = getattr(error, "returncode", None)
+        report["stdout"] = shown(error.stdout, 600)
+        report["stderr"] = shown(error.stderr, 600)
+    else:
+        report["message"] = shown(error, 600)
+    return report
+
+
 def run_case(guest, output, case_id, dns_control=None):
     case_dir = output / case_id
     case_dir.mkdir()

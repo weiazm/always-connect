@@ -8395,7 +8395,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **R2-11C（断开状态下后台服务崩溃仅重试一次）**：
   - 原因：`scheduleRestartRecovery(wasActive: false)` 原把 `awaitingRestartRecovery` 置为 `false`，导致第 0 次 2 秒尝试超时后第 1～5 次重试全部被 `guard self.awaitingRestartRecovery` 提前截断，未连 VPN（如仅开分流代理或断开封网态）时服务稍晚拉起就永远停在未连接。
   - 做法：拆分 `restartRecoveryPending`（控制最多 6 次有界重试，收到应答或重试耗尽后清零）与 `awaitingRestartRecovery`（仅 `wasActive == true` 时屏蔽服务初连的 `disconnected` 推送）。断开态服务崩溃也会持续重试至服务应答，自动 `markHelperReachable()` 并 `pushDirectDomains()` 恢复分流代理/出口保护，且绝不自动连回 VPN。
-- **验证级别**：Rust 单测（`core/src/oc_engine/recovery_tests.rs::idle_exit_step_retries_route_ledger_and_bounds_exit_when_pf_is_clear`）、生产 Swift 接线单测（`core/scripts/on-demand-wiring.py` / `scripts/on-demand-test.sh`）与 `QuitRecovery.Phase` 编译单测（`scripts/helper-installer-test.sh`），去掉修复前均确认失败。
+- **验证级别**：Rust 单测（`core/src/oc_engine/recovery_tests.rs::idle_exit_step_retries_route_ledger_and_bounds_exit_when_pf_is_clear`）、生产 Swift 接线单测（`core/scripts/on-demand-wiring.py` / `scripts/on-demand-test.sh`）与 `QuitRecovery.Phase` 编译单测（`scripts/helper-installer-test.sh`），去掉修复前均确认失败。R2-11C 另由 `SVC-25`（`scripts/service-restart-sync-test.sh`）真正跑完重试：前三次没有回应时继续问，一直没有回应时问 6 次后停下；去掉修复后只问 1 次而失败。
 
 ### 153.4 升级后未更新后台服务时不复用旧版救急脚本（低项 4）
 - **现象与原因**：`RootBootstrap.recoverScript` 为兼容磁盘满与移动 App（§140.3、§140.5）总是优先执行已装在 `/Library/Application Support/AlwaysConnect/network-fallback/reset-network.sh` 的 root 私有脚本；升级 App 后尚未更新后台服务时，该脚本仍是旧版本（缺少新版救急修复），而新 App 包内已有新版脚本。
@@ -8406,7 +8406,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - `scripts/uninstall.sh`：root（`id -u == 0`）不再读取 `ALWAYSCONNECT_UNINSTALL_ROOT` / `ALWAYSCONNECT_UNINSTALL_HOME`，与 `ALWAYSCONNECT_RESET_CMD_TIMEOUT` 保持同一护栏（R4-C1）。
 - `Sources/Helper/HelperDaemon+Handover.swift`：`ALWAYSCONNECT_DEBUG_CHILD_OUTPUT` 限制为仅 `TestSeam.isActive`（非 root 测试模式）生效，且 `shutdownFinish` 同步清空 `enginePasswords` 与 `pendingConnectPasswords`（R4-C2）。
 - `scripts/dev-helper.sh`：手动 `sudo dev-helper.sh install`（无 `--verified-snapshot`）的快照在 `codesign --verify --strict --deep` 之前补齐外部符号链接拒止、`chown -R root:wheel` 与 `chmod -R go-w`（R4-C5）。
-- **验证级别**：脚本级与编译单测（`scripts/uninstall-test.sh`、`scripts/helper-installer-test.sh`、`scripts/network-fallback-test.sh` 与 `scripts/build-local.sh`，去掉修复前均确认失败）。
+- **验证级别**：脚本级与编译单测（`scripts/uninstall-test.sh`、`scripts/network-fallback-test.sh` 与 `scripts/build-local.sh`，去掉修复前均确认失败）。R4-C2 由 `SEC-10`（`scripts/session-test.sh service-stop-forgets-passwords`）真跑：非测试环境不理会调试变量，停止时三处密码都清空；去掉修复后失败。原来的源码文字检查已删除。
 
 ## 一百五十五、第二轮用户路径对照修复：新旧升级混用、断线保护/出口连点竞态与跨重启令牌（2026-12-30）
 
@@ -8843,3 +8843,40 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 
 - 沙箱：脚本级。`scripts/test-jail-test.py` 在沙箱外放一台假 Mac，重放 04:14 的事故，并逐层单独验证；放开范围后事故确实会删掉假 App，证明反例有效。`scripts/test-jail-guard-test.py` 覆盖门禁正反例。
 - 卸载与恢复脚本：脚本级断言（`uninstall-test.sh`、`reset-network-test.sh`、`emergency-fault-test.sh`）。以 root 清理 `/private/var/root` 的效果需在虚拟机里实测。
+
+## 一百六十九、系统起不了线程时，放行与断开收尾照样完成（2026-12-31）
+
+### 169.1 起因
+- 对账时读代码发现：App 离开后的 2 分钟放行计时靠一个单独的线程，起线程失败被忽略。计时标记已经记下，线程却没有，之后也不会再起，网络会一直封到 App 回来。只有系统或本进程的线程耗尽时才会碰到，没有在真实环境里复现过。0.7.33 也有。
+- 顺着查 `core/src` 里所有起线程的地方，负责放行、恢复直连、断开收尾的还有四处，同批处理（169.2）；其余见 169.3。
+
+### 169.2 做法
+- **放行计时**（`network_guard/grace.rs`）：截止时刻在 App 离开那一刻就定下，和有没有线程无关。起线程失败时记日志，由后台服务每 15 秒的检查（`check_grace`）补起，用剩余时间，不重新计时；到了截止时刻还起不来，就由这次检查直接放行，最多晚 15 秒左右。App 已回来或已经放行时计时作废，迟到的线程按编号核对后直接退出。计时本身不碰防火墙，只通知后台服务走正常的放行流程。
+- **放行通知**：原来为它另起一个线程，起不来会崩掉计时线程。现在起不来就在当前线程通知。
+- **`pfctl`、`route`、`scutil`**（`pfctl.rs`、`child_io.rs` 的 `run_bounded`）：原来用辅助线程收发数据，起不来会直接崩溃。现在起不来就在当前线程收发，时限不变。
+- **结束不听话的 `openconnect`**（`ac-stop-kill`）：线程起不来时，由引擎自己的定时器到点结束它。
+- **等 `openconnect` 退出**（`ac-engine-wait`）：改成先起线程、再启动 `openconnect`。线程起不来就按启动失败重试，不会留下一个没人知道它已退出的进程。
+- 起线程统一经 `core/src/threads.rs`，只有测试能注入失败。
+
+### 169.3 其余「起线程失败被忽略」的地方（只列出，没有改）
+| 位置 | 失败后的影响 |
+|---|---|
+| `ac-engine-netwatch`（`split.rs`） | 这次连接不再跟随换网，也没有 60 秒的防火墙复查；重连后恢复 |
+| `ac-path-probe`、`ac-portal-probe`（`split.rs`） | 本次连接不再探测网关，断网换路和酒店登录页的提示不出现 |
+| `ac-engine-pipe`（`process.rs`） | 读不到 `openconnect` 的输出，它会因管道关闭退出，引擎照常重试 |
+| `ac-engine`（`oc_engine.rs`） | 直接崩溃，后台服务由系统重新拉起并接管拦截 |
+| `ac-proxy-handover`、`ac-proxy-idle`、`ac-proxy-watch`、`ac-proxy-retry`、`ac-proxy-address`（`split_proxy/managed`） | 代理进程晚收回，或出错后不自动重试；断开和退出时照样结束它 |
+| `ac-proxy-stderr`、`ac-proxy-reprobe`、`egress-steer` | 少一条出错原因，或少一次重测、换地址 |
+| `ac-skywalk-check`、`ac-dns-self-probe`、`ac-network-snapshot` | 少一次提醒、自检或留证 |
+| 体检与出口检测里的并发检查（`network_check.rs`、`proxy_only.rs`、`leak_probe.rs`） | 用的是会崩溃的写法；只在手动体检或检测时运行 |
+
+### 169.4 验证级别
+- Rust 单测 `DROP-24`：注入起线程失败，覆盖按剩余时间补起、一直起不来时到点放行、App 回来或放行后不再计时、无辅助线程时防火墙与系统命令照常完成、忽略停止信号的 `openconnect` 被结束、没有等待线程时不启动 `openconnect`。去掉修复后 6 条失败。
+- 没有在真实系统上耗尽线程验证。常驻开销：没有新增计时器，只在已有的 15 秒检查里多看一次状态。
+
+## 一百七十、虚拟机用例被一条命令中断时，留下命令和输出（2026-12-31）
+
+- **起因**：`DNS-23` 在 `af9ca954` 第 6 段开始 9 秒后停下，报告只有 `CalledProcessError`，来宾产物随克隆删除，查不出是哪条命令。
+- **查到的**：报告当时记着来宾里没有 `orchestrated` 文件，说明停在用例主体之前。整段日志里 `alwaysconnect-cstp-cfg` 的导出记录有 3 条，正好对应 `CFG-12` 两次和 `OWN-TUN-16` 一次，没有 `DNS-23` 的，所以停在 `own_tunnel_fixture` 导出设置之前：重开界面、查路由、来宾 DNS、信任证书、建测试钥匙串其中一步。再往下**证据不够**，不写结论。没有走到产品连接这一步。同一用例 11:08 那轮通过，不能说明原因。
+- **做法**：批次执行器遇到这类中断时，把出错位置、完整命令、退出码、最后的输出写进批次报告的 `failure`，同时打进日志；测试用的密码替换成 `***`。整台来宾准备失败时也打同样一行。所有用例都适用，不只 `DNS-23`。
+- **验证级别**：框架离线单测 `test_a_case_stopped_by_a_command_keeps_the_command_and_its_output`；没有在虚拟机里重现那次失败。

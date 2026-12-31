@@ -224,6 +224,10 @@ final class NetworkGuard {
     @discardableResult
     func ownerLost(sessionActive: Bool = false) -> Bool { ac_guard_owner_lost(sessionActive) }
 
+    /// The service's 15 s check: a grace clock whose thread could not start
+    /// goes on with the time it has left (§169).
+    func checkGrace() { ac_guard_check_grace() }
+
     func adoptAtStart() { ac_guard_adopt_at_start() }
 
     static func text(connected: Bool, inputs: Inputs) -> String? {
@@ -319,6 +323,7 @@ private func ac_guard_update_login_networks(_ rules: UnsafePointer<CChar>) -> Un
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 func ac_guard_owner_lost(_ sessionActive: Bool) -> Bool { ac_guard_owner_lost_c32(sessionActive ? 1 : 0) }
 @_silgen_name("ac_guard_adopt_at_start") func ac_guard_adopt_at_start()
+@_silgen_name("ac_guard_check_grace") private func ac_guard_check_grace()
 @_silgen_name("ac_skywalk_residuals_json") private func ac_skywalk_residuals_json() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_text")
 private func ac_guard_text_c32(_ connected: UInt32, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?

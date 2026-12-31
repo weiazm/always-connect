@@ -218,6 +218,12 @@ fn guard() -> Option<std::sync::Arc<network_guard::Guard>> {
     network_guard::shared()
 }
 
+/// The service's regular check: picks up a grace clock whose thread could not start.
+#[no_mangle]
+pub extern "C" fn ac_guard_check_grace() {
+    if let Some(g) = guard() { g.check_grace(); }
+}
+
 /// Sets up the process's gate once (later calls change nothing).
 /// `pfctl` null = no pfctl on this host. `grace_expired` runs on its own
 /// thread when a hold outlived its last App.

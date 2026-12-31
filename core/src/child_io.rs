@@ -133,9 +133,9 @@ pub(crate) fn run_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = spawn(command)?;
-    let stdin = child.stdin.take();
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let stdin = std::sync::Mutex::new(child.stdin.take());
+    let stdout_pipe = std::sync::Mutex::new(child.stdout.take());
+    let stderr_pipe = std::sync::Mutex::new(child.stderr.take());
     let deadline = std::time::Instant::now() + limit;
     fn read_pipe(pipe: Option<impl Read>) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -144,12 +144,18 @@ pub(crate) fn run_bounded(
         }
         bytes
     }
+    // Without a helper thread each pipe is served here instead: routes and DNS
+    // must still be restorable when no thread can start (§169).
+    let write = || match (stdin.lock().unwrap().take(), input) {
+        (Some(mut pipe), Some(bytes)) => pipe.write_all(bytes),
+        _ => Ok(()),
+    };
+    let read_out = || read_pipe(stdout_pipe.lock().unwrap().take());
+    let read_err = || read_pipe(stderr_pipe.lock().unwrap().take());
     std::thread::scope(|scope| {
-        let writer = stdin.zip(input).map(|(mut pipe, bytes)| {
-            scope.spawn(move || pipe.write_all(bytes))
-        });
-        let out = scope.spawn(move || read_pipe(stdout_pipe));
-        let err = scope.spawn(move || read_pipe(stderr_pipe));
+        let writer = input.map(|_| crate::threads::start_scoped(scope, "ac-tool-in", write).map_err(|_| write()));
+        let out = crate::threads::start_scoped(scope, "ac-tool-out", read_out);
+        let err = crate::threads::start_scoped(scope, "ac-tool-err", read_err);
         let status = loop {
             match child.try_wait()? {
                 Some(status) => break Ok(status),
@@ -165,15 +171,16 @@ pub(crate) fn run_bounded(
         };
         let status = status?;
         if let Some(writer) = writer {
-            let written = writer
-                .join()
-                .map_err(|_| io::Error::other("command stdin writer failed"))?;
+            let written = match writer {
+                Ok(writer) => writer.join().map_err(|_| io::Error::other("command stdin writer failed"))?,
+                Err(written) => written,
+            };
             if status.success() {
                 written?;
             }
         }
-        let stdout = out.join().unwrap_or_default();
-        let stderr = err.join().unwrap_or_default();
+        let stdout = out.map_or_else(|_| read_out(), |out| out.join().unwrap_or_default());
+        let stderr = err.map_or_else(|_| read_err(), |err| err.join().unwrap_or_default());
         Ok(std::process::Output { status, stdout, stderr })
     })
 }
@@ -312,6 +319,23 @@ pub(crate) fn duplicate(fd: i32) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// §169: routes and DNS stay restorable when no helper thread can start.
+    #[test]
+    fn bounded_commands_work_when_no_helper_thread_starts() {
+        for name in ["ac-tool-in", "ac-tool-out", "ac-tool-err"] { crate::threads::fail_next(name, usize::MAX); }
+        let limit = std::time::Duration::from_secs(5);
+        let mut script = Command::new("/bin/sh");
+        script.args(["-c", "/bin/cat; echo problem >&2"]);
+        let out = run_bounded(&mut script, Some(b"remove State:/x\n"), limit).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"remove State:/x\n");
+        assert_eq!(out.stderr, b"problem\n");
+        let started = std::time::Instant::now();
+        let hung = run_bounded(Command::new("/bin/sleep").arg("30"), None, std::time::Duration::from_millis(200));
+        assert_eq!(hung.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < limit, "still bounded");
+    }
 
     /// DESIGN §54.6: a child started outside the window can inherit a socket
     /// that another thread is still marking close-on-exec, and then hold its

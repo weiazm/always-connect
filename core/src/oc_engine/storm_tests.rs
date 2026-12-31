@@ -473,3 +473,120 @@ fn stop_kills_hung_child_process_group_within_four_seconds() {
     assert_ne!(unsafe { libc::kill(sub_pid, 0) }, 0, "grandchild process survived StopKill");
     drop(engine);
 }
+
+#[test]
+fn stop_kills_hung_child_when_the_kill_thread_cannot_start() {
+    // §169: without the kill thread the engine ends the child itself.
+    let dir = tempfile::tempdir().unwrap();
+    let support = dir.path().to_path_buf();
+    let script = support.join("hung-oc.sh");
+    let sub_pid_file = support.join("sub.pid");
+    std::fs::write(&script, format!(
+        "#!/bin/sh\n\
+         trap '' TERM\n\
+         /bin/sleep 30 &\n\
+         echo $! > \"{}\"\n\
+         echo 'AC_HOOK connect tun=utun9 gateway=192.0.2.10 phys=en0 physgw=192.0.2.1'\n\
+         wait\n",
+        sub_pid_file.display()
+    )).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: support.clone(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: None,
+    }));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_hook = Arc::clone(&stopped);
+    let engine = Engine::new(Config {
+        server: "vpn.example".into(),
+        username: "u".into(),
+        password: "p".into(),
+        openconnect_path: Some(script.to_string_lossy().into_owned()),
+        script_path: "/usr/bin/true".into(),
+        cookie_store_path: support.join("cookie.json").to_string_lossy().into_owned(),
+        physical_if: "en0".into(),
+        no_routes: true,
+        test_active: true,
+        support_dir: support.to_string_lossy().into_owned(),
+        boot_session: "B1".into(),
+        drop_protection: false,
+        ..Config::default()
+    }, Hooks {
+        state: Box::new(|_, _| {}),
+        terminal: Box::new(|_| {}),
+        network_available: Box::new(|| true),
+        physical_network: Box::new(|_| Some(("192.0.2.1".into(), "en0".into()))),
+        local_dns: Box::new(|_| vec![]),
+        system_roots: Box::new(|| None),
+        verify_bundled_code: Box::new(|_| true),
+        stopped: Box::new(move || stopped_hook.store(true, Ordering::SeqCst)),
+    }, guard);
+
+    engine.start();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !engine.info().tunnel_ready || !sub_pid_file.exists() {
+        assert!(Instant::now() < deadline, "hung openconnect stub did not connect");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let sub_pid: i32 = std::fs::read_to_string(&sub_pid_file).unwrap().trim().parse().unwrap();
+
+    let started = Instant::now();
+    crate::threads::fail_next("ac-stop-kill", usize::MAX);
+    engine.stop(false, true);
+    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    while !stopped.load(Ordering::SeqCst) {
+        assert!(Instant::now() < stop_deadline, "manual stop exceeded 5 s on hung child");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(4500), "manual stop took {:?} (expected < 4.5s)", elapsed);
+    // The grandchild sleeping process in the process group must also be gone.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_ne!(unsafe { libc::kill(sub_pid, 0) }, 0, "grandchild process survived StopKill");
+    drop(engine);
+}
+
+#[test]
+fn openconnect_only_starts_once_its_end_can_be_noticed() {
+    // §169: without the thread that waits for it, openconnect's end would go
+    // unnoticed: no reconnect, and a disconnect that never finishes.
+    let dir = tempfile::tempdir().unwrap();
+    let support = dir.path().to_path_buf();
+    let (script, runs) = (support.join("oc.sh"), support.join("runs"));
+    std::fs::write(&script, format!("#!/bin/sh\necho run >> \"{}\"\nexit 1\n", runs.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: support.clone(), boot: Some("B1".into()), grace: Duration::from_secs(120), pfctl: None,
+    }));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_hook = Arc::clone(&stopped);
+    let engine = Engine::new(Config {
+        server: "vpn.example".into(), username: "u".into(), password: "p".into(),
+        openconnect_path: Some(script.to_string_lossy().into_owned()), script_path: "/usr/bin/true".into(),
+        cookie_store_path: support.join("cookie.json").to_string_lossy().into_owned(),
+        physical_if: "en0".into(), no_routes: true, test_active: true,
+        support_dir: support.to_string_lossy().into_owned(), boot_session: "B1".into(), drop_protection: false,
+        ..Config::default()
+    }, Hooks {
+        state: Box::new(|_, _| {}), terminal: Box::new(|_| {}), network_available: Box::new(|| true),
+        physical_network: Box::new(|_| Some(("192.0.2.1".into(), "en0".into()))), local_dns: Box::new(|_| vec![]),
+        system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| true),
+        stopped: Box::new(move || stopped_hook.store(true, Ordering::SeqCst)),
+    }, guard);
+    // Runs on the engine's own thread, where openconnect is started.
+    engine.ask(|_, _| crate::threads::fail_next("ac-engine-wait", usize::MAX)).expect("engine answers");
+    engine.start();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!runs.exists(), "openconnect ran with nobody waiting for it");
+    engine.stop(false, true);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !stopped.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the disconnect never finished");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

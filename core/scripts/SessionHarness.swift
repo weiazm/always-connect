@@ -2178,6 +2178,29 @@ struct SessionHarness {
             check(got == [expected], "survivor got \(expected) only (\(got))")
             check(!ProcessSweep.isAlive(survivor.processIdentifier), "survivor ended before the service exits")
             NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
+        case "service-stop-forgets-passwords":
+            // R4-C2 (DESIGN §153.5): openconnect's raw output is a test-harness
+            // aid only, and a stopping service keeps no password in memory.
+            let asked = ["ALWAYSCONNECT_DEBUG_CHILD_OUTPUT": "1"]
+            check(!HelperSession.logsChildOutput(testing: false, environment: asked), "the installed service ignores the variable")
+            check(HelperSession.logsChildOutput(testing: true, environment: asked), "the harness honours it")
+            check(!HelperSession.logsChildOutput(testing: true, environment: [:]), "off unless asked")
+            check(connect(session) == true, "connect accepted")
+            check(waitFor(10) { status(session) == SessionDriverClient.State.connected.rawValue }, "connected")
+            let raw = (try? String(contentsOf: root.appendingPathComponent("stderr.log"), encoding: .utf8)) ?? ""
+            check(!raw.contains("CHILD out:"), "no raw openconnect output without the variable")
+            let engines: [CLIOrchestrator] = session.queue.sync {
+                check(session.enginePasswords.values.contains { !$0.isEmpty }, "a running engine has its password")
+                session.pendingConnectPasswords[999] = "waiting"
+                session.lastHandoverPassword = "handover"
+                session.stepHandover(["type": "shutdown", "releaseNetwork": false])
+                check(session.enginePasswords.isEmpty, "engine passwords forgotten")
+                check(session.pendingConnectPasswords.isEmpty, "waiting passwords forgotten")
+                check(session.lastHandoverPassword == nil, "handover password forgotten")
+                return Array(session.enginesById.values)
+            }
+            engines.forEach { $0.killChild() }
+            NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
         case "sh1-handover-disconnect":
             // SH-1 (DESIGN §156): turning egress off starts a same-login handover
             // (SIGHUP, keep_session=true). If user clicks Disconnect before the old
