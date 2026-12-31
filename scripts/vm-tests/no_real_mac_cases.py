@@ -173,7 +173,7 @@ def case_own_tun_36(guest, output):
             _cancel_admin_prompt(guest, output, delay_before_cancel=0.5)
         finally:
             with suppress(subprocess.SubprocessError):
-                guest.root("/usr/bin/pkill", "-CONT", "-x", "AlwaysConnectHelper", timeout=8)
+                guest.root("/bin/launchctl", "kill", "SIGCONT", f"system/{HELPER}", timeout=8)
             (output / "forced-restore-cancelled").touch()
 
     return connected_cases._run(guest, output, "OWN-TUN-36", during=watch, timeout=260)
