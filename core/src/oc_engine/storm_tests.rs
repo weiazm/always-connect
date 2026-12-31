@@ -637,3 +637,62 @@ fn an_engine_whose_hold_was_given_away_ends_with_a_reason_instead_of_waiting() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn a_kept_engine_logs_in_again_without_closing_the_network_after_drop_off() {
+    // §171: drop protection goes off under the guard lock while the engine has
+    // not heard of it yet. It keeps trying to log in, and the login rules it
+    // would load before each try must not close the network again.
+    let dir = tempfile::tempdir().unwrap();
+    let support = dir.path().to_path_buf();
+    let (script, runs) = (support.join("oc.sh"), support.join("runs"));
+    std::fs::write(&script, format!("#!/bin/sh\necho run >> \"{}\"\nexit 1\n", runs.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (pfctl, loads) = (support.join("pfctl"), support.join("loads"));
+    std::fs::write(&pfctl, format!("#!/bin/sh\ncase \"$*\" in\n    -E) echo 'Token : 88' >&2 ;;\n    '-s info') echo 'Status: Enabled' ;;\n    '-s rules') echo 'anchor \"com.apple/300.AlwaysConnect\" all' ;;\n    '-a com.apple -s Anchors') echo '  com.apple/300.AlwaysConnect' ;;\n    *' -f -') cat > \"{0}/rules\"; echo load >> \"{0}/loads\" ;;\n    *'AlwaysConnect -s rules') cat \"{0}/rules\" 2>/dev/null || true ;;\n    *' -F rules') : > \"{0}/rules\" ;;\nesac\nexit 0\n", support.display())).unwrap();
+    std::fs::set_permissions(&pfctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let lines = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_default().lines().count();
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: support.clone(), boot: Some("B1".into()), grace: Duration::from_secs(120), pfctl: Some(pfctl.to_string_lossy().into_owned()),
+    }));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_hook = Arc::clone(&stopped);
+    let engine = Engine::new(Config {
+        server: "vpn.example".into(), username: "u".into(), password: "p".into(),
+        openconnect_path: Some(script.to_string_lossy().into_owned()), script_path: "/usr/bin/true".into(),
+        cookie_store_path: support.join("cookie.json").to_string_lossy().into_owned(),
+        physical_if: "en0".into(), no_routes: true, test_active: true,
+        support_dir: support.to_string_lossy().into_owned(), boot_session: "B1".into(), drop_protection: true, login_port: Some(443), login_gateways: vec!["192.0.2.10".into()],
+        test_backoff_cap: Some(0.05),
+        ..Config::default()
+    }, Hooks {
+        state: Box::new(|_, _| {}), terminal: Box::new(|_| {}), network_available: Box::new(|| true),
+        physical_network: Box::new(|_| Some(("192.0.2.1".into(), "en0".into()))), local_dns: Box::new(|_| vec![]),
+        system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| true),
+        stopped: Box::new(move || stopped_hook.store(true, Ordering::SeqCst)),
+    }, guard);
+    let engine_guard = Arc::clone(&engine.shared.guard);
+    engine_guard.owner_attached();
+    engine.start();
+    let wait_runs = |wanted: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while lines(&runs) < wanted {
+            assert!(Instant::now() < deadline, "no further login attempt ({} of {wanted}): {:?}", lines(&runs), engine.info().last_error);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_runs(1);
+    assert!(lines(&loads) >= 1, "protected while drop protection is on");
+    assert!(!engine_guard.disable_drop_protection_and_release(network_guard::reason::USER));
+    let (loads_then, runs_then) = (lines(&loads), lines(&runs));
+    wait_runs(runs_then + 2);
+    assert_eq!(lines(&loads), loads_then, "a late load closed the network after drop-off");
+    assert!(!engine_guard.is_holding_locked());
+    engine.stop(true, true);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !stopped.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "a late stop was not answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
