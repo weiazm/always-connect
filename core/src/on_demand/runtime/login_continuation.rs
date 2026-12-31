@@ -55,6 +55,10 @@ pub struct Facts {
     pub preparing: bool,
     /// The login watch is armed, or a keychain dialog is open.
     pub watched: bool,
+    /// The connect is sent and not answered: the service is at it.
+    pub connecting: bool,
+    /// It was connected since the user last asked for it.
+    pub was_up: bool,
     /// Ending one session to start another.
     pub restarting: bool,
     /// The on-demand rules are being evaluated or its disconnect is running.
@@ -114,7 +118,7 @@ impl Facts {
     }
     /// A timer or request that will move this login on by itself.
     fn driven(&self) -> bool {
-        self.pending || self.retrying || self.preparing || self.watched || self.restarting || self.on_demand_busy
+        self.pending || self.retrying || self.preparing || self.connecting || self.watched || self.restarting || self.on_demand_busy
     }
 
     pub fn decide(&self, after: &str) -> Outcome {
@@ -185,7 +189,9 @@ impl Facts {
             }
             "failed" if !self.retryable => Stop(Reason::Failed),
             // A session that was up is brought back however long it takes, less and less often.
-            "failed" if matches!(self.engine, Engine::LostWithService | Engine::CutOff) => Connect(How::Later),
+            "failed" if self.was_up || matches!(self.engine, Engine::LostWithService | Engine::CutOff) => {
+                Connect(How::Later)
+            }
             "failed" if self.watched => Wait, // The watch tries again or gives up.
             "failed" => Stop(Reason::Failed),
             _ if self.engine_runs() || self.driven() => Wait,
@@ -253,11 +259,12 @@ mod tests {
 
     #[test]
     fn one_driver_is_enough() {
-        let drivers: [fn(&mut Facts); 7] = [
+        let drivers: [fn(&mut Facts); 8] = [
             |f| f.pending = true,
             |f| f.retrying = true,
             |f| f.preparing = true,
             |f| f.watched = true,
+            |f| f.connecting = true,
             |f| f.restarting = true,
             |f| f.on_demand_busy = true,
             |f| f.engine = Engine::Working,
@@ -349,6 +356,10 @@ mod tests {
         let lost = Facts { engine: Engine::LostWithService, retryable: true, ..login() };
         assert_eq!(lost.decide("failed"), Connect(How::Later));
         assert_eq!(Facts { retryable: false, ..lost }.decide("failed"), Stop(Reason::Failed));
+        // The service stops its old engine for the next login: "idle", yet still that session.
+        let up = Facts { was_up: true, retryable: true, held: true, ..login() };
+        assert_eq!(up.decide("failed"), Connect(How::Later));
+        assert_eq!(Facts { watched: true, ..up }.decide("failed"), Connect(How::Later));
         assert_eq!(Facts { retryable: true, ..login() }.decide("failed"), Stop(Reason::Failed));
         assert_eq!(Facts { watched: true, retryable: true, ..login() }.decide("failed"), Wait);
         assert_eq!(Facts { watched: true, ..login() }.decide("failed"), Stop(Reason::Failed), "a refusal is not tried again");

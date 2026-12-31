@@ -242,6 +242,8 @@ enum ServiceUpdateRight {
 }
 
 enum ProtectedLoginNotice {
+    /// Written by the App (§175.5).
+    static let serviceGone = "后台服务没有恢复运行，已停止重连。网络可能仍被拦截，可点「恢复网络」"
     static let preparationTimedOut = "查找 Cisco 服务器超时。网络已拦截，请恢复直连后重试。"
     static let preparationUnavailable = "网络已拦截。无法确认可用于查找网关的直连网络，请恢复直连后重试。"
     static let noTrustedAddress = "网络已拦截。暂无可信网关地址，请恢复直连后准备网关地址"

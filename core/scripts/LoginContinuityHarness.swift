@@ -55,16 +55,6 @@ final class DispatchWorkItem {
     func cancel() { isCancelled = true }
     func perform() { if !isCancelled { block() } }
 }
-struct DispatchQueue {
-    enum Class { case userInitiated, utility }
-    static let main = DispatchQueue()
-    static func global(qos: Class) -> DispatchQueue { main }
-    func async(execute run: @escaping () -> Void) { World.after(0, run) }
-    func asyncAfter(deadline: DispatchTime, execute run: @escaping () -> Void) { World.after(deadline.seconds - World.now, run) }
-    func asyncAfter(deadline: DispatchTime, execute work: DispatchWorkItem) {
-        World.after(deadline.seconds - World.now, alive: { !work.isCancelled }) { work.perform() }
-    }
-}
 final class Timer {
     static func scheduledTimer(withTimeInterval: Double, repeats: Bool, block: @escaping (Timer) -> Void) -> Timer { Timer() }
     func invalidate() {}
@@ -75,7 +65,7 @@ final class Timer {
 struct AppRole { static let isSettings = false }
 enum RelayLog { static var lines: [String] = []; static func write(_ line: String) { lines.append(String(format: "%.2f ", World.now) + line) } }
 final class SettingsLink { static let shared = SettingsLink(); func send(_ action: String) {} }
-struct EgressProtection { var enabled = false; var isActive: Bool { enabled } }
+struct EgressProtection: Codable { var enabled = false; var isActive: Bool { enabled } }
 struct AppSettings {
     var onDemandEnabled: Bool? = true
     var onDemandRules: [OnDemandRule]?
@@ -105,16 +95,15 @@ enum HelperInstaller {
     static func invalidateMatchCache() {}
 }
 enum CiscoProfiles { static func resolve(_ name: String) -> String { name } }
-struct GatewayAddress: Equatable {
-    let host: String
-    init?(_ server: String) { host = server }
-}
 enum GatewayMemory {
     static func load(_ host: String) -> (last: String?, addresses: [String]) { (nil, ["192.0.2.7", "192.0.2.8"]) }
     static func save(_ host: String, last: String?, addresses: [String]) {}
     static func forget(_ host: String, address: String) {}
 }
-enum PhysicalNetwork { static var up = true; static func current() -> String? { up ? "en0" : nil } }
+enum PhysicalNetwork {
+    static var up = true
+    static func current() -> (interface: String, gateway: String)? { up ? ("en0", "192.0.2.1") : nil }
+}
 func ac_login_direct_route() -> Bool { true }
 enum Observability {
     enum Event { case loginPreparationFailed, relayReady, disconnected, xpcDisconnected, certificateRejected }
@@ -135,7 +124,7 @@ enum ApprovalPromptTracker {
     enum Signal { case challenge, gatewayReply, configuring }
     static let challengeDetail = "网关要求输入验证码", challengeAnswered = "已提交验证码"
     static func ownLoginSignal(_ detail: String) -> Signal? { nil }
-    static func stoppedLogin(_ detail: String) -> String? { detail == Service.refused ? detail : nil }
+    static func stoppedLogin(_ detail: String) -> String? { [Service.refused, Service.declined].contains(detail) ? detail : nil }
 }
 enum StatusLook { static let certificateHeadline = "公司网关证书校验失败" }
 final class Notifier {
@@ -148,17 +137,31 @@ final class Notifier {
 final class GeoUpdater { static let shared = GeoUpdater(); func checkIfDue(networkReady: Bool) {} }
 final class ProxyHealth { static let shared = ProxyHealth(); func invalidate() {} }
 final class CertificateRelay {
-    let host = "vpn"
+    static var byPin: [String: CertificateRelay] = [:]
+    static var made = 0
+    let host = "vpn", pin: String, activeCertificateDigest: String
+    var gatewayEndpoint: String? { "192.0.2.7:443" }
     var activeCertificateIdentity: String?
     private(set) var stopped = false
     /// The engine reaches the gateway through this and nothing else.
     var works: Bool { !stopped && !gatewaySilent }
     var gatewaySilent = false
+    func repeatUnreachable() {
+        guard gatewaySilent else { return }
+        World.after(0) { HelperClient.shared.gatewayUnreachable("192.0.2.7", host: "vpn", generation: HelperClient.shared.relayGeneration) }
+    }
+    init(certificate: String) {
+        activeCertificateDigest = certificate
+        Self.made += 1
+        pin = "pin-\(Self.made)"
+        Self.byPin[pin] = self
+    }
     func stop() {
         guard !stopped else { return }
         stopped = true
-        Service.shared.relayWent(self)
+        Service.shared.relayStopped(self)
     }
+    static func selectedIdentity(digest: String?) -> (digest: String, Void)? { (digest ?? "cert-a", ()) }
     static func expiredDetailAfterGatewayRefusal(choice: String?) -> String? { nil }
 }
 enum CertificateMemory { static func remember(_ host: String, identity: String) {} }
@@ -213,258 +216,6 @@ final class LoginGatewayPreparation {
     func cancel() { phase = .idle; done = nil; run += 1 }
 }
 
-// MARK: - The background service
-
-/// What the service and its engine do, as far as the App can tell: the login
-/// firewall with its 2.5 s ticket, a phone confirmation per new login, a
-/// session kept across drops and restarts, 1.5 s to stop an engine.
-final class Service {
-    static var shared = Service()
-    static let refused = "用户名或密码错误"
-    var client: HelperClient!
-    var up = true
-    private(set) var epoch = 0
-    var state = 0, detail = "", held = false, reason = 0, protects = true
-    var latency = 0.05
-    private var ticket: UInt64 = 0
-    private var ticketOpen = false
-    private(set) var engine: String?
-    private var run = 0
-    private var stopping = false
-    private var saved: String?
-    var cached: Set<String> = ["vpn-a.example", "vpn-b.example"]
-    var refusesPassword = false
-    /// Counted: confirmations on the phone, logins at the gateway, holds let go.
-    var phones = 0, logins = 0, refusals = 0, releases = 0
-    private var errors: [() -> Void] = []
-    /// Sent while the service was starting: launchd delivers them once it runs.
-    private var queued: [() -> Void] = []
-    private var attached = true
-    private var relay: CertificateRelay?
-    private(set) var upSince = 0.0
-    /// The first answer since it is well: before, the App cannot know better.
-    private(set) var heardSince: Double?
-    /// When the App asked for what: a waiting login must ask less and less often.
-    var asked: [(at: Double, what: String)] = []
-    var engineWorks: Bool { engine != nil && relay?.works == true }
-    var connectedTo: String? { state == 4 ? engine?.components(separatedBy: "|")[0] : nil }
-
-    func open(newConnection: Bool, _ onError: (() -> Void)?, _ body: (Service) -> Void) {
-        if newConnection { attached = false }
-        if let onError { errors.append(onError) }
-        if errors.count > 64 { errors.removeFirst(32) }
-        if up { attach() }
-        if up && !hung && heardSince == nil { heardSince = World.now }
-        body(self)
-    }
-    /// HelperDaemon.addClient: whoever connects is told the current state.
-    private func attach() {
-        guard !attached else { return }
-        attached = true
-        push(state, detail)
-    }
-    private func work(_ delay: Double? = nil, _ run: @escaping () -> Void) {
-        let mine = epoch
-        World.after(delay ?? latency) { if mine == self.epoch && self.up { run() } }
-    }
-    fileprivate func answer(_ what: String? = nil, _ run: @escaping () -> Void) {
-        if let what { asked.append((World.now, what)) }
-        if up && !hung {
-            work(nil, run)
-        } else { queued.append(run) }
-    }
-    /// Alive, but answers nothing: requests pile up and are carried out later.
-    var hung = false {
-        didSet {
-            if hung { heardSince = nil }
-            guard oldValue && !hung && up else { return }
-            let waiting = queued
-            queued = []
-            waiting.forEach { work(nil, $0) }
-        }
-    }
-    /// A disconnect carried out late, after the service had hung, is not counted.
-    private func release(late: Bool = false) { if held { held = false; if !late { releases += 1 } } }
-    private func push(_ code: Int, _ text: String = "") {
-        state = code
-        detail = text
-        let mine = epoch
-        let tell = { if mine == self.epoch { self.client.statusChanged(state: code, detail: text) } }
-        // One serial queue does it all: a service that hangs reports nothing either.
-        if hung { queued.append(tell) } else { World.after(0.01, tell) }
-    }
-    /// The process dies. launchd starts it again after `seconds`; nil: not before `start()`.
-    func crash(startsAfter seconds: Double? = 1.5) {
-        guard up else { return }
-        epoch += 1
-        up = false
-        heardSince = nil
-        run += 1
-        held = held || (protects && engine != nil)
-        engine = nil; relay = nil; stopping = false; ticketOpen = false; attached = false; hung = false; queued = []
-        state = 0; detail = ""; reason = 0
-        let lost = errors
-        errors = []
-        lost.forEach { World.after(0, $0) }
-        // An interruption keeps the connection: the next message starts the service.
-        World.after(0) { self.client.helperTransportLost(invalidated: false) }
-        let mine = epoch
-        if let seconds { World.after(seconds, alive: { false }) { if mine == self.epoch { self.start() } } }
-    }
-    func start() {
-        guard !up else { return }
-        up = true
-        upSince = World.now
-        let waiting = queued
-        queued = []
-        guard !waiting.isEmpty else { return }
-        attach()
-        waiting.forEach { run in work(nil, run) }
-    }
-    func relayWent(_ gone: CertificateRelay) {
-        guard relay === gone, engine != nil, state == 4 else { return }
-        run += 1
-        let mine = run
-        work(1) { if mine == self.run { self.held = self.protects; self.push(5, "连接中断，正在重连") } }
-    }
-    /// The session drops and the gateway's address stays silent: the engine
-    /// cannot come back through this relay.
-    func gatewayWentSilent() {
-        guard let relay, relay.works, engine != nil else { return }
-        relay.gatewaySilent = true
-        run += 1
-        held = held || protects
-        push(5, "连接中断，正在重连")
-        World.after(0.3) {
-            guard self.client.relay === relay else { return }
-            self.client.gatewayUnreachable("192.0.2.7", host: "vpn", generation: self.client.relayGeneration)
-        }
-    }
-    /// What 恢复网络 leaves behind.
-    func reinstall() { crash(); held = false; saved = nil }
-    func network(_ on: Bool) {
-        PhysicalNetwork.up = on
-        client.protectedLoginPathChanged()
-        client.networkFacts.networkChanged()
-        guard engine != nil, state == 4 || state == 5 else { return }
-        if on { resumeEngine() } else { run += 1; held = protects; push(5, "等待网络恢复") }
-    }
-    private func resumeEngine() {
-        run += 1
-        let mine = run
-        work(1) { if mine == self.run && self.engineWorks { self.finishLogin() } }
-    }
-    private func finishLogin() {
-        held = false
-        saved = engine
-        cached.insert(engine!.components(separatedBy: "|")[0])
-        push(4)
-    }
-    private func start(_ login: String) {
-        run += 1
-        let mine = run
-        if engine != nil { held = held || protects }
-        engine = login
-        relay = client.relay
-        reason = 0
-        push(1)
-        let step: (Double, @escaping () -> Void) -> Void = { delay, next in self.work(delay) { if mine == self.run && self.engineWorks { next() } } }
-        func login2() {
-            guard PhysicalNetwork.up else { step(1, login2); return }
-            push(2)
-            logins += 1
-            if saved == login { step(0.6) { self.finishLogin() }; return }
-            step(0.5) {
-                if self.refusesPassword {
-                    self.engine = nil
-                    self.reason = 7
-                    if !self.hung { self.refusals += 1 }  // Else nobody hears of it.
-                    self.push(0, Service.refused)
-                    return
-                }
-                self.phones += 1
-                self.push(3)
-                step(3) { self.finishLogin() }
-            }
-        }
-        step(stopping ? 1.6 : 0.2, login2)
-    }
-
-    // The protocol, as far as the login uses it.
-    func requestProtectedLogin(_ server: String, candidate: String, rejected: Bool, allowPreparation: Bool, deadline: UInt64,
-                               withReply reply: @escaping (UInt64, Bool, [String], String) -> Void) {
-        answer("hold") {
-            guard DispatchTime.now().uptimeNanoseconds < deadline else { reply(0, false, [], ProtectedLoginNotice.requestExpired); return }
-            let known = self.cached.contains(server) || !candidate.isEmpty
-            if allowPreparation && !known && self.stopping && !self.held { reply(0, false, [], ProtectedLoginNotice.previousSessionStopping); return }
-            guard PhysicalNetwork.up else { self.held = true; reply(0, false, [], ProtectedLoginNotice.physicalNetworkUnavailable); return }
-            if known { self.held = true; reply(0, true, ["192.0.2.7"], ""); return }
-            guard allowPreparation, !self.held, !self.ticketOpen, self.engine == nil else {
-                self.held = true
-                reply(0, false, [], ProtectedLoginNotice.noTrustedAddress)
-                return
-            }
-            self.ticket += 1
-            self.ticketOpen = true
-            let mine = self.ticket
-            self.work(2.5) { if self.ticketOpen && self.ticket == mine { self.ticketOpen = false; self.held = true } }
-            reply(mine, false, [], "")
-        }
-    }
-    func finishProtectedLogin(_ id: UInt64, candidate: String, withReply reply: @escaping (Bool, [String], String) -> Void) {
-        answer {
-            guard self.ticketOpen, id == self.ticket else { reply(false, [], ProtectedLoginNotice.requestExpired); return }
-            self.ticketOpen = false
-            self.held = true
-            reply(!candidate.isEmpty, candidate.isEmpty ? [] : [candidate], candidate.isEmpty ? ProtectedLoginNotice.noTrustedAddress : "")
-        }
-    }
-    func connect(server: String, group: String, username: String, password: String, withReply reply: @escaping (Bool) -> Void) {
-        answer("connect") {
-            let login = "\(server)|\(username)"
-            if self.engine != login || self.relay !== self.client.relay { self.start(login) }
-            reply(true)
-        }
-    }
-    func disconnect(_ reply: @escaping () -> Void) {
-        let sent = World.now
-        answer {
-            self.release(late: World.now - sent > 1)
-            self.ticketOpen = false
-            self.saved = nil
-            if self.engine != nil {
-                self.run += 1
-                self.engine = nil
-                self.stopping = true
-                self.push(0, "正在断开…")
-                self.work(1.5) {
-                    self.stopping = false
-                    if self.engine == nil { self.reason = 1; self.push(0) }
-                }
-            }
-            reply()
-        }
-    }
-    func setDropProtection(_ on: Bool, withReply reply: @escaping (Bool) -> Void) {
-        answer("protection") {
-            self.protects = on
-            if on { if self.state == 5 { self.held = true } } else { self.release(); self.ticketOpen = false }
-            reply(true)
-        }
-    }
-    func getStatus(_ reply: @escaping (Int, String) -> Void) { answer { reply(self.state, self.detail) } }
-    func getNetworkHeld(withReply reply: @escaping (Bool) -> Void) { answer { reply(self.held) } }
-    func getOwnProtectionHeld(withReply reply: @escaping (Bool) -> Void) { answer { reply(self.held) } }
-    func getSessionInfo(_ reply: @escaping (Int, Int) -> Void) { answer { reply(self.reason, 0) } }
-    func getLoginGatewayReadiness(_ server: String, withReply reply: @escaping (Int) -> Void) {
-        answer { reply(self.cached.contains(server) ? 1 : 0) }
-    }
-}
-extension Service {
-    func forgetLoginGatewayAddress(_ server: String, address: String, withReply reply: @escaping (Bool) -> Void) { answer { reply(true) } }
-}
-typealias AlwaysConnectHelperProtocol = Service
-
 /* TYPES */
 
 // MARK: - The App
@@ -485,8 +236,12 @@ final class HelperClient {
     var activePreparationKey: String?
     var loginIntentActive = false, loginSettled = false, loginSession: UInt64 = 0, loginAllowsLookup = false, loginAnswerDue = false
     var loginStart = ProtectedLoginStart.automatic, loginStartUnfinished = false, loginLookupEnds = DispatchTime.now(), sessionLostWithService = false
-    var sessionStopExpected = false, loginReachedEngine = false, sessionRestarting = false, serverSwitchDeferred = false, engineAccepted = false
+    var sessionRestarting = false, serverSwitchDeferred = false
     var pendingProtectedStart: UInt64?
+    var engineRelay: CertificateRelay?
+    var engineRequest = EngineRequest.none
+    var serviceMark: ServiceMark { ServiceMark(process: 0, losses: serviceLosses) }
+    var stopAsked: ServiceMark?
     let protectedLoginRetry = ProtectedLoginRetryMachine()
     var protectedLoginRetryTimer: DispatchWorkItem?
     let serviceSync = ServiceSyncMachine()
@@ -513,7 +268,7 @@ final class HelperClient {
     var loginPreparationRequest: UInt64 = 0, loginPreparationForConnection: UInt64?
     var loginPreparationTarget: GatewayAddress?, loginPreparationProfileName: String?
     var loginGatewayReadiness = LoginGatewayReadiness.idle, reachedGateway = ReachedGateway()
-    var awaitingRestartRecovery = false, restartRecoveryPending = false, restartRecoveryAsking = false, dropProtectionUntold = false, unansweredRelay: CertificateRelay?, engineCutOff = false, keychainRefused = false, serviceGivenUp = false, serviceMissed = false, restartRecoveryGeneration = 0, stopUnconfirmed = false
+    var awaitingRestartRecovery = false, restartRecoveryPending = false, restartRecoveryAsking = false, dropProtectionUntold = false, keychainRefused = false, sessionWasUp = false, restartRecoveryGeneration = 0
     var relay: CertificateRelay?, retiringRelay: CertificateRelay?, relayGeneration = 0, restartSessionGeneration: UInt64 = 0
     struct AppliedCredentials: Equatable { let server, group, username, passwordDigest: String }
     var activeConnectionServer: String?, activeConnectionProfileServer: String?, activeConnectionCredentials: AppliedCredentials?
@@ -527,6 +282,8 @@ final class HelperClient {
     var hasCredentials = true, keychainOpens = true, relayStarts = true
     /// Reads the person was asked about and refused since they last did something.
     var refusedReads = 0
+    /// Once, and once more for everything the user did since.
+    var mayAsk = 1
     func storedPassword(server: String, username: String) -> String? {
         if passwordCache.key == username { return "secret" }
         guard keychainOpens else { refusedReads += 1; return nil }
@@ -536,7 +293,6 @@ final class HelperClient {
     final class PasswordCache { var key: String?; func invalidate() { key = nil } }
     let passwordCache = PasswordCache()
     var gatewayToAvoid: String?
-    func applyCredentialsToRunningSession(certificateChanged: Bool) {}
     func prepareRelay(server: String, authorisedAddresses: [String]?, completion: @escaping (RelayPreparationFailure?) -> Void) {
         takeRelay(clearTrustNotice: false)?.stop()
         retiringRelay?.stop()
@@ -544,8 +300,14 @@ final class HelperClient {
         let generation = relayGeneration
         World.after(0.4) {
             guard generation == self.relayGeneration else { return }
-            if self.relayStarts { self.relay = CertificateRelay() }
-            completion(self.relayStarts ? nil : .retryable("本机转接启动失败"))
+            guard self.relayStarts else { completion(.retryable("本机转接启动失败")); return }
+            let relay = CertificateRelay(certificate: ProfileStore.settings.clientCertificate ?? "cert-a")
+            self.ask({ $0.prepareRelay(gatewayIp: "192.0.2.7", serverPin: relay.pin, withReply: $1) }) { (pem: String?) in
+                guard generation == self.relayGeneration else { return }
+                guard pem != nil else { completion(.retryable("后台服务需要更新：在菜单栏面板里点「更新」")); return }
+                self.relay = relay
+                completion(nil)
+            }
         }
     }
     func ensureConnection(onError: (() -> Void)? = nil, _ body: (Service) -> Void) {
@@ -594,9 +356,10 @@ final class HelperClient {
 enum Action: String, CaseIterable {
     case connect, disconnect, switchServer, saveServer, saveAccount, protectionOff, protectionOn
     case dialog, forcedDialog, closeDialog, restored, crash, offline, online, ruleOff, ruleOn, openPanel
-    case slowCrash, deadService, hungService, gatewaySilent, relayFails, keychainRefused
+    case slowCrash, deadService, frozenService, queueStuck, gatewaySilent, relayFails, keychainRefused
+    case changeCertificate, serverEnds, phoneDeclined
 }
-enum Start: String, CaseIterable { case off, asking, preparing, confirming, connected, waitingForNetwork, uncached, lost, refused }
+enum Start: String, CaseIterable { case off, asking, preparing, confirming, connected, waitingForNetwork, uncached, lost, refused, declined }
 
 final class Run {
     let client = HelperClient()
@@ -624,10 +387,13 @@ final class Run {
         var rule = OnDemandRule()
         rule.ssids = ["Office"]
         ProfileStore.settings = AppSettings(onDemandRules: [rule], isDropProtectionOn: protects)
+        NetworkGuard.shared = NetworkGuard()
+        CertificateRelay.byPin = [:]
+        CertificateRelay.made = 0
         Service.shared = service
         HelperClient.shared = client
         service.client = client
-        service.protects = protects
+        if !protects { service.session.stepHandover(["type": "setDropProtection", "on": false]) }
         service.client = client
         client.connection = service
         if polls { poll() }
@@ -665,6 +431,7 @@ final class Run {
             service.refusesPassword = true
             World.pass(8)
             wanted = false
+        case .declined: service.declines = true; World.pass(10)
         case .lost: World.pass(8); act(.crash); World.pass(4)
         default: World.pass(0.01)
         }
@@ -672,14 +439,18 @@ final class Run {
 
     func act(_ action: Action) {
         log.append(String(format: "%.2f %@", World.now, action.rawValue))
-        if [.connect, .switchServer, .saveServer, .saveAccount].contains(action) { client.refusedReads = 0 }
+        if [.connect, .switchServer, .saveServer, .saveAccount].contains(action) { client.mayAsk += 1 }
+        // Only these start a login that has already ended.
+        if [.connect, .switchServer, .ruleOn].contains(action) { service.userActed = true }
+        service.lastAct = World.now
         switch action {
         case .connect:
             if client.switchIsOn && !client.loginStopped && client.stoppedLogin == nil { return }
             wanted = true
+            clicks += 1
             _ = client.connectWithStoredCredentials(manual: true)
         case .disconnect: wanted = false; mayRelease = true; client.disconnectByUser()
-        case .switchServer: mayRelease = true; client.switchServer(to: nextServer())
+        case .switchServer: mayRelease = true; switched = dialogOpen; client.switchServer(to: nextServer())
         case .saveServer: ProfileStore.profile.server = nextServer(); client.loginSettingsSaved()
         case .saveAccount: ProfileStore.username = ProfileStore.username == "user-1" ? "user-2" : "user-1"; client.credentialsChanged()
         case .protectionOff, .protectionOn:
@@ -692,6 +463,7 @@ final class Run {
         case .closeDialog:
             guard dialogOpen else { return }
             dialogOpen = false
+            if switched { service.userActed = true; switched = false }  // Chosen behind it, done now.
             if forced { client.forcedRestoreAbandoned() } else { client.networkResetCancelled() }
         case .restored:
             guard dialogOpen else { return }
@@ -704,7 +476,13 @@ final class Run {
         case .slowCrash:
             service.crash(startsAfter: [0.5, 3, 5.5, 7, 10][log.count % 5])
         case .deadService: service.crash(startsAfter: nil)
-        case .hungService: service.hung = true
+        case .frozenService: service.frozen = true
+        case .queueStuck: service.queueStuck = true
+        case .changeCertificate:
+            ProfileStore.settings.clientCertificate = ProfileStore.settings.clientCertificate == "cert-b" ? "cert-a" : "cert-b"
+            client.credentialsChanged(certificateChanged: true)
+        case .serverEnds: if service.engine?.phase == .connected { service.engine?.end(.serverDisconnected, "网关连续断开，已停止重连") }
+        case .phoneDeclined: service.declines = true
         case .gatewaySilent: service.gatewayWentSilent()
         case .relayFails: client.relayStarts = false
         case .keychainRefused: client.keychainOpens = false; client.passwordCache.invalidate()
@@ -718,7 +496,9 @@ final class Run {
         case .openPanel: client.refreshStatus(); client.refreshHeld()
         }
     }
-    private var forced = false
+    /// Clicks on connect that had something to start.
+    private(set) var clicks = 0
+    private var forced = false, switched = false
     private func nextServer() -> String {
         let at = Self.servers.firstIndex(of: ProfileStore.profile.server) ?? 0
         return Self.servers[(at + 1) % Self.servers.count]
@@ -731,7 +511,8 @@ final class Run {
     /// A reason that says it is over, and not one that promises more.
     var reason: String? {
         if let notice = client.loginProtectionNotice, !Self.promises.contains(where: notice.contains) { return notice }
-        return client.stoppedLogin ?? (client.authRefused ? "上次账号或密码被拒绝" : nil)
+        let detail = client.state == .disconnected && !Self.promises.contains(where: client.detail.contains) ? client.detail : ""
+        return client.stoppedLogin ?? (client.authRefused ? "上次账号或密码被拒绝" : detail.isEmpty ? nil : detail)
     }
 
     /// At any moment.
@@ -743,8 +524,10 @@ final class Run {
             && !(service.hung && client.state != .disconnected)
             // Nor is the service's own state wrong next to the reason it cannot go on.
             && (service.engine == nil || reason == nil) { return "shows progress with nothing behind it" }
-        if client.refusedReads > 1 { return "asks for the keychain again after a refusal" }
-        if !mayRelease && service.releases > 0 { return "the hold was let go early" }
+        if client.refusedReads > client.mayAsk { return "asks for the keychain again after a refusal" }
+        if let problem = service.problem { return problem }
+        if service.rangAgain { return "the phone rings for a login that had ended" }
+        if !mayRelease && ProfileStore.settings.isDropProtectionOn && service.guards.releases > 0 { return "the hold was let go early" }
         return nil
     }
     /// After everything outside is well again and a minute has passed.
@@ -759,7 +542,7 @@ final class Run {
             return service.held && reason == nil && !client.networkHeld ? "network held while off, no reason shown" : nil
         }
         if NetworkFacts.ssid == "Office", client.state == .disconnected, service.engine == nil { return showsProgress ? "waits against the rule" : nil }
-        if client.state == .connected && service.state == 4 { return service.held ? "connected and held" : nil }
+        if client.state == .connected && service.engine?.phase == .connected { return service.held ? "connected and held" : nil }
         if showsProgress && (service.engine == nil || reason == nil) { return "still shows progress after a minute" }
         guard reason != nil || client.gatewayTrustFailed || (saidWhy && !service.held) else { return "stopped and says nothing" }
         return nil
@@ -771,7 +554,7 @@ final class Run {
         while World.now < end {
             World.pass(min(0.5, end - World.now))
             if let problem = broken() { return problem }
-            let known = (service.heardSince.map { World.now - $0 > 1 } ?? false) && !dialogOpen
+            let known = (service.heardSince.map { World.now - $0 > 1 } ?? false) && !service.hung && !dialogOpen
             // A connected App shows no hold; the state itself is checked next.
             let mismatch = known && client.state != .connected && client.networkHeld != service.held
             if lasts("held", mismatch, 6) {
@@ -779,7 +562,7 @@ final class Run {
             }
             // Six tries to reach the service, seven seconds apart.
             if lasts("connected", client.state == .connected && service.state != 4 && !dialogOpen && !service.hung, 45) { return "says connected, the session is gone" }
-            if lasts("progress", showsProgress && service.engine != nil && !service.engineWorks && !World.pending && !dialogOpen && !client.helperUnresponsive && reason == nil, 1) {
+            if lasts("progress", showsProgress && service.engine != nil && !service.engineWorks && !World.pending && !dialogOpen && !client.helperUnresponsive && !service.hung && reason == nil, 1) {
                 return "the engine waits for a relay that is gone"
             }
         }
@@ -795,20 +578,21 @@ final class Run {
     func persists() -> String? {
         if let problem = pass(75) { return problem }
         let recent = Dictionary(grouping: service.asked.filter { $0.at > World.now - 40 }, by: \.what)
-        if let (what, times) = recent.first(where: { $0.value.count > 4 }) { return "asks for \(what) \(times.count) times in 40 s" }
+        if let (what, times) = recent.first(where: { $0.value.count > ($0.key == "status" ? 14 : 4) }) { return "asks for \(what) \(times.count) times in 40 s" }
         return nil
     }
     func heal() -> String? {
         client.relayStarts = true
         client.keychainOpens = true
         if !service.up { service.start() }
-        service.hung = false
+        service.frozen = false
+        service.queueStuck = false
         if dialogOpen { act(.closeDialog) }
         if !PhysicalNetwork.up { act(.online) }
         return pass(70)
     }
     var picture: String {
-        "state=\(client.state) held=\(service.held)/\(client.networkHeld) engine=\(service.engine ?? "-") notice=\(client.loginProtectionNotice ?? "-")"
+        "state=\(client.state) held=\(service.held)/\(client.networkHeld) engine=\(service.engine.map { "\($0.login) \($0.phase)" } ?? "-") notice=\(client.loginProtectionNotice ?? "-")"
             + " settled=\(client.loginSettled) intent=\(client.loginIntentActive) phones=\(service.phones) t=\(World.now)"
     }
 }
@@ -838,11 +622,11 @@ final class Run {
             reasons[run.reason ?? (run.client.onDemandPaused ? "rule" : "said before"), default: 0] += 1
         }
         // A refused password goes to the gateway again only when the user connects or saves another one.
-        let asked = actions.filter { [.connect, .saveAccount].contains($0) }.count
+        let asked = actions.filter { [.connect, .saveAccount, .changeCertificate].contains($0) }.count
         if start == .refused, run.service.refusals > 1 + asked { fail("tries a refused password again", name, run) }
         // Nothing here asks for a new login at the gateway: the phone rings once.
         let harmless: Set<Action> = [.dialog, .closeDialog, .protectionOff, .openPanel, .connect, .offline, .online, .relayFails]
-        if start != .off, Set(actions).isSubset(of: harmless), run.service.phones > 1 { fail("asks on the phone again", name, run) }
+        if start != .off, Set(actions).isSubset(of: harmless), run.service.ringing.count > max(1, run.clicks) { fail("asks on the phone again", name, run) }
     }
 
     static func check(_ ok: Bool, _ name: String, _ run: Run) {
@@ -930,7 +714,7 @@ final class Run {
             World.pass(1)
             run.act(.online)
             World.pass(15)
-            check(run.client.state == .connected && run.service.engine == "\(ProfileStore.profile.server)|\(ProfileStore.username!)",
+            check(run.client.state == .connected && run.service.engine?.login == "\(ProfileStore.profile.server)|\(ProfileStore.username!)",
                   "4: \(action) while waiting for the network connects with it", run)
         }
         for forced in [false, true] {
@@ -975,7 +759,7 @@ final class Run {
             run.begin(held ? .waitingForNetwork : .uncached)
             run.act(.switchServer)
             World.pass(20)
-            check(held ? run.service.held && run.service.releases == 0 : run.service.connectedTo == "vpn-b.example",
+            check(held ? run.service.held && run.service.guards.releases == 0 : run.service.connectedTo == "vpn-b.example",
                   "2: switching \(held ? "behind a hold keeps it closed" : "during a gateway lookup cancels that first")", run)
         }
         for wait in [0, 0.03, 0.5, 3] {
@@ -985,7 +769,7 @@ final class Run {
             World.pass(wait)
             run.act(.disconnect)
             World.pass(20)
-            check(run.client.state == .disconnected && run.service.engine == nil && !run.service.held && run.service.phones == 1,
+            check(run.client.state == .disconnected && run.service.engine == nil && !run.service.held && !run.service.rangAgain,
                   "2: a disconnect \(wait) s into a switch stays off", run)
         }
         do {
@@ -1045,7 +829,7 @@ final class Run {
         }
         do {
             let run = Run(protects: true)
-            run.act(.hungService)
+            run.act(.frozenService)
             run.begin(.asking)
             World.pass(1)
             run.act(.protectionOff)
@@ -1073,9 +857,82 @@ final class Run {
         }
     }
 
+    /// What only the service's real session shows (§175.6).
+    static func realSession() {
+        for protects in [false, true] {
+            for action in [Action.gatewaySilent, .changeCertificate] {
+                let run = Run(protects: protects)
+                run.begin(.connected)
+                let before = run.service.asked.filter { $0.what == "connect" }.count
+                run.act(action)
+                let bad = run.pass(25)
+                let connects = run.service.asked.filter { $0.what == "connect" }.count - before
+                check(bad == nil && connects == 1 && run.client.state == .connected && run.service.phones == 1,
+                      "s1: \(action), protection \(protects ? "on" : "off"): one connect (\(connects), \(bad ?? "-"))", run)
+            }
+        }
+        for lost in [Action.gatewaySilent, .crash] {
+            let run = Run(protects: true)
+            run.begin(.connected)
+            run.act(.relayFails)
+            run.act(lost)
+            let bad = run.persists()
+            let stopped = run.client.loginSettled
+            run.client.relayStarts = true
+            World.pass(45)
+            check(bad == nil && !stopped && run.client.state == .connected,
+                  "s2: a session that was up is brought back after \(lost), however long the relay fails (\(bad ?? "-"))", run)
+        }
+        for ending in [Action.phoneDeclined, .serverEnds] {
+            let run = Run(protects: true)
+            if ending == .phoneDeclined { run.act(.phoneDeclined) }
+            run.begin(ending == .phoneDeclined ? .confirming : .connected)
+            if ending == .serverEnds { run.act(.serverEnds) }
+            World.pass(10)
+            let phones = run.service.phones
+            run.act(.deadService)
+            World.pass(60)
+            run.service.declines = false
+            run.service.start()
+            run.act(.openPanel)
+            let bad = run.pass(40)
+            check(bad == nil && run.service.phones == phones && run.client.state == .disconnected && run.reason != nil,
+                  "s3: a login ended by \(ending) stays ended when the service was away (\(bad ?? "-"))", run)
+        }
+        for start in [Start.confirming, .connected] {
+            let run = Run(protects: false)
+            run.begin(start)
+            run.act(.changeCertificate)
+            run.act(.disconnect)
+            let bad = run.pass(15) ?? run.unfinished()
+            check(bad == nil && run.service.engine == nil, "s5: a disconnect right after a new certificate, from \(start) (\(bad ?? "-"))", run)
+        }
+        do {
+            let run = Run(protects: false)
+            run.act(.phoneDeclined)
+            run.begin(.confirming)
+            run.act(.frozenService)
+            World.pass(4)
+            run.act(.switchServer)
+            World.pass(40)
+            run.service.declines = false
+            run.service.frozen = false
+            let bad = run.pass(60)
+            check(bad == nil && run.service.connectedTo == "vpn-b.example", "s3: the old server's refusal does not stop the one chosen since (\(bad ?? "-"))", run)
+        }
+        for (start, action) in [(Start.connected, Action.protectionOff), (.waitingForNetwork, .protectionOff), (.connected, .disconnect)] {
+            let run = Run(protects: true, polls: true)
+            run.begin(start)
+            run.act(.queueStuck)
+            run.act(action)
+            let bad = run.persists() ?? run.heal() ?? run.unfinished()
+            check(bad == nil, "s4: \(action) from \(start) while the session's queue is stuck is not asked over and over (\(bad ?? "-"))", run)
+        }
+    }
+
     static func main() {
         setbuf(stdout, nil)
-        if !CommandLine.arguments.contains("orderings") { findings(); review() }
+        if !CommandLine.arguments.contains("orderings") { findings(); review(); realSession() }
         // Every pair from every start with two gaps; every triple once from a
         // start that moves along. `part parts` shares the work, `all` runs the
         // triples from every start.

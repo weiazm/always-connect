@@ -192,6 +192,14 @@ final class HelperClient {
         loginProtectionNotice = nil
         disconnectCalls.append((cancelsRestart, completion))
     }
+    enum AskOutcome<Value> {
+        case value(Value), timedOut, transportError
+        var value: Value? { if case .value(let v) = self { return v } else { return nil } }
+    }
+    func readStateAgain() {}
+    func askDetailed<T>(late: (() -> Void)? = nil, _ call: (ProxyStub, @escaping (T) -> Void) -> Void, completion: @escaping (AskOutcome<T>) -> Void) {
+        ask(call) { (answer: T?) in completion(answer.map { .value($0) } ?? .timedOut) }
+    }
     func ask<T>(_ call: (ProxyStub, @escaping (T) -> Void) -> Void, completion: @escaping (T?) -> Void) {
         if nextAskTimesOut {
             nextAskTimesOut = false
