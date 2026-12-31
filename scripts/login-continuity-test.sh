@@ -3,7 +3,7 @@
 # and a virtual clock (DESIGN §175): what shows progress has somebody behind
 # it, and a held network says why. No App, service, network or keychain.
 #   ALL=1 runs every three actions from every start (576,000 orderings, some minutes).
-#   --without 1..5|refusal|r1..r6|s1..s5|t1..t6|u1   undo that part of the fix first; must fail
+#   --without 1..5|refusal|r1..r6|s1..s5|t1..t6|u1|v1   undo that part of the fix first; must fail
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)

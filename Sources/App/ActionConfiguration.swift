@@ -727,6 +727,7 @@ extension ActionDispatcher {
             finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。"))
             return
         }
+        client.willRollBack(to: nextProfile.server, onDemand: next.onDemandEnabled == true)
         applyChanges(from: beforeSettings, to: next)
         func complete(_ reply: Reply) {
             notifyPreferencesChanged()

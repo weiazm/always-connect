@@ -1087,9 +1087,35 @@ final class Run {
         }
     }
 
+    /// OD-02: `alwaysconnect run` puts the settings back while an on-demand rule
+    /// has the connection paused (§175.9). The order is restoreSnapshot's.
+    static func rollback() {
+        for (name, server) in [("no server", ""), ("a server never connected", "vpn-c.example"), ("a known server", "vpn-b.example")] {
+            let run = Run(protects: false, polls: true)
+            run.act(.connect)
+            World.pass(8)
+            run.act(.disconnect)
+            World.pass(3)
+            run.act(.ruleOff)
+            World.pass(5)
+            let paused = run.client.onDemandPaused, rang = run.service.phones
+            let wasOn = run.client.switchIsOn
+            ProfileStore.settings.isDropProtectionOn = true
+            ProfileStore.settings.onDemandEnabled = false
+            run.client.willRollBack(to: server, onDemand: false)
+            run.client.dropProtectionChanged()
+            run.client.onDemandSettingsChanged()
+            run.client.switchServer(to: server)
+            World.pass(35)
+            check(paused && !wasOn && !run.service.held && !run.client.networkHeld && run.client.state == .disconnected
+                    && run.service.engine == nil && run.service.phones == rang,
+                  "v1: settings rolled back to \(name) while a rule paused the connection: direct network, nothing connects", run)
+        }
+    }
+
     static func main() {
         setbuf(stdout, nil)
-        if !CommandLine.arguments.contains("orderings") { autoreleasepool { findings(); review(); realSession(); thirdReview(); fourthReview() } }
+        if !CommandLine.arguments.contains("orderings") { autoreleasepool { findings(); review(); realSession(); thirdReview(); fourthReview(); rollback() } }
         // Every pair from every start with two gaps; every triple once from a
         // start that moves along. `part parts` shares the work, `all` runs the
         // triples from every start.

@@ -96,6 +96,8 @@ BROKEN = {
     # What the fourth one found (§175.8); the other half, u2, is Rust and has its own unit test.
     # Each request to a missing service started the count of tries over.
     'u1': [('HelperClient+OnDemand.swift', 'if self.restartRecoveryPending {', 'if false {')],
+    # Rolling the settings back left a rule's pause by starting a login (§175.9).
+    'v1': [('HelperClient+LoginContinuity.swift', 'guard onDemandPaused, !onDemand, ProfileStore', 'guard false, !onDemand, ProfileStore')],
     # A late refusal cleared the login started since.
     'refusal': [('HelperClient.swift', ', self.loginSession == ended else', ' else')],
 }
@@ -105,6 +107,10 @@ if without:
         files[name] = files[name].replace(fix, was)
 
 source = '\n'.join(files.values())
+# The harness plays restoreSnapshot's order; it has to stay the App's.
+restore = (app / 'ActionConfiguration.swift').read_text().split('func restoreSnapshot(', 1)[1]
+order = [restore.index(step) for step in ('ProfileStore.saveAppSettings(next', 'client.willRollBack(', 'applyChanges(from: beforeSettings', 'client.switchServer(')]
+assert order == sorted(order), 'restoreSnapshot changed its order'
 
 
 def block(text, marker):

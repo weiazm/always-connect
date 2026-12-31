@@ -22,6 +22,15 @@ extension HelperClient {
         if !continueLogin(after: .serverSwitched) { prepareGatewayWhileDirect() }
     }
 
+    /// `run` and `config import --snapshot` put another server back and turn the
+    /// on-demand rules off: a connection they had paused belonged to the server
+    /// that goes now. Leaving the pause must not start a login for it, whose
+    /// hold on the network would outlive the rollback (§175.9).
+    func willRollBack(to server: String, onDemand: Bool) {
+        guard onDemandPaused, !onDemand, ProfileStore.loadProfile().server != server else { return }
+        disconnectByUser()
+    }
+
     /// 「重新连接」 while Cisco is up and no site answers (§134.5).
     func reconnect() {
         guard state != .disconnected else { return }
