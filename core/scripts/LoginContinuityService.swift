@@ -402,7 +402,16 @@ final class Service {
     // Messages.
     func open(newConnection: Bool, _ onError: (() -> Void)?, _ body: (Service) -> Void) {
         if newConnection { attached = false }
-        if unloaded { World.after(0) { onError?() }; return }
+        if unloaded {
+            // Nobody has this name: every connection made to it ends at once.
+            World.after(0) {
+                onError?()
+                guard self.unloaded, self.client.connection != nil else { return }
+                self.client.connection = nil
+                self.client.helperTransportLost(invalidated: true)
+            }
+            return
+        }
         if let onError { errors.append(onError) }
         if errors.count > 64 { errors.removeFirst(32) }
         if up { attach(); if !frozen && heardSince == nil { heardSince = World.now } }

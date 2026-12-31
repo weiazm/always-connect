@@ -293,6 +293,8 @@ final class HelperClient {
     var hasCredentials = true, keychainOpens = true, relayStarts = true
     /// Reads the person was asked about and refused since they last did something.
     var savedPassword = "secret"
+    /// Until another certificate is chosen.
+    var certificateExpired = false
     var refusedReads = 0
     /// Once, and once more for everything the user did since.
     var mayAsk = 1
@@ -312,6 +314,7 @@ final class HelperClient {
         let generation = relayGeneration
         World.after(0.4) {
             guard generation == self.relayGeneration else { return }
+            guard !self.certificateExpired else { completion(.certificateUnavailable("设置里选的登录证书已过期")); return }
             guard self.relayStarts else { completion(.retryable("本机转接启动失败")); return }
             let relay = CertificateRelay(certificate: ProfileStore.settings.clientCertificate ?? "cert-a")
             self.ask({ $0.prepareRelay(gatewayIp: "192.0.2.7", serverPin: relay.pin, withReply: $1) }) { (pem: String?) in
@@ -369,7 +372,7 @@ enum Action: String, CaseIterable {
     case connect, disconnect, switchServer, saveServer, saveAccount, protectionOff, protectionOn
     case dialog, forcedDialog, closeDialog, restored, crash, offline, online, ruleOff, ruleOn, openPanel
     case slowCrash, deadService, frozenService, queueStuck, gatewaySilent, relayFails, keychainRefused
-    case changeCertificate, serverEnds, phoneDeclined, gatewayBack, serviceUnloaded, savePassword
+    case changeCertificate, serverEnds, phoneDeclined, gatewayBack, serviceUnloaded, serviceRemoved, savePassword
 }
 enum Start: String, CaseIterable { case off, asking, preparing, confirming, connected, waitingForNetwork, uncached, lost, refused, declined }
 
@@ -495,11 +498,13 @@ final class Run {
         case .queueStuck: service.queueStuck = true
         case .changeCertificate:
             ProfileStore.settings.clientCertificate = ProfileStore.settings.clientCertificate == "cert-b" ? "cert-a" : "cert-b"
+            client.certificateExpired = false
             client.credentialsChanged(certificateChanged: true)
         case .serverEnds: if service.engine?.phase == .connected { service.engine?.end(.serverDisconnected, "网关连续断开，已停止重连") }
         case .phoneDeclined: service.declines = true
         case .gatewayBack: client.relay?.gatewaySilent = false
         case .serviceUnloaded: service.crash(startsAfter: 2, unloads: true)
+        case .serviceRemoved: service.crash(startsAfter: nil, unloads: true)
         case .savePassword: client.savedPassword += "+"; client.credentialsChanged()
         case .gatewaySilent: service.gatewayWentSilent()
         case .relayFails: client.relayStarts = false
@@ -551,13 +556,13 @@ final class Run {
     /// After everything outside is well again and a minute has passed.
     func unfinished() -> String? {
         if let now = broken() { return now }
-        if !ProfileStore.settings.isDropProtectionOn && service.held { return "held with protection off" }
+        if !ProfileStore.settings.isDropProtectionOn && service.held && service.heardSince != nil { return "held with protection off" }
         // The gateway's refusal ends the wish, too.
         if service.refusals > 0 && !client.loginIntentActive { wanted = false }
         if !wanted {
             if service.engine != nil || client.state != .disconnected { return "connects although it is switched off" }
             // The panel's own line covers a hold the App knows of: 未连接，网络仍处暂停（断开即恢复直连）.
-            return service.held && reason == nil && !client.networkHeld ? "network held while off, no reason shown" : nil
+            return service.held && reason == nil && !client.networkHeld && service.heardSince != nil ? "network held while off, no reason shown" : nil
         }
         if NetworkFacts.ssid == "Office", client.state == .disconnected, service.engine == nil { return showsProgress ? "waits against the rule" : nil }
         if client.state == .connected && service.engine?.phase == .connected { return service.held ? "connected and held" : nil }
@@ -1026,24 +1031,54 @@ final class Run {
         }
     }
 
+    /// The fourth review (§175.8).
+    static func fourthReview() {
+        for protects in [false, true] {
+            for start in [Start.connected, .confirming] {
+                let run = Run(protects: protects, polls: true)
+                run.begin(start)
+                run.act(.serviceRemoved)
+                let bad = run.pass(60)
+                check(bad == nil && run.client.state == .disconnected && run.reason == ProtectedLoginNotice.serviceGone,
+                      "u1: the service is gone for good and asked for all the time, from \(start), protection \(protects ? "on" : "off") (\(bad ?? "-"))", run)
+            }
+            // With protection on the login firewall has ended the old engine: 未连接, and a click starts it.
+            for refused in [false, true] where !protects {
+                let run = Run(protects: protects)
+                run.begin(.connected)
+                if refused { run.act(.keychainRefused) } else { run.client.certificateExpired = true }
+                run.act(.gatewaySilent)
+                World.pass(15)
+                let stopped = run.client.loginSettled && run.reason != nil
+                run.client.keychainOpens = true
+                run.act(refused ? .savePassword : .changeCertificate)
+                let bad = run.pass(30)
+                check(stopped && bad == nil && run.client.state == .connected && run.service.engineWorks,
+                      "u2: \(refused ? "the password" : "another certificate") saved after the reconnecting had stopped for it (\(bad ?? "-"))", run)
+            }
+        }
+    }
+
     static func main() {
         setbuf(stdout, nil)
-        if !CommandLine.arguments.contains("orderings") { findings(); review(); realSession(); thirdReview() }
+        if !CommandLine.arguments.contains("orderings") { findings(); review(); realSession(); thirdReview(); fourthReview() }
         // Every pair from every start with two gaps; every triple once from a
         // start that moves along. `part parts` shares the work, `all` runs the
         // triples from every start.
         let numbers = CommandLine.arguments.dropFirst().compactMap { Int($0) }
         let all = CommandLine.arguments.contains("all")
         var index = 0
+        // An action's name: only the orderings it is part of.
+        let only = CommandLine.arguments.dropFirst().compactMap(Action.init).first
         func mine() -> Bool { index += 1; return numbers.count < 2 || index % numbers[1] == numbers[0] }
         let gaps = [0, 0.3, 1.2, 4]
         let begins = Start.allCases.flatMap { start in [true, false].map { (start, $0) } }
         for (at, begin) in begins.enumerated() {
             for (i, a) in Action.allCases.enumerated() {
                 for (j, b) in Action.allCases.enumerated() {
-                    for k in [0, 2] where mine() { order(begin.0, begin.1, [a, b], gaps[(i + j + k + at) % 4], (i + j + at / 2) % 2 == 0) }
+                    for k in [0, 2] where (only == nil || a == only || b == only) && mine() { order(begin.0, begin.1, [a, b], gaps[(i + j + k + at) % 4], (i + j + at / 2) % 2 == 0) }
                     for (k, c) in Action.allCases.enumerated()
-                    where (all || (i * 7 + j * 3 + k) % begins.count == at) && mine() {
+                    where (all || (i * 7 + j * 3 + k) % begins.count == at) && (only == nil || [a, b, c].contains(only!)) && mine() {
                         order(begin.0, begin.1, [a, b, c], gaps[(i + k + at) % 4], (i + j + k) % 2 == 0)
                     }
                 }
