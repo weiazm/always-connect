@@ -753,6 +753,87 @@ puts JSON.generate({ helper_ok: helper_ok, helper_stale: helper_stale, cases: ca
         self.assertIn("entry['reason'] == 'router-arp-failure'", body)
         self.assertNotIn("after-release", body.split("VMFaults.with_fault", 1)[1])
 
+    def test_cstp_keychain_stem_uses_ocr_safe_alphabet_and_matches_prompt(self):
+        """MIG-07 OCR regression: CSTP keychain stem avoids OCR-confusable glyphs
+        (0/o, 1/i/l, 2/z, 5/s, 6/g/q, 8/b) and matches Guest._is_cstp_key_prompt."""
+        import host
+
+        confusable = set("012568bgiloqsz")
+        for _ in range(50):
+            stem = host._new_cstp_keychain_stem()
+            self.assertTrue(stem.startswith("cstp-"))
+            suffix = stem.removeprefix("cstp-")
+            self.assertEqual(len(suffix), 10)
+            self.assertTrue(set(suffix).isdisjoint(confusable), stem)
+            prompt = f'alwaysconnect wants to sign using key "client" in your keychain ({stem}).'
+            self.assertTrue(host.Guest._is_cstp_key_prompt(prompt), stem)
+        # Also still recognizes a 0->O misread hex stem if ever encountered, while rejecting unrelated prompts.
+        self.assertTrue(host.Guest._is_cstp_key_prompt(
+            'alwaysconnect wants to access key "alwaysconnect cstp fixture client" in keychain cstp-o123456789'
+        ))
+        self.assertFalse(host.Guest._is_cstp_key_prompt('alwaysconnect wants to access key "login" in login keychain'))
+
+    def test_wait_settled_counts_incidental_prompts_and_dumps_after_15s(self):
+        """MIG-07 diagnostics: incidental prompt dismissals are counted and a wait
+        exceeding 15s dumps wait-15s screenshot/OCR/status artifacts."""
+        import service_cases
+        import tempfile
+
+        t = [0.0]
+        dumped = []
+
+        class FakeGuest:
+            def approve_cstp_key(self, *, incidental=None):
+                if t[0] == 0.0 and incidental is not None:
+                    incidental["vault"] = incidental.get("vault", 0) + 1
+                return False
+
+            def approve_fixture_vault(self, *, incidental=None):
+                return False
+
+            def approve_local_network_prompt(self):
+                return t[0] == 5.0
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            orig_capture = service_cases._capture_wait_snapshot
+            orig_host = service_cases._host
+
+            def fake_capture(_guest, _out, prefix):
+                dumped.append(prefix)
+                return {"screenshot": f"{prefix}.png", "waiting": "keychain", "ocr_lines": []}
+
+            class FakeHost:
+                def await_condition(self, _timeout, _msg, pred):
+                    for step in (0.0, 5.0, 16.0):
+                        t[0] = step
+                        if step == 16.0:
+                            (out / "exit-code").write_text("0\n")
+                            # Call once before exit-code is noticed? Simulate 16s poll then finish:
+                            (out / "exit-code").unlink()
+                            pred()
+                            (out / "exit-code").write_text("0\n")
+                            if pred():
+                                return True
+                        else:
+                            pred()
+                    return True
+
+            service_cases._capture_wait_snapshot = fake_capture
+            service_cases._host = lambda: FakeHost()
+            try:
+                counts = service_cases._wait_settled_answering_prompts(
+                    FakeGuest(), out, "MIG-07", dump_after=15.0, monotonic=lambda: t[0]
+                )
+            finally:
+                service_cases._capture_wait_snapshot = orig_capture
+                service_cases._host = orig_host
+
+            self.assertEqual(counts["vault"], 1)
+            self.assertEqual(counts["local_network"], 1)
+            self.assertIn("wait-15s", dumped)
+            self.assertTrue((out / "mig-07-timeline.jsonl").is_file())
+
 
     def test_cfg12_select_dns_replacement_retries_click_without_reopen(self):
         from contextlib import contextmanager

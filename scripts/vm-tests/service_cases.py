@@ -1,11 +1,14 @@
 """Signed guest lifecycle cases that replace the App or its background service."""
 
+from contextlib import suppress
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -120,7 +123,17 @@ def _bundle_installer(guest, source, version, *, expected=0):
     root_args = guest.root_args("/bin/launchctl", "asuser", guest.graphical_uid(),
                                 "/usr/bin/sudo", "-u", "vmtest", "-H", "/bin/bash", "-c",
                                 script, "bash", source, f'certificate leaf = H"{_pin(guest)}"')
-    result = subprocess.run(root_args, input=_host().password() + "\n", capture_output=True, text=True, timeout=100)
+    # A freshly booted clone can transiently fail its first sudo PAM check; retry once on that exact error.
+    result = None
+    for attempt in range(2):
+        result = subprocess.run(root_args, input=_host().password() + "\n", capture_output=True, text=True, timeout=100)
+        if result.returncode == expected or expected != 0:
+            break
+        if attempt == 0 and "sudo: 1 incorrect password attempt" in (result.stderr or ""):
+            print("Retrying local-bundle installer after transient fresh-boot sudo PAM failure", flush=True)
+            time.sleep(2.0)
+            continue
+        break
     said = (result.stderr or result.stdout).strip().splitlines()[-1:]
     _require(result.returncode == expected,
              f"Local-bundle installer exited {result.returncode}, expected {expected}: {' '.join(said)}")
@@ -354,32 +367,119 @@ def _install_legacy_v0733(guest):
     return old_release, version
 
 
-def _wait_settled_answering_prompts(guest, output, case_id, *, timeout=180, watch_admin=False):
-    """Wait for guest exit-code while answering keychain/local-network prompts with the same
-    cadence as host.wait_for_guest_case, returning exact prompt counts."""
+def _capture_wait_snapshot(guest, output, prefix):
+    """Capture a console screenshot, OCR text, CLI status, and SecurityAgent PIDs."""
     host = _host()
-    counts = {"admin": 0, "vault": 0, "cstp_key": 0}
+    ocr_lines = []
+    with suppress(Exception):
+        conn, secret = guest.console()
+        with conn:
+            conn.settimeout(6)
+            screen = host.Console(conn, secret)
+            img = screen.screenshot()
+            (output / f"{prefix}.png").write_bytes(img)
+            ocr_lines = [row["text"] for row in screen.text(str(host.OCR), image=img)]
+        (output / f"{prefix}-ocr.json").write_text(json.dumps(ocr_lines, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    st = {}
+    with suppress(Exception):
+        st = _status(guest)
+        (output / f"{prefix}-status.json").write_text(json.dumps(st, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    sa = []
+    with suppress(Exception):
+        res = subprocess.run(guest.ssh_args("/usr/bin/pgrep", "-la", "SecurityAgent"), capture_output=True, text=True, timeout=6)
+        if res.returncode == 0:
+            sa = [line for line in res.stdout.splitlines() if line.strip()]
+    return {"screenshot": f"{prefix}.png", "ocr_lines": ocr_lines, "waiting": st.get("waiting"),
+            "connection": st.get("connection"), "drop_protection": st.get("drop_protection"),
+            "helper": st.get("helper"), "last_error": st.get("last_error"), "security_agent": sa}
+
+
+def _collect_mig07_guest_logs(guest, output):
+    """Copy guest App/Relay/Helper logs and final screenshot before guest shutdown."""
+    logs_dir = output / "mig07-logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    for name, path in (
+        ("relay.log", "/Users/vmtest/Library/Logs/AlwaysConnect/relay.log"),
+        ("app.log", "/Users/vmtest/Library/Logs/AlwaysConnect/app.log"),
+        ("update.log", "/Users/vmtest/Library/Logs/AlwaysConnect/update.log"),
+    ):
+        with suppress(Exception):
+            res = guest.call("/bin/cat", path, capture_output=True, timeout=10)
+            (logs_dir / name).write_text(res.stdout, encoding="utf-8", errors="replace")
+    for name, path in (
+        ("helper.log", "/Library/Logs/AlwaysConnect/helper.log"),
+        ("service-update.log", "/Library/Logs/AlwaysConnect/service-update.log"),
+    ):
+        with suppress(Exception):
+            res = guest.root("/bin/cat", path, timeout=12)
+            (logs_dir / name).write_text(res.stdout, encoding="utf-8", errors="replace")
+    _capture_wait_snapshot(guest, logs_dir, "mig07-final")
+    mirror = os.environ.get("AC_MIG07_EVIDENCE_DIR")
+    if mirror:
+        with suppress(Exception):
+            dst = Path(mirror)
+            dst.mkdir(parents=True, exist_ok=True)
+            for item in output.iterdir():
+                if item.name == "cstp":
+                    continue
+                target = dst / item.name
+                if item.is_dir():
+                    if target.exists():
+                        shutil.rmtree(target)
+                    shutil.copytree(item, target)
+                elif item.is_file():
+                    shutil.copy2(item, target)
+
+
+def _wait_settled_answering_prompts(guest, output, case_id, *, timeout=180, watch_admin=False,
+                                    capture_every=None, dump_after=15.0, monotonic=None):
+    """Wait for guest exit-code while answering keychain/local-network prompts with the same
+    cadence as host.wait_for_guest_case, returning exact prompt counts (including incidental
+    dismissals) and saving diagnostic screenshots/OCR if settling exceeds `dump_after`."""
+    host = _host()
+    now_fn = monotonic or time.monotonic
+    counts = {"admin": 0, "vault": 0, "cstp_key": 0, "local_network": 0}
+    started = now_fn()
     next_vault = 0.0
+    next_snap = started if capture_every else None
+    dumped_slow = False
+    timeline_path = output / f"{case_id.lower()}-timeline.jsonl"
+
+    def record_snap(prefix, elapsed):
+        snap = _capture_wait_snapshot(guest, output, prefix)
+        snap["elapsed_s"] = round(elapsed, 1)
+        snap["prompt_counts"] = dict(counts)
+        with timeline_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(snap, ensure_ascii=False) + "\n")
 
     def settled():
-        nonlocal next_vault
+        nonlocal next_vault, next_snap, dumped_slow
+        now = now_fn()
+        elapsed = now - started
+        if next_snap is not None and now >= next_snap:
+            record_snap(f"{case_id.lower()}-t-{int(round(elapsed)):03d}s", elapsed)
+            next_snap = now + capture_every
+        if not dumped_slow and dump_after is not None and elapsed >= dump_after and not (output / "exit-code").is_file():
+            dumped_slow = True
+            record_snap("wait-15s", elapsed)
         if (output / "exit-code").is_file():
             return True
         if watch_admin and guest.approve_helper_prompt():
             counts["admin"] += 1
             print(f"{case_id}: approved extra administrator prompt", flush=True)
             return False
-        if guest.approve_cstp_key():
+        if guest.approve_cstp_key(incidental=counts):
             counts["cstp_key"] += 1
             print(f"{case_id}: approved disposable guest CSTP signing key", flush=True)
             return False
-        now = time.monotonic()
         if now >= next_vault:
-            if guest.approve_fixture_vault():
+            if guest.approve_fixture_vault(incidental=counts):
                 counts["vault"] += 1
                 print(f"{case_id}: approved disposable guest fixture vault", flush=True)
             next_vault = now + 2.0
-        guest.approve_local_network_prompt()
+        if guest.approve_local_network_prompt():
+            counts["local_network"] += 1
+            print(f"{case_id}: dismissed local-network prompt", flush=True)
         return False
 
     host.await_condition(timeout, f"{case_id} did not finish after Helper update", settled)
@@ -564,20 +664,26 @@ def case_mig_07(guest, output):
         )
         (output / "helper-updated").touch()
 
-        prompts = _wait_settled_answering_prompts(guest, output, "MIG-07", timeout=180)
-        host.wait_for_guest_case(guest, "MIG-07", output / "exit-code", timeout=20)
-        observed = {
-            "from_version": old_release,
-            "to_version": version,
-            "old_service_pid": previous_pid,
-            "new_service_pid": after_pid,
-            "helper_replaced": after_pid != previous_pid,
-            "panel_verified": True,
-            "panel_text_excerpt": panel_text[:240],
-            "vault_prompts_after_upgrade": prompts["vault"],
-            "cstp_key_prompts_after_upgrade": prompts["cstp_key"],
-            **_guest_result(output, 5),
-            "public_https_status": _https(guest),
-        }
-        host.batch.write_report(output / "service-observation.json", observed)
-        return observed
+        try:
+            prompts = _wait_settled_answering_prompts(
+                guest, output, "MIG-07", timeout=180, capture_every=5.0, dump_after=15.0
+            )
+            host.wait_for_guest_case(guest, "MIG-07", output / "exit-code", timeout=20)
+            observed = {
+                "from_version": old_release,
+                "to_version": version,
+                "old_service_pid": previous_pid,
+                "new_service_pid": after_pid,
+                "helper_replaced": after_pid != previous_pid,
+                "panel_verified": True,
+                "panel_text_excerpt": panel_text[:240],
+                "vault_prompts_after_upgrade": prompts["vault"],
+                "cstp_key_prompts_after_upgrade": prompts["cstp_key"],
+                "local_network_prompts_after_upgrade": prompts["local_network"],
+                **_guest_result(output, 5),
+                "public_https_status": _https(guest),
+            }
+            host.batch.write_report(output / "service-observation.json", observed)
+            return observed
+        finally:
+            _collect_mig07_guest_logs(guest, output)
