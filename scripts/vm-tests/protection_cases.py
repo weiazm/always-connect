@@ -45,7 +45,7 @@ APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
 # Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb,
 # cases_chaos.rb, cases_env.rb, cases_time.rb, cases_soak.rb).
-CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|3[01])|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|1[01])|TIME-0[1-5]|SOAK-0[12]|EGR-19|SPD-03|LAN-03|SLP-03|ADD-02|MIG-0[5-7])\z/
+CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|3[0-6])|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|1[01])|TIME-0[1-5]|SOAK-0[12]|EGR-(?:19|32)|SPD-03|LAN-03|SLP-03|ADD-02|MIG-0[5-7])\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -1089,7 +1089,7 @@ wait_for(observer_limit, 'The guest observer exceeded its deadline') do
           child_processes: children
         })
       when /\Afreeze-helper-brief-[0-9]{1,2}\z/
-        raise 'Unexpected brief freeze request' unless case_id == 'CHAOS-01'
+        raise 'Unexpected brief freeze request' unless %w[CHAOS-01 OWN-TUN-33].include?(case_id)
         guard!(account, 20)
         frozen = helper_pid
         raise 'No live background service to freeze' unless frozen > 1
@@ -1101,7 +1101,7 @@ wait_for(observer_limit, 'The guest observer exceeded its deadline') do
         end
         answer(directory, name, account, { frozen_seconds: 3, resumed: true, pid: frozen })
       when 'freeze-helper'
-        raise 'Unexpected freeze request' unless case_id == 'OWN-TUN-27'
+        raise 'Unexpected freeze request' unless %w[OWN-TUN-27 OWN-TUN-36].include?(case_id)
         guard!(account, 60)
         frozen = helper_pid
         raise 'No live background service to freeze' unless frozen > 1
@@ -1163,9 +1163,9 @@ wait_for(observer_limit, 'The guest observer exceeded its deadline') do
         answer(directory, name, account, dhcp_renew(account, route))
       when 'restore-dhcp-service'
         allowed = (%w[DROP-05 DROP-06].include?(case_id) && File.file?(File.join(directory, 'capture-result.reply'))) ||
-                  case_id == 'OFF-01' ||
+                  %w[OFF-01 CHAOS-01 OWN-TUN-35].include?(case_id) ||
                   (case_id == 'DROP-02' && File.file?(File.join(directory, 'renew-dhcp.reply')))
-        target_route = route || (case_id == 'OFF-01' ? network : nil)
+        target_route = route || (%w[OFF-01 CHAOS-01 OWN-TUN-35].include?(case_id) ? network : nil)
         raise 'Unexpected DHCP cleanup request' unless allowed && target_route && !worker&.alive?
         answer(directory, name, account, restore_dhcp_service(account, target_route, expect_custom_dns: case_id != 'DROP-02'))
       end

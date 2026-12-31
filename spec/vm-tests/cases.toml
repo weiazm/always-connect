@@ -10264,3 +10264,162 @@ expect = [
   "alwaysconnect-gate 响应 SIGHUP/SIGINT/SIGTERM 置位退出，HelperMain run-once 收到 SIGINT 干净退出码 0，ControlPrompt.changed、NSWorkspace 睡眠/亮屏/关机通知、SystemWakeMonitor 唤醒回调与 OnDemandSettings NWPathMonitor 回调均真实触发并断言结果",
 ]
 refs = ["DESIGN §147.1"]
+
+[[case]]
+id = "EGR-32"
+feature = "egress"
+type = "regression"
+priority = "P0"
+tier = "release"
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_egr_32"
+isolation = "shared"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+timeout_sec = 240
+title = "已连 VPN 时开启出口保护后零延迟关闭断线保护，会话收敛到已连接且不卡死在正在连接"
+steps = [
+  "连接模拟 CSTP 网关并开启断线保护，配置出口保护规则但先保持关闭",
+  "连续 3 轮执行：开启出口保护触发新引擎交接重启，零延迟立即关闭断线保护",
+  "每轮确认 30 秒内收敛回 connected、断线保护与出口保护均为关、holding 为 false，且隧道 DNS 正常解析",
+]
+expect = [
+  "开启出口保护并零延迟关闭断线保护后不会把保留中的新引擎 holder 标记为 superseded，不卡死在 connecting",
+  "防火墙立即释放，会话收敛至已连接且隧道 DNS 正常",
+]
+refs = ["DESIGN §156"]
+notes = "CHAOS-01 seed=20270201（overlap=0.5）step 4→5 固定序列复现：session_handover.rs:758 在 R2-6A is_awaiting_login 保活分支前误发 Action::SupersedeGuard，导致新引擎在 process.rs:139 静默返回并永久卡在 connecting"
+
+[[case]]
+id = "OWN-TUN-32"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+tier = "release"
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_own_tun_32"
+isolation = "shared"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+timeout_sec = 240
+title = "断网期间后台服务重启进入保护登录等待后，关闭断线保护应放行直连并继续重连而非断开"
+steps = [
+  "连接模拟 CSTP 网关并开启断线保护",
+  "注入 10 秒 link-down 期间触发后台服务重启，确认 App 进入 reconnecting 且保持封网（挂上 protectedLoginRetryPending）",
+  "在等待物理网络期间关闭断线保护，确认防火墙立即释放且状态未退回 disconnected",
+  "物理链路恢复后确认 35 秒内自动重连回 connected 且隧道 DNS 正常",
+]
+expect = [
+  "在后台服务重启触发的受保护重连等待期间关闭断线保护，仅释放防火墙放行直连而不调用 disconnect() 销毁重连会话",
+  "物理网络恢复后自动重连成功，隧道与 DNS 正常",
+]
+refs = ["DESIGN §157.5"]
+notes = "CHAOS-01 seed=20270203（overlap=0.5）step 5→7 固定序列复现：HelperClient+Connection.swift:386 在 protectedLoginRetryPending 为真时一刀切调用 disconnect()，导致重连被静默中止并永久停在 disconnected"
+
+[[case]]
+id = "OWN-TUN-33"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+tier = "release"
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_own_tun_33"
+isolation = "shared"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+timeout_sec = 240
+title = "登录前等后台服务答复时触发「恢复网络」再取消，不遗留 pendingProtectedStart 卡死连接"
+steps = [
+  "断开状态、断线保护开启，短暂暂停后台服务 3 秒并立即发起 connect（挂上 pendingProtectedStart）",
+  "在等待后台服务答复的 3 秒窗口内发起 recover，等后台服务恢复并把答复送回被作废会话后，在管理员密码框点取消",
+  "核对取消后 App 不会因残留 pendingProtectedStart 永远停在 connecting 或吞掉手动重连，最终能正常连上并解析隧道 DNS",
+]
+expect = [
+  "取消恢复网络后 pendingProtectedStart 被正确清理并恢复连接流程，不再卡死在「正在连接」或静默忽略手动 connect",
+]
+refs = ["DESIGN §171"]
+notes = "stuck-audit.md 第 1 条固定序列复现：登录票据答复在会话作废后返回被丢弃，pendingProtectedStart 无人清理，取消恢复网络后既不继续也不接受新连接"
+
+[[case]]
+id = "OWN-TUN-34"
+feature = "connection"
+type = "regression"
+priority = "P0"
+tier = "release"
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_own_tun_34"
+isolation = "shared"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+timeout_sec = 220
+title = "已连接时连续两次切换服务器（A→B→A），最终连上目标服务器而不静默断开"
+steps = [
+  "连接模拟网关服务器 A 并添加第二台服务器 B",
+  "执行 server switch 切到 B，0.4 秒后立即再切回 A",
+  "确认 30 秒内收敛到已连接状态且隧道 DNS 正常",
+]
+expect = [
+  "第二次 switchServer 不会因为第一次切换已进入断开阶段而悄悄丢弃用户的连接意图，最终连上目标服务器",
+]
+refs = ["DESIGN §120"]
+notes = "stuck-audit.md 第 2 条固定序列复现：已连接时连换两次服务器，第二次作废第一次重连后因 state==.disconnected && !networkHeld 提前返回导致静默停在未连接"
+
+[[case]]
+id = "OWN-TUN-35"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+tier = "release"
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_own_tun_35"
+isolation = "shared"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+timeout_sec = 260
+title = "断线保护开着等待物理网络时在设置页修改用户名并保存，网络恢复后用新账号自动连上"
+steps = [
+  "断线保护开启、注入 link-down 期间发起连接，确认封网并进入等待物理网络自动重连",
+  "在设置页「账号」修改用户名并点击「保存」",
+  "结束 link-down 恢复物理网络，确认 35 秒内自动连上模拟网关且隧道 DNS 正常",
+]
+expect = [
+  "等网络期间保存新账号后会用新账号接续自动重连，不会在网络恢复后因用户名失配取消重试却继续封网",
+]
+refs = ["DESIGN §157.5"]
+notes = "stuck-audit.md 第 4 条固定序列复现：等网络重试回调发现用户名已变直接 cancelProtectedLoginRetry，而 applyCredentialsToRunningSession 不接手等待态，导致一直封网不重连"
+
+[[case]]
+id = "OWN-TUN-36"
+feature = "network-recovery"
+type = "regression"
+priority = "P0"
+tier = "release"
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_own_tun_36"
+isolation = "shared"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+timeout_sec = 260
+title = "后台服务无响应出现「强制恢复网络」并点击取消后，服务恢复时能接续重连而不停在旧状态"
+steps = [
+  "连着模拟网关且断线保护开启，暂停后台服务使断开超时触发 helperUnresponsive 并挂起登录重试",
+  "打开面板点击「强制恢复网络（需电脑密码）」，在系统管理员密码框点取消",
+  "恢复后台服务运行，确认 30 秒内 App 接续重连回 connected 且隧道 DNS 正常",
+]
+expect = [
+  "取消强制恢复后不再只清 resettingNetwork 而遗弃已取消的重连等待，后台服务恢复后正常重连",
+]
+refs = ["DESIGN §162"]
+notes = "stuck-audit.md 第 5 条固定序列复现：prepareForForcedRestore 取消了等待与会话，forcedRestoreAbandoned 仅清重置标志未走接手逻辑，导致取消后永远停住"

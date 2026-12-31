@@ -137,7 +137,9 @@ def case_chaos_01(guest, output):
                 guest.connect(same_boot=True)
             return _guest_result(output, 5)
 
+    continue_on_fail = parse_overlap_flag(os.environ.get("ALWAYSCONNECT_CHAOS_CONTINUE_ON_FAIL", ""))
     seed_results = []
+    failures = []
     for index, config in enumerate(plans, 1):
         seed_dir = output / f"seed-{config['seed']}"
         seed_dir.mkdir(parents=True, exist_ok=True)
@@ -146,23 +148,49 @@ def case_chaos_01(guest, output):
                 stale.unlink(missing_ok=True)
         batch.write_report(output / "chaos-config.json", config)
         batch.write_report(seed_dir / "chaos-config.json", config)
-        with host.own_tunnel_fixture(guest, output, "CHAOS-01"), root_observer(guest, output, "CHAOS-01"):
-            _launch(guest, output, "CHAOS-01")
-            try:
-                host.wait_for_guest_case(guest, "CHAOS-01", output / "exit-code", timeout=475)
-            finally:
-                guest.connect(same_boot=True)
-            observed = _guest_result(output, 5)
-            batch.write_report(seed_dir / "observed.json", observed)
+        try:
+            with host.own_tunnel_fixture(guest, output, "CHAOS-01"), root_observer(guest, output, "CHAOS-01"):
+                _launch(guest, output, "CHAOS-01")
+                try:
+                    host.wait_for_guest_case(guest, "CHAOS-01", output / "exit-code", timeout=475)
+                finally:
+                    guest.connect(same_boot=True)
+                observed = _guest_result(output, 5)
+        except Exception as error:
+            for artifact in ("chaos-failure.json", "result.json", "guest.log"):
+                src = output / artifact
+                if src.is_file():
+                    (seed_dir / artifact).write_bytes(src.read_bytes())
+            if not continue_on_fail:
+                raise
+            detail = str(error).strip().splitlines()[0] if str(error).strip() else type(error).__name__
+            failures.append({"index": index, "seed": config["seed"], "error": detail})
             seed_results.append({
                 "index": index,
                 "seed": config["seed"],
                 "overlap": config["overlap"],
-                "steps_completed": observed.get("steps_completed"),
+                "status": "fail",
+                "error": detail,
             })
-    return {
+            continue
+        batch.write_report(seed_dir / "observed.json", observed)
+        seed_results.append({
+            "index": index,
+            "seed": config["seed"],
+            "overlap": config["overlap"],
+            "status": "pass",
+            "steps_completed": observed.get("steps_completed"),
+        })
+    summary = {
         "seeds_total": len(plans),
-        "seeds_passed": len(seed_results),
+        "seeds_passed": sum(1 for item in seed_results if item.get("status") == "pass"),
+        "seeds_failed": len(failures),
         "overlap": any(item["overlap"] for item in plans),
         "seeds": seed_results,
     }
+    if failures:
+        batch.write_report(output / "chaos-sweep-summary.json", summary)
+        if not continue_on_fail:
+            brief = ", ".join(f"{item['seed']}({item['error'][:100]})" for item in failures)
+            raise RuntimeError(f"CHAOS-01 sweep had {len(failures)}/{len(plans)} failing seeds: {brief}")
+    return summary
