@@ -3104,6 +3104,7 @@ fn closing_state_cleanup_allowlist_shrank_and_direct_table_flag_mutants_killed()
         gateway_ips: vec!["198.51.100.1".into(), "198.51.100.2".into()],
         physical_if: "en0".into(),
         allow_networks: vec!["192.168.127.0/24".into()],
+        direct_table: true,
         block_direct: false,
         ..Inputs::default()
     };
@@ -3170,7 +3171,7 @@ esac
             block_direct: false,
             ..Inputs::default()
         };
-        guard.clear_blocking_states_locked(&st, &inputs);
+        guard.ensure_blocking_states_cleared_default(&mut st, &inputs);
     }
     let calls = std::fs::read_to_string(&calls_file).unwrap_or_default();
     assert!(
