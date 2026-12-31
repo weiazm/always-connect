@@ -570,6 +570,78 @@ puts JSON.generate({ helper_ok: helper_ok, helper_stale: helper_stale, cases: ca
             got = (cases[neg_name]["teardown"], cases[neg_name]["ack_teardown"], cases[neg_name]["forbidden"])
             self.assertEqual(got, (exp_td, exp_ack, exp_fb), neg_name)
 
+    def test_owntun_35_37_use_automatic_waiting_for_network_not_manual_connect(self):
+        """OWN-TUN-35/37 must enter genuine automatic protectedLoginRetryPending via
+        helper restart while connected during link-down, never manual cli('connect')."""
+        rb = (Path(__file__).resolve().parent / "cases_stuck_audit.rb").read_text(encoding="utf-8")
+        res = subprocess.run(["/usr/bin/ruby", "-c", "-"], input=rb, capture_output=True, text=True, check=True)
+        self.assertIn("Syntax OK", res.stdout)
+        for fn in ("def case_own_tun_35", "def case_own_tun_37"):
+            start = rb.index(fn)
+            end = rb.index("\nend\n", start)
+            body = rb[start:end]
+            self.assertIn("protection_request(session.id, 'restart-helper'", body)
+            self.assertIn("protected login paused:", body)
+            self.assertIn("%w[connecting reconnecting].include?(state)", body)
+            self.assertNotIn("cli('connect')", body)
+        self.assertIn("when 'restart-helper'", protection_cases._OBSERVER)
+        self.assertIn("unless %w[OWN-TUN-35 OWN-TUN-37].include?(case_id)", protection_cases._OBSERVER)
+
+    def test_rcv01_panel_state_row_crop_recovers_dropped_single_char_without_waiving(self):
+        """RCV-01: when crowded OCR drops 1-char '关' beside '分流代理♥', a tight
+        trailing row crop reads '关'; wrong or missing captions still fail."""
+        import lifecycle_cases
+
+        # Exact OCR snippet from RCV-01 failure where Vision dropped single-char '关'.
+        crowded_rows = [
+            {"text": "分流代理♥", "x": 0.7347, "y": 0.1628},
+            {"text": "出口保护", "x": 0.7028, "y": 0.3023},
+            {"text": "已暂停", "x": 0.8728, "y": 0.3022},
+        ]
+        area = (0.66, 0.05, 0.28, 0.48)
+        seen_regions = []
+
+        # Positive: tight row crop reads '关'.
+        def read_off(region):
+            seen_regions.append(region)
+            return [{"text": "关", "x": 0.88, "y": 0.163}]
+
+        self.assertEqual(
+            lifecycle_cases._panel_state_with_row_crop(
+                crowded_rows, "出口保护", "已暂停", read_region=read_off, panel_area=area
+            ),
+            "已暂停",
+        )
+        self.assertEqual(seen_regions, [])
+        self.assertEqual(
+            lifecycle_cases._panel_state_with_row_crop(
+                crowded_rows, "分流代理", "关", read_region=read_off, panel_area=area
+            ),
+            "关",
+        )
+        self.assertEqual(len(seen_regions), 1)
+
+        # Negative 1: tight row crop reads '开' -> MUST return None (never waive).
+        self.assertIsNone(
+            lifecycle_cases._panel_state_with_row_crop(
+                crowded_rows,
+                "分流代理",
+                "关",
+                read_region=lambda _r: [{"text": "开", "x": 0.88, "y": 0.163}],
+                panel_area=area,
+            )
+        )
+        # Negative 2: tight row crop empty -> MUST return None.
+        self.assertIsNone(
+            lifecycle_cases._panel_state_with_row_crop(
+                crowded_rows,
+                "分流代理",
+                "关",
+                read_region=lambda _r: [],
+                panel_area=area,
+            )
+        )
+
 
     def test_cfg12_select_dns_replacement_retries_click_without_reopen(self):
         from contextlib import contextmanager

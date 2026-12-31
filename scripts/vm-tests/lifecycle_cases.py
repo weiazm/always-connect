@@ -567,26 +567,59 @@ def _open_panel(guest):
     raise RuntimeError(f"The guest menu panel or its toolbar did not show. On screen: {' '.join(shown.split())[-150:]}")
 
 
+def _panel_caption_matches(text, caption):
+    text = text.lstrip("•·●")
+    if caption == "未生效":
+        return text == caption or text.startswith((caption + ":", caption + "："))
+    return text == caption
+
+
 def _panel_state(rows, title, caption):
     # The native panel renders captions below the title or at its right edge.
     lines = [(re.sub(r"\s+", "", row["text"]), row["x"], row["y"]) for row in rows]
-
-    def matches(text):
-        text = text.lstrip("•·●")
-        if caption == "未生效":
-            return text == caption or text.startswith((caption + ":", caption + "："))
-        return text == caption
-
     for text, x, y in lines:
         if title not in text:
             continue
-        if matches(text.replace(title, "", 1).lstrip("⌄﹀⌵▼")):
+        if _panel_caption_matches(text.replace(title, "", 1).lstrip("⌄﹀⌵▼"), caption):
             return caption
         for other, other_x, other_y in lines:
             below = abs(other_x - x) < 0.095 and 0 < other_y - y <= 0.032
             trailing = 0 < other_x - x < 0.25 and abs(other_y - y) <= 0.008
-            if (below or trailing) and matches(other):
+            if (below or trailing) and _panel_caption_matches(other, caption):
                 return caption
+    return None
+
+
+def _panel_state_with_row_crop(rows, title, caption, *, read_region=None, panel_area=None):
+    """Read a panel row caption, falling back to a tight trailing crop of the row
+    when Vision OCR drops a single-character pill (e.g. '关') in a crowded frame.
+    Never waives the caption check: the exact expected caption must still be read."""
+    matched = _panel_state(rows, title, caption)
+    if matched is not None or read_region is None:
+        return matched
+    lines = [(re.sub(r"\s+", "", row["text"]), row["x"], row["y"]) for row in rows]
+    title_row = next(((x, y) for text, x, y in lines if title in text), None)
+    if title_row is None:
+        return None
+    tx, ty = title_row
+    if panel_area is not None:
+        px, py, pw, ph = panel_area
+        left = max(px, min(tx + 0.02, px + pw * 0.55))
+        right = min(1.0, px + pw)
+        top = max(py, ty - 0.022)
+        bottom = min(py + ph, ty + 0.022)
+    else:
+        left = min(0.98, tx + 0.02)
+        right = min(1.0, tx + 0.24)
+        top = max(0.0, ty - 0.022)
+        bottom = min(1.0, ty + 0.022)
+    if right <= left + 0.01 or bottom <= top + 0.008:
+        return None
+    strip_rows = read_region((left, top, right - left, bottom - top))
+    for row in strip_rows:
+        token = re.sub(r"\s+", "", row["text"])
+        if _panel_caption_matches(token, caption):
+            return caption
     return None
 
 
@@ -628,14 +661,30 @@ def _recover_case(guest, output, case_id, *, verify_proxy):
 
             host.await_condition(45, "The Recover authorization dialog was not approved in the guest console", approved)
             _await_file(output, "recovered", 25)
-            panel = _open_panel(guest)
+            _open_panel(guest)
             last_rows = []
+            last_image = [None]
 
             def paused():
-                rows = panel()
-                last_rows[:] = rows
-                egress = _panel_state(rows, "出口保护", "已暂停")
-                proxy = _panel_state(rows, "分流代理", "关") if verify_proxy else None
+                area = _panel_frame(guest)
+                connection, secret = guest.console()
+                with connection:
+                    connection.settimeout(4)
+                    screen = host.Console(connection, secret)
+                    image = screen.screenshot()
+                    last_image[0] = image
+                    # Prefer cropping strictly to the menu panel so a background wizard
+                    # window cannot crowd Vision OCR and drop 1-character pills like '关'.
+                    rows = screen.text(str(host.OCR), region=area, image=image) if area else []
+                    if not rows:
+                        rows = screen.text(str(host.OCR), image=image)
+                    last_rows[:] = rows
+                    read_strip = lambda region: screen.text(str(host.OCR), region=region, image=image)
+                    egress = _panel_state_with_row_crop(rows, "出口保护", "已暂停", read_region=read_strip, panel_area=area)
+                    proxy = (
+                        _panel_state_with_row_crop(rows, "分流代理", "关", read_region=read_strip, panel_area=area)
+                        if verify_proxy else None
+                    )
                 if not egress or (verify_proxy and not proxy):
                     return None
                 return {"panel_egress": egress, **({"panel_proxy": proxy} if verify_proxy else {})}
@@ -645,6 +694,8 @@ def _recover_case(guest, output, case_id, *, verify_proxy):
             except RuntimeError:
                 # This is OCR from the disposable guest, which uses only fixture data.
                 (output / "panel-observation.json").write_text(json.dumps(last_rows, ensure_ascii=False) + "\n")
+                if last_image[0]:
+                    (output / "panel-failed.png").write_bytes(last_image[0])
                 raise
             (output / "panel-verified").touch()
             idle_network_changes = None

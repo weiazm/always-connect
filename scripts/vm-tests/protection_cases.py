@@ -1248,6 +1248,16 @@ wait_for(observer_limit, 'The guest observer exceeded its deadline') do
       when /\Akill-openconnect-[1-3]\z/
         raise 'Unexpected OpenConnect kill request' unless case_id == 'OWN-03' || CONNECTED.match?(case_id)
         answer(directory, name, account, kill_openconnect(account))
+      when 'restart-helper'
+        raise 'Unexpected helper restart request' unless %w[OWN-TUN-35 OWN-TUN-37].include?(case_id)
+        guard!(account, 15)
+        before_pid = helper_pid
+        read_command('/bin/launchctl', 'kickstart', '-k', JOB)
+        after_pid = wait_for(10, 'The background service did not restart') do
+          pid = helper_pid
+          pid if pid && pid > 1 && pid != before_pid
+        end
+        answer(directory, name, account, { before_pid: before_pid, after_pid: after_pid })
       when 'capture-start'
         raise 'Unexpected capture request' unless worker.nil? &&
           (%w[DROP-02 DROP-05 DROP-06 DROP-07 DROP-16].include?(case_id) || CONNECTED.match?(case_id))
