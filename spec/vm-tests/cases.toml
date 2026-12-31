@@ -10348,7 +10348,7 @@ notes = "stuck-audit.md 第 1 条固定序列复现：登录票据答复在会�
 
 [[case]]
 id = "OWN-TUN-34"
-feature = "connection"
+feature = "own-connection"
 type = "regression"
 priority = "P0"
 tier = "release"
