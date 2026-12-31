@@ -97,6 +97,23 @@ struct SecretVaultTest {
         check(KeychainStore.save(server: KeychainStore.accountKey, username: "carol", password: "c") && vault == ["carol@account": "c"],
               "the first secret creates the vault")
 
+        // §175.5: a refused question is not put a second time for the older
+        // per-server item; only a password that is really missing looks there.
+        do {
+            let before = (vault, legacy)
+            vault = ["dave@account": "vpn-secret"]
+            legacy = ["dave@VPN-A": "older"]
+            refused = true
+            reads = 0; legacyReads = 0
+            let client = TestHelperClient()
+            check(client.storedPassword(server: "VPN-A", username: "dave") == nil && reads == 1 && legacyReads == 0,
+                  "a refused keychain is asked once per login (asked \(reads) + \(legacyReads))")
+            refused = false
+            vault = [:]
+            check(client.storedPassword(server: "VPN-A", username: "dave") == "older", "a password saved per server is still found")
+            (vault, legacy) = before
+        }
+
         // macOS asks whether this version may read an item. Until the person
         // answers, any other look at the same item waits for it, and the App's
         // main thread did too (§125.19).

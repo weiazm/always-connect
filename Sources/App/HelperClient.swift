@@ -387,6 +387,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 if let password = KeychainStore.read(server: KeychainStore.accountKey, username: username) {
                     return password
                 }
+                // Refused, not missing: a second look would only ask again.
+                if KeychainStore.exists(server: KeychainStore.accountKey, username: username) { return nil }
                 // Saved per server by an older build: move it to the account.
                 guard let password = KeychainStore.read(server: server, username: username, moveToVault: false) else { return nil }
                 _ = KeychainStore.save(server: KeychainStore.accountKey, username: username, password: password)
