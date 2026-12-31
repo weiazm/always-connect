@@ -141,7 +141,8 @@ final class CLIOrchestrator {
     private var service: Service { Service.shared }
     var login: String { "\(config.server)|\(config.username)" }
     /// Its way to the gateway: the relay it was started with.
-    var works: Bool { (config.relay.flatMap { CertificateRelay.byPin[$0.serverPin] })?.works == true }
+    private var relay: CertificateRelay? { config.relay.flatMap { CertificateRelay.byPin[$0.serverPin] } }
+    var works: Bool { relay?.works == true }
 
     /// When the App sent the connect it was started for.
     let sent = Service.shared.connectSent
@@ -154,9 +155,9 @@ final class CLIOrchestrator {
     }
 
     private func say(_ state: SessionDriverClient.State, _ text: String) { phase = state; onState?(state, text) }
-    private func then(_ delay: Double, _ next: @escaping () -> Void) {
+    private func then(_ delay: Double, alive: Bool = true, _ next: @escaping () -> Void) {
         let mine = run
-        World.after(delay) { if mine == self.run { next() } }
+        World.after(delay, alive: { alive && mine == self.run }) { if mine == self.run { next() } }
     }
     func start() {
         if protects { NetworkGuard.shared.block() }
@@ -166,9 +167,10 @@ final class CLIOrchestrator {
     private func attempt(_ number: Int) {
         guard works, PhysicalNetwork.up else {
             if wasUp { say(.reconnecting, PhysicalNetwork.up ? "连接中断，正在重连" : "等待网络恢复") } else { say(.authenticating, "正在连接") }
-            // One that never came up gives up in the end; a dropped session does not.
-            if !wasUp && PhysicalNetwork.up && number >= 8 { end(.attemptsExhausted, "连接 VPN 网关多次失败，已停止重试"); return }
-            then(4) { self.attempt(number + 1) }
+            if let relay, PhysicalNetwork.up { relay.handshakeWasSilent() }
+            // It never gives up by itself (core/src/session.rs), and counts as nobody:
+            // without a relay that works this leads nowhere.
+            then(4, alive: false) { self.attempt(number + 1) }
             return
         }
         say(wasUp ? .reconnecting : .authenticating, "")
@@ -189,6 +191,7 @@ final class CLIOrchestrator {
     }
     private func up() {
         guard works, PhysicalNetwork.up else { attempt(1); return }
+        relay?.carries()
         wasUp = true
         service.savedSession = login
         service.cached.insert(config.server)
@@ -217,12 +220,13 @@ final class CLIOrchestrator {
         run += 1
         if keepSession { if protects { NetworkGuard.shared.block() } } else { service.savedSession = nil }
         phase = .disconnected
-        then(1.5) {
+        // Up to five seconds; one that takes longer is killed by the session (§156).
+        then([1.5, 0.5, 3, 5, 9][number % 5]) {
             self.onTerminal?(.stoppedManual)
             completion?()
         }
     }
-    func killChild() { wasAbandoned = true }
+    func killChild() { wasAbandoned = true; run += 1 }
     func processDied() { run += 1; onState = nil; onTerminal = nil }
     func updateDropProtection(_ on: Bool) {
         protects = on
@@ -334,6 +338,10 @@ final class Service {
     private(set) var session = HelperSession()
     private(set) var up = true
     private(set) var epoch = 0
+    /// Another process each time.
+    var processIdentifier: Int32 { Int32(100 + epoch) }
+    /// Unloaded: its connections are dead for good, messages fail at once.
+    private var unloaded = false
     private(set) var upSince = 0.0
     /// The first message since it is well: before, the App cannot know better.
     private(set) var heardSince: Double?
@@ -394,6 +402,7 @@ final class Service {
     // Messages.
     func open(newConnection: Bool, _ onError: (() -> Void)?, _ body: (Service) -> Void) {
         if newConnection { attached = false }
+        if unloaded { World.after(0) { onError?() }; return }
         if let onError { errors.append(onError) }
         if errors.count > 64 { errors.removeFirst(32) }
         if up { attach(); if !frozen && heardSince == nil { heardSince = World.now } }
@@ -431,8 +440,9 @@ final class Service {
 
     // The process.
     /// It dies. launchd starts it again after `seconds`; nil: not before `start()`.
-    func crash(startsAfter seconds: Double? = 1.5) {
+    func crash(startsAfter seconds: Double? = 1.5, unloads: Bool = false) {
         guard up else { return }
+        unloaded = unloads
         epoch += 1
         up = false
         heardSince = nil
@@ -445,13 +455,17 @@ final class Service {
         errors = []
         lost.forEach { World.after(0, $0) }
         // An interruption keeps the connection: the next message starts the service.
-        World.after(0) { self.client.helperTransportLost(invalidated: false) }
+        World.after(0) {
+            if unloads { self.client.connection = nil }
+            self.client.helperTransportLost(invalidated: unloads)
+        }
         let mine = epoch
         if let seconds { World.after(seconds, alive: { false }) { if mine == self.epoch { self.start() } } }
     }
     func start() {
         guard !up else { return }
         up = true
+        unloaded = false
         upSince = World.now
         guard !queued.isEmpty else { return }
         attach()
@@ -471,11 +485,7 @@ final class Service {
         guard let relay = client.relay, relay.works, engine?.config.relay?.serverPin == relay.pin else { return }
         relay.gatewaySilent = true
         engine?.lost()
-        World.after(0.3) {
-            guard self.client.relay === relay else { return }
-            self.lastAct = World.now
-            self.client.gatewayUnreachable("192.0.2.7", host: "vpn", generation: self.client.relayGeneration)
-        }
+        World.after(0.3) { (0..<3).forEach { _ in relay.handshakeWasSilent() } }
     }
 
     // The protocol, as far as the login uses it.

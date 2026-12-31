@@ -109,7 +109,9 @@ impl Disconnect {
             "transport_lost" => {
                 self.invalidate();
                 if !event["resetting"].as_bool().unwrap_or(false)
-                    && (!event["invalidated"].as_bool().unwrap_or(true) || self.waiting)
+                    && (!event["invalidated"].as_bool().unwrap_or(true)
+                        || self.waiting
+                        || event["active"].as_bool().unwrap_or(false))
                 {
                     actions.push(json!({"kind":"recover_service", "active":self.waiting || event["active"].as_bool().unwrap_or(false)}));
                 }

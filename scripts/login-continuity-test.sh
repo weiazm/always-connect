@@ -2,8 +2,8 @@
 # Two and three actions in any order around a login, on the App's real code
 # and a virtual clock (DESIGN §175): what shows progress has somebody behind
 # it, and a held network says why. No App, service, network or keychain.
-#   ALL=1 runs every three actions from every start (420,000 orderings, some minutes).
-#   --without 1..5|refusal|r1..r6|s1..s5   undo that part of the fix first; must fail
+#   ALL=1 runs every three actions from every start (576,000 orderings, some minutes).
+#   --without 1..5|refusal|r1..r6|s1..s5|t1..t6   undo that part of the fix first; must fail
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
