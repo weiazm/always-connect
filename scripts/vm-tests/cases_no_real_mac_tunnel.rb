@@ -110,7 +110,7 @@ def case_egr_32(scratch)
     vm_egress_set_rules(rule)
     rounds = []
     begin
-      3.times do |idx|
+      [0.0, 0.15, 0.35].each_with_index do |pause_s, idx|
         cli('drop-protection', 'on')
         cli('egress', 'set', 'off') if vm_egress_status['on'] == true
         wait_until(20, "EGR-32 round #{idx + 1}: baseline not connected") do
@@ -120,7 +120,13 @@ def case_egr_32(scratch)
         end
 
         cli('egress', 'set', 'on')
-        # Zero-delay follow-up while the handover engine is still in Starting/is_awaiting_login.
+        # Wait until handover restart enters connecting (active engine in Starting/is_awaiting_login),
+        # matching CHAOS-01 seed=20270201 step 4->5.
+        wait_until(8, "EGR-32 round #{idx + 1}: did not enter connecting after egress-on") do
+          st = cli_json('status').dig('connection', 'state')
+          st == 'connecting' || st == 'authenticating'
+        end
+        sleep pause_s if pause_s.positive?
         cli('drop-protection', 'off')
 
         last_st = nil

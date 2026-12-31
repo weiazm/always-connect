@@ -190,6 +190,7 @@ def case_chaos_01(guest, output):
     }
     if failures:
         batch.write_report(output / "chaos-sweep-summary.json", summary)
-        brief = ", ".join(f"{item['seed']}({item['error'][:100]})" for item in failures)
-        raise RuntimeError(f"CHAOS-01 sweep had {len(failures)}/{len(plans)} failing seeds: {brief}")
+        if not continue_on_fail:
+            brief = ", ".join(f"{item['seed']}({item['error'][:100]})" for item in failures)
+            raise RuntimeError(f"CHAOS-01 sweep had {len(failures)}/{len(plans)} failing seeds: {brief}")
     return summary
