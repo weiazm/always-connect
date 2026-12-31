@@ -8077,6 +8077,28 @@ refs = ["DESIGN §138.7"]
 notes = "F-24：局域网与公司内网网段重合时部分内网站点静默打不开。"
 
 [[case]]
+id = "DNS-34"
+feature = "split-proxy"
+type = "regression"
+priority = "P2"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test dns_forwarder"
+timeout_sec = 180
+title = "只开代理时面板说本地 DNS，域名不存在不算故障（模拟）"
+run = ["cd core && cargo test dns_forwarder"]
+expect = [
+  "只开代理时，本地 DNS 回域名不存在，面板没有提示，程序照样收到原应答",
+  "超时、SERVFAIL、REFUSED 照旧提示，写「本地 DNS」",
+  "连着 VPN 时的文字不变",
+]
+refs = ["DESIGN §一百六十七"]
+notes = "EGR-16 截图：没连 VPN，面板却写 VPN DNS 返回域名不存在。"
+
+[[case]]
 id = "LAN-10"
 feature = "lan"
 type = "regression"

@@ -117,6 +117,50 @@ pub struct Upstreams {
     pub tunnel_if: Option<String>,
 }
 
+/// Whose servers the ordinary path asks, as the panel names them (§167).
+#[derive(Clone, Copy, PartialEq)]
+enum Asked { Vpn, Local, Unknown }
+
+impl Upstreams {
+    /// Proxies running by themselves: the "tunnel" is the local network, on
+    /// the same interface (proxy_only::upstreams).
+    fn asked(&self) -> Asked {
+        match (&self.tunnel_if, &self.physical_if) {
+            (None, None) => Asked::Unknown,
+            (tunnel, physical) if tunnel == physical => Asked::Local,
+            _ => Asked::Vpn,
+        }
+    }
+}
+
+impl Asked {
+    fn not_ready(self) -> &'static str {
+        match self {
+            Self::Vpn => "VPN DNS 尚未就绪",
+            Self::Local => "本地 DNS 尚未就绪",
+            Self::Unknown => "DNS 尚未就绪",
+        }
+    }
+
+    /// What to tell the user about a lookup's response code (None: no answer).
+    /// The local network's DNS is the public one: a name it does not know does
+    /// not exist, which is an answer. The VPN's may be missing a site that
+    /// does exist, so its word is still shown (§67.1).
+    fn failure(self, rcode: Option<u8>) -> Option<&'static str> {
+        let local = self == Self::Local;
+        Some(match rcode {
+            None if local => "本地 DNS 未返回有效应答",
+            None => "VPN DNS 未返回有效应答",
+            Some(2) if local => "本地 DNS 解析失败（SERVFAIL）",
+            Some(2) => "VPN DNS 解析失败（SERVFAIL）",
+            Some(5) if local => "本地 DNS 拒绝查询（REFUSED）",
+            Some(5) => "VPN DNS 拒绝查询（REFUSED）",
+            Some(3) if !local => "VPN DNS 返回域名不存在（NXDOMAIN）",
+            _ => return None,
+        })
+    }
+}
+
 /// Called with the list entry a direct name matched and its IPv4
 /// addresses before the answer is returned; must return only once they
 /// are routed direct.
@@ -152,7 +196,7 @@ struct Settings {
     attached_lans: Arc<Vec<(u32, u32)>>,
 }
 
-// Only the latest failed VPN A lookup is shown in the local panel.
+// Only the latest failed A lookup is shown in the local panel.
 struct DnsFailure {
     epoch: u64,
     observed: Instant,
@@ -547,7 +591,7 @@ impl Inner {
             // Never create an unbound VPN socket, including before connect,
             // after a drop, or while an interface change is being confirmed.
             if q.qtype == TYPE_A && ((custom.is_none() && up.tunnel.is_empty()) || tunnel_binding.is_none()) {
-                self.record_dns_failure(epoch, &q.name, "VPN DNS 尚未就绪");
+                self.record_dns_failure(epoch, &q.name, up.asked().not_ready());
                 if !skip_proxy { self.note_outcome(RecoveryPath::Tunnel, false); }
                 return None;
             }
@@ -601,14 +645,7 @@ impl Inner {
             return None;
         }
         if !uses_local_dns && q.qtype == TYPE_A {
-            let reason = match answer.as_ref().map(|a| a[3] & 0x0f) {
-                None => Some("VPN DNS 未返回有效应答"),
-                Some(3) => Some("VPN DNS 返回域名不存在（NXDOMAIN）"),
-                Some(2) => Some("VPN DNS 解析失败（SERVFAIL）"),
-                Some(5) => Some("VPN DNS 拒绝查询（REFUSED）"),
-                _ => None,
-            };
-            if let Some(reason) = reason { self.record_dns_failure(epoch, &q.name, reason); }
+            if let Some(reason) = up.asked().failure(answer.as_ref().map(|a| a[3] & 0x0f)) { self.record_dns_failure(epoch, &q.name, reason); }
         }
         if q.qtype == TYPE_A && !skip_proxy {
             self.note_outcome(path, answer_succeeded(answer.as_deref()));

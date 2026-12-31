@@ -590,6 +590,46 @@ fn vpn_dns_notice_distinguishes_missing_upstream_and_negative_answer() {
     assert!(forwarder.inner().recent_dns_notice().is_none());
 }
 
+/// Proxies running by themselves (§167): their ordinary names go to the local
+/// network's DNS, so the panel must not blame the VPN's, nor call a name that
+/// does not exist a failure. The VPN's own answers read as before.
+#[test]
+fn proxy_only_dns_notice_names_the_local_dns_and_skips_missing_names() {
+    fn notice(rcode: Option<u8>, vpn: bool) -> Option<String> {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut buf = [0; 512];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf) {
+                let Some(rcode) = rcode else { continue };
+                let mut response = empty_answer(&buf[..len]).unwrap();
+                response[3] |= rcode;
+                socket.send_to(&response, peer).unwrap();
+            }
+        });
+        let mut up = crate::proxy_only::upstreams(Some(loopback_interface()), vec!["127.0.0.1".into()]);
+        if vpn { up.physical_if = None; }
+        let forwarder = Forwarder::new("127.0.0.1:0".parse().unwrap(), port, Duration::from_millis(100), vec![], up, None);
+        let answer = forwarder.inner().resolve(&query("missing.example", TYPE_A, 902));
+        assert_eq!(answer.map(|a| a[3] & 15), rcode, "the program gets the server's own answer");
+        let notice = forwarder.inner().recent_dns_notice();
+        server.join().unwrap();
+        notice
+    }
+    let line = |reason: &str| Some(format!("最近一分钟，missing.example 查询失败：{reason}"));
+    assert_eq!(notice(Some(3), false), None, "a name that does not exist is no failure");
+    assert_eq!(notice(Some(2), false), line("本地 DNS 解析失败（SERVFAIL）"));
+    assert_eq!(notice(Some(5), false), line("本地 DNS 拒绝查询（REFUSED）"));
+    assert_eq!(notice(None, false), line("本地 DNS 未返回有效应答"));
+    assert_eq!(notice(Some(3), true), line("VPN DNS 返回域名不存在（NXDOMAIN）"));
+    assert_eq!(notice(Some(2), true), line("VPN DNS 解析失败（SERVFAIL）"));
+    let offline = Forwarder::new("127.0.0.1:0".parse().unwrap(), 53, Duration::from_millis(50), vec![],
+        crate::proxy_only::upstreams(None, vec![]), None);
+    assert!(offline.inner().resolve(&query("missing.example", TYPE_A, 903)).is_none());
+    assert_eq!(offline.inner().recent_dns_notice(), line("DNS 尚未就绪"), "no network yet: whose DNS is not known");
+}
+
 #[test]
 fn vpn_name_resolving_into_attached_lan_reports_overlap_notice_without_routing() {
     let (vpn_port, _) = fake_udp([10, 20, 30, 42], false);
