@@ -1016,13 +1016,19 @@ def case(job):
     subprocess.run(["/bin/bash", "-c", f"set -u; DRY=1\n{helpers}\n{tmpvar}='{d if disk else ''}'\n{call} /bin/bash '{child}'; echo rc=$? > '{d}/rc'"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
     took = time.monotonic() - t0
-    time.sleep(5 if ps == "hangs" else 1.5)   # the diskless watcher may still be ending the tree
     pids = {k: int((d / k).read_text()) for k in ("child", "grand")}
+    want = [] if ps == "ok" else ["grand"]
+    # The diskless watcher may still be finishing terminate_tree after capture_pipe_read
+    # returns early on integer $SECONDS ticks (e.g. took=1.1s); poll up to a total deadline
+    # from t0 instead of a fixed sleep after took.
+    deadline = t0 + (9.0 if ps == "hangs" else 4.5)
     left = [k for k, p in pids.items() if alive(p)]
+    while left != want and time.monotonic() < deadline:
+        time.sleep(0.1)
+        left = [k for k, p in pids.items() if alive(p)]
     for p in pids.values():
         try: os.kill(p, signal.SIGKILL)
         except ProcessLookupError: pass
-    want = [] if ps == "ok" else ["grand"]
     limit = 4.5 if ps != "hangs" else 7.0
     if (d / "rc").read_text() != "rc=124\n" or left != want or took > limit:
         return f"FAIL {label}: {(d / 'rc').read_text().strip()} alive={left} took={took:.1f}s"
