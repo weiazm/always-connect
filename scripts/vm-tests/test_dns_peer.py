@@ -85,6 +85,53 @@ class DnsPeerStartTest(unittest.TestCase):
         self.assertEqual(guest.log[0], ("/usr/bin/ruby", "-c", fixture))
         self.assertIn(("/bin/launchctl", "bootout", f"system/{host.DNS_JOB}"), guest.log)
 
+    def test_test_dns_teardown_waits_for_pre_fixture_unicast_dns_to_settle(self):
+        before = (
+            "DNS configuration\n\nresolver #1\n  nameserver[0] : 192.168.127.1\n  if_index : 4 (en0)\n\n"
+            "DNS configuration (for scoped queries)\n\nresolver #1\n  nameserver[0] : 192.168.127.1\n  if_index : 4 (en0)\n"
+        )
+        transient = (
+            "DNS configuration\n\nresolver #1\n  nameserver[0] : 192.168.127.1\n  if_index : 4 (en0)\n\n"
+            "DNS configuration (for scoped queries)\n\nresolver #1\n  nameserver[0] : 192.168.127.2\n  if_index : 4 (en0)\n"
+        )
+        scutil_replies = [before, transient, transient, before]
+
+        class TeardownGuest:
+            dns_fixture = None
+            roots = []
+            scutil_reads = 0
+
+            def call(self, *args, **kwargs):
+                if args == ("/usr/sbin/ipconfig", "getifaddr", "en0"):
+                    return SimpleNamespace(stdout="192.168.127.2\n")
+                if args == ("/usr/sbin/scutil", "--dns"):
+                    self.scutil_reads += 1
+                    return SimpleNamespace(stdout=scutil_replies.pop(0))
+                if args[:3] == ("/usr/bin/dscacheutil", "-q", "host"):
+                    return SimpleNamespace(stdout="ip_address: 203.0.113.32\n")
+                raise AssertionError(f"unexpected call {args}")
+
+            def root(self, *args, **kwargs):
+                self.roots.append(args)
+                if args == ("/usr/sbin/networksetup", "-listnetworkserviceorder"):
+                    return SimpleNamespace(stdout="(1) Ethernet\n(Hardware Port: Ethernet, Device: en0)\n")
+                if args[:2] == ("/usr/sbin/networksetup", "-getdnsservers"):
+                    return SimpleNamespace(stdout="There aren't any DNS Servers set on Ethernet.\n")
+                return SimpleNamespace(stdout="")
+
+        guest = TeardownGuest()
+        from contextlib import nullcontext
+        with patch.object(host, "probe_guest_https", return_value="93.184.216.34"), \
+             patch.object(host, "launch_dns_peer", return_value=nullcontext()), \
+             patch.object(host, "await_dns_peer"):
+            with host.test_dns(guest):
+                # Outermost context: ensure_test_dns_active(only_if_nested=True) is a no-op.
+                before_roots = len(guest.roots)
+                host.ensure_test_dns_active(guest)
+                self.assertEqual(len(guest.roots), before_roots)
+        self.assertEqual(guest.scutil_reads, 4)
+        self.assertIn(("/usr/sbin/networksetup", "-setdnsservers", "Ethernet", "Empty"), guest.roots)
+
 
 if __name__ == "__main__":
     unittest.main()

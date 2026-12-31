@@ -18,23 +18,24 @@ HELPER=$REPO/.local-build/AlwaysConnectHelper
 TMP_ROOT=/tmp
 if [ "${1:-}" = "--one" ]; then TMP_ROOT=${3:-/tmp}; fi
 WORK=$(mktemp -d "$TMP_ROOT/ac-local-checks.XXXXXX") || exit 1
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 
 # Side by side: own mktemp directory, no fixed port, no timing assertion.
-PARALLEL="ffi-abi arch-guard feature-coverage test-cases vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
+PARALLEL="ffi-abi arch-guard ci-shell-guard test-jail feature-coverage test-cases test-matrix state-matrix-check signal-notify-matrix vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
 login-gateway system-roots egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
-list-rules config-share secret-vault geo-update neighbors connections connections-ui uninstall
-privileged-bundle service-swap network-fallback connection-check quit settings-transport settings-recovery update-check install-script
-install-policy dns-forwarder dns-picker rust-notices app-notices"
+list-rules config-share secret-vault geo-update neighbors connections connections-ui display-consistency uninstall
+privileged-bundle service-swap network-fallback sleep-wake connection-check quit settings-transport settings-recovery persisted-files upgrade-migration update-check env-isolation install-script
+install-policy dns-forwarder dns-picker credential-input helper-update-race round2-app-fixes login-continuity service-restart-sync rust-notices app-notices"
 # In this order, alone: port 4444 (gateway), the engine and pf checks,
 # the dumped vpnc-script, ports 4463/4464 (relay), and the harnesses that
 # measure waits (process sweep, session, approval wait).
 SERIAL="gateway drop-episode internal-reconnect pf pfctl-parse vpnc-script vpnc-route-plan process-sweep
-session helper-uid relay approval-wait control proxy-engine"
+session state-matrix state-matrix-rest upgrade-compat helper-uid relay approval-wait ocserv-parity gateway-profiles control proxy-engine"
 
 check_proxy-engine() {
   PROXY_ENGINE_RUN_TESTS=1 "$REPO/scripts/proxy-engine-interop-test.sh" > "$WORK/ac-proxy-engine.log" 2>&1 \
@@ -42,13 +43,32 @@ check_proxy-engine() {
     || { fail proxy-engine; tail -40 "$WORK/ac-proxy-engine.log" || true; }
 }
 check_dns-picker() { "$REPO/scripts/dns-picker-test.sh" && pass dns-picker || fail dns-picker; }
+check_credential-input() { "$REPO/scripts/credential-input-test.sh" && pass credential-input || fail credential-input; }
+check_helper-update-race() { "$REPO/scripts/helper-update-race-test.sh" && pass helper-update-race || fail helper-update-race; }
+check_round2-app-fixes() { "$REPO/scripts/round2-app-fixes-test.sh" && pass round2-app-fixes || fail round2-app-fixes; }
+check_login-continuity() { "$REPO/scripts/login-continuity-test.sh" && pass login-continuity || fail login-continuity; }
+check_service-restart-sync() { "$REPO/scripts/service-restart-sync-test.sh" && pass service-restart-sync || fail service-restart-sync; }
 check_control() { "$REPO/scripts/control-test.sh" && pass control || fail control; }
 check_ffi-abi() { python3 -I "$REPO/scripts/ffi-abi-check.py" && pass ffi-abi || fail ffi-abi; }
 check_arch-guard() {
     python3 -I "$REPO/scripts/arch-guard-check.py" &&
         python3 -I "$REPO/scripts/arch-guard-check-test.py" && pass arch-guard || fail arch-guard
 }
+check_ci-shell-guard() {
+    python3 -I "$REPO/scripts/ci-shell-guard.py" &&
+        python3 -I "$REPO/scripts/ci-shell-guard-test.py" && pass ci-shell-guard || fail ci-shell-guard
+}
+check_test-jail() {
+    python3 -I "$REPO/scripts/test-jail-guard.py" && python3 -I "$REPO/scripts/test-jail-guard-test.py" &&
+        python3 -I "$REPO/scripts/test-jail-test.py" && pass test-jail || fail test-jail
+}
 check_test-cases() { python3 -I "$REPO/scripts/test-cases-check-test.py" && pass test-cases || fail test-cases; }
+check_test-matrix() {
+    python3 -I "$REPO/scripts/test-matrix-check.py" --summary &&
+        python3 -I "$REPO/scripts/test-matrix-check-test.py" && pass test-matrix || fail test-matrix
+}
+check_state-matrix-check() { python3 -I "$REPO/scripts/state-matrix-check.py" && pass state-matrix-check || fail state-matrix-check; }
+check_signal-notify-matrix() { "$REPO/scripts/signal-and-notify-matrix-test.sh" > "$WORK/ac-signal-notify-matrix.log" 2>&1 && pass signal-notify-matrix || { fail signal-notify-matrix; tail -30 "$WORK/ac-signal-notify-matrix.log" || true; }; }
 check_mock-cstp-gateway() {
     python3 -I "$REPO/scripts/mock-cstp-gateway-test.py" && pass mock-cstp-gateway || fail mock-cstp-gateway
 }
@@ -68,7 +88,7 @@ check_on-demand() { "$REPO/scripts/on-demand-test.sh" && pass on-demand || fail 
 check_gateway() {
 local smoke="$WORK/smoke" gateway="$WORK/gateway"
 mkdir "$smoke" "$gateway"
-OUT=$(printf 'x\n' | "$HELPER" run-once --server https://127.0.0.1:9 --user nobody --max-attempts 2 --no-routes --cookie-store "$smoke/session.json" --support-dir "$smoke" 2>&1); E=$?
+OUT=$(printf 'x\n' | "$HELPER" run-once --server https://127.0.0.1:9 --user nobody --script /usr/bin/true --max-attempts 2 --no-routes --cookie-store "$smoke/session.json" --support-dir "$smoke" 2>&1); E=$?
 [ $E -eq 3 ] && echo "$OUT" | grep -q "STATE authenticating" && echo "$OUT" | grep -q "TERMINAL attempts-exhausted" && pass smoke || { fail smoke; echo "$OUT" | tail -20; }
 D="$WORK/ac-mock"; mkdir "$D"
 openssl req -x509 -newkey rsa:2048 -keyout "$D/ca-key.pem" -out "$D/ca-cert.pem" -days 2 -nodes -subj "/CN=Mock Test CA" 2>/dev/null
@@ -78,7 +98,7 @@ openssl x509 -req -in "$D/server.csr" -CA "$D/ca-cert.pem" -CAkey "$D/ca-key.pem
 python3 "$REPO/core/scripts/mock-anyconnect.py" 4444 "$D/server-cert.pem" "$D/server-key.pem" "$D/ca-cert.pem" >"$D/mock.log" 2>&1 & MP=$!
 for _ in $(seq 1 20); do nc -z 127.0.0.1 4444 2>/dev/null && break; sleep 0.5; done
 O="$gateway/out.txt"
-printf 'testpass\n' | "$HELPER" run-once --server https://127.0.0.1:4444 --user testuser --cafile "$D/ca-cert.pem" --max-attempts 3 --no-routes --debug-child-output --cookie-store "$gateway/session.json" --support-dir "$gateway" > "$O" 2>&1 & RP=$!
+printf 'testpass\n' | "$HELPER" run-once --server https://127.0.0.1:4444 --user testuser --cafile "$D/ca-cert.pem" --script /usr/bin/true --max-attempts 3 --no-routes --debug-child-output --cookie-store "$gateway/session.json" --support-dir "$gateway" > "$O" 2>&1 & RP=$!
 ( sleep 120; kill $RP 2>/dev/null ) & WP=$!
 wait $RP; E=$?; kill $WP 2>/dev/null; kill $MP 2>/dev/null
 [ "$E" = 3 ] && grep -q "credential password" "$O" && grep -q "credential cookie" "$O" && grep -q "TERMINAL attempts-exhausted" "$O" && grep -q mockcookie123 "$gateway/session.json" && pass mock-gateway || { fail "mock-gateway exit=$E"; tail -30 "$O"; }
@@ -172,19 +192,27 @@ check_geo-update() { "$REPO/scripts/geo-update-test.sh" > "$WORK/ac-geo-update.l
 check_neighbors() { "$REPO/scripts/neighbors-test.sh" > "$WORK/ac-neighbors.log" 2>&1 && pass neighbors || { fail neighbors; grep FAIL "$WORK/ac-neighbors.log" || true; }; }
 check_connections() { "$REPO/scripts/connections-test.sh" > "$WORK/ac-connections.log" 2>&1 && pass connections || { fail connections; grep FAIL "$WORK/ac-connections.log" || true; }; }
 check_connections-ui() { "$REPO/scripts/connections-ui-test.sh" && pass connections-ui || fail connections-ui; }
+check_display-consistency() { "$REPO/scripts/display-consistency-test.sh" && pass display-consistency || fail display-consistency; }
 check_uninstall() { "$REPO/scripts/uninstall-test.sh" > "$WORK/ac-uninstall.log" 2>&1 && pass uninstall || { fail uninstall; grep FAIL "$WORK/ac-uninstall.log" || true; }; }
 check_privileged-bundle() { "$REPO/scripts/privileged-bundle-test.sh" && pass privileged-bundle || fail privileged-bundle; }
 check_service-swap() { "$REPO/scripts/service-swap-test.sh" > "$WORK/ac-service-swap.log" 2>&1 && pass service-swap || { fail service-swap; grep FAIL "$WORK/ac-service-swap.log" || true; }; }
 check_network-fallback() { "$REPO/scripts/network-fallback-test.sh" && pass network-fallback || fail network-fallback; }
+check_sleep-wake() { "$REPO/scripts/sleep-wake-test.sh" && pass sleep-wake || fail sleep-wake; }
 check_connection-check() { "$REPO/scripts/connection-check-test.sh" > "$WORK/ac-connection-check.log" 2>&1 && pass connection-check || { fail connection-check; grep FAIL "$WORK/ac-connection-check.log" || true; }; }
 check_quit() { "$REPO/scripts/quit-test.sh" > "$WORK/ac-quit.log" 2>&1 && pass quit || { fail quit; grep FAIL "$WORK/ac-quit.log" || true; }; }
 check_settings-transport() { "$REPO/scripts/settings-transport-test.sh" && pass settings-transport || fail settings-transport; }
 check_settings-recovery() { "$REPO/scripts/settings-recovery-test.sh" > "$WORK/ac-settings-recovery.log" 2>&1 && pass settings-recovery || { fail settings-recovery; grep FAIL "$WORK/ac-settings-recovery.log" || tail -20 "$WORK/ac-settings-recovery.log"; }; }
+check_persisted-files() { "$REPO/scripts/persisted-files-test.sh" > "$WORK/ac-persisted-files.log" 2>&1 && pass persisted-files || { fail persisted-files; grep FAIL "$WORK/ac-persisted-files.log" || tail -20 "$WORK/ac-persisted-files.log"; }; }
+check_upgrade-migration() { "$REPO/scripts/upgrade-migration-test.sh" > "$WORK/ac-upgrade-migration.log" 2>&1 && pass upgrade-migration || { fail upgrade-migration; grep FAIL "$WORK/ac-upgrade-migration.log" || tail -20 "$WORK/ac-upgrade-migration.log"; }; }
 check_update-check() { "$REPO/scripts/update-check-test.sh" > "$WORK/ac-update-check.log" 2>&1 && pass update-check || { fail update-check; grep FAIL "$WORK/ac-update-check.log" || true; }; }
+check_env-isolation() { "$REPO/scripts/env-isolation-test.sh" > "$WORK/ac-env-isolation.log" 2>&1 && pass env-isolation || { fail env-isolation; grep FAIL "$WORK/ac-env-isolation.log" || tail -20 "$WORK/ac-env-isolation.log"; }; }
 check_install-script() { "$REPO/scripts/install-test.sh" > "$WORK/ac-install.log" 2>&1 && pass install-script || { fail install-script; grep FAIL "$WORK/ac-install.log" || true; }; }
 check_install-policy() { "$REPO/scripts/install-policy-test.sh" && pass install-policy || fail install-policy; }
 # 4d4 background-service lifecycle: disconnect / release paths (§二十五)
 check_session() { "$REPO/scripts/session-test.sh" > "$WORK/ac-session.log" 2>&1 && pass session || { fail session; grep -E "^FAIL|^==" "$WORK/ac-session.log" || true; }; }
+check_state-matrix() { "$REPO/scripts/state-matrix-test.sh" > "$WORK/ac-state-matrix.log" 2>&1 && pass state-matrix || { fail state-matrix; grep -E "^FAIL|^==" "$WORK/ac-state-matrix.log" || true; }; }
+check_upgrade-compat() { "$REPO/scripts/upgrade-compat-test.sh" > "$WORK/ac-upgrade-compat.log" 2>&1 && pass upgrade-compat || { fail upgrade-compat; grep -E "^FAIL|^==" "$WORK/ac-upgrade-compat.log" || true; }; }
+check_state-matrix-rest() { "$REPO/scripts/state-matrix-rest-test.sh" > "$WORK/ac-state-matrix-rest.log" 2>&1 && pass state-matrix-rest || { fail state-matrix-rest; grep -E "^FAIL|^==" "$WORK/ac-state-matrix-rest.log" || true; }; }
 check_helper-uid() { "$REPO/scripts/helper-uid-test.sh" && pass helper-uid || fail helper-uid; }
 # 4f DNS forwarder for the domain split (DESIGN.md §26.4), loopback fake upstreams
 check_dns-forwarder() { "$REPO/scripts/dns-forwarder-test.sh" > "$WORK/ac-dns-forwarder.log" 2>&1 && pass dns-forwarder || { fail dns-forwarder; grep -E "^FAIL" "$WORK/ac-dns-forwarder.log"; }; }
@@ -194,6 +222,8 @@ check_relay() {
 grep -q "^SKIP" "$WORK/ac-relay.log" && echo "  (relay skipped: $(grep ^SKIP "$WORK/ac-relay.log"))" || true
 }
 check_approval-wait() { "$REPO/scripts/approval-wait-test.sh" "$HELPER" > "$WORK/ac-approval-wait.log" 2>&1 && pass approval-wait || { fail approval-wait; grep -E "^FAIL|SKIP|^(STATE|TERMINAL)" "$WORK/ac-approval-wait.log"; }; }
+check_ocserv-parity() { python3 -I "$REPO/scripts/ocserv-parity-test.py" --mode mock-only > "$WORK/ac-ocserv-parity.log" 2>&1 && pass ocserv-parity || { fail ocserv-parity; tail -40 "$WORK/ac-ocserv-parity.log" || true; }; }
+check_gateway-profiles() { "$REPO/scripts/gateway-profiles-test.sh" "$HELPER" > "$WORK/ac-gateway-profiles.log" 2>&1 && pass gateway-profiles || { fail gateway-profiles; grep -E "^FAIL|SKIP|^(STATE|TERMINAL)" "$WORK/ac-gateway-profiles.log"; }; }
 # 4g third-party notices (DESIGN.md §三十四): Rust list matches Cargo.lock,
 # and the built App carries the notices, licence texts and source list.
 check_rust-notices() { "$REPO/scripts/make-rust-notices.sh" --check > "$WORK/ac-notices.log" 2>&1 && pass rust-notices || { fail rust-notices; cat "$WORK/ac-notices.log"; }; }
@@ -235,6 +265,7 @@ fi
 # One check by name (the parallel workers call the script this way).
 if [ "${1:-}" = "--one" ]; then
   "check_$2"
+  DONE=1
   exit 0
 fi
 
@@ -244,19 +275,45 @@ JOBS=${ALWAYSCONNECT_CHECK_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 2)}
 LOGS="$WORK/logs"
 mkdir "$LOGS" || exit 1
 STARTED=$(date +%s)
+# The whole run must leave the installed App, its files and settings alone,
+# also from the checks that do not run inside the test sandbox (DESIGN §168).
+python3 -I "$REPO/scripts/test_jail.py" --snapshot "$WORK/real-paths.json" || exit 1
 if [ "$JOBS" -gt 1 ]; then
   # shellcheck disable=SC2086
-  printf '%s\n' $PARALLEL | xargs -P "$JOBS" -I{} sh -c '"$1" --one "$2" "$3" > "$3/logs/$2.log" 2>&1' _ "$0" {} "$WORK"
-  for name in $SERIAL; do "check_$name" > "$LOGS/$name.log" 2>&1; done
+  printf '%s\n' $PARALLEL | xargs -P "$JOBS" -I{} sh -c 't0=$(date +%s); "$1" --one "$2" "$3" > "$3/logs/$2.log" 2>&1; [ "${GITHUB_ACTIONS:-}" = true ] && echo "  [parallel] $2 ($(( $(date +%s) - t0 ))s)" >&2; true' _ "$0" {} "$WORK"
+  for name in $SERIAL; do
+    t0=$(date +%s)
+    "check_$name" > "$LOGS/$name.log" 2>&1
+    [ "${GITHUB_ACTIONS:-}" = true ] && echo "  [serial] $name ($(( $(date +%s) - t0 ))s)" >&2 || true
+  done
 else
   for name in $PARALLEL $SERIAL; do "check_$name" > "$LOGS/$name.log" 2>&1; done
 fi
 # Results in a fixed order, whatever finished first.
+EXPECTED_CHECKS=0
+PASSED_CHECKS=0
 for name in $PARALLEL $SERIAL; do
-  if [ -f "$LOGS/$name.log" ]; then cat "$LOGS/$name.log"; else echo "FAIL $name (did not run)"; fi
+  EXPECTED_CHECKS=$((EXPECTED_CHECKS + 1))
+  if [ ! -f "$LOGS/$name.log" ]; then
+    echo "FAIL $name (did not run)"
+  else
+    cat "$LOGS/$name.log"
+    if grep -q "^PASS " "$LOGS/$name.log" && ! grep -q "^FAIL " "$LOGS/$name.log"; then
+      PASSED_CHECKS=$((PASSED_CHECKS + 1))
+    elif ! grep -q "^FAIL " "$LOGS/$name.log"; then
+      echo "FAIL $name (exited without PASS marker)"
+    fi
+  fi
 done > "$LOGS/all.txt"
+python3 -I "$REPO/scripts/test_jail.py" --compare "$WORK/real-paths.json" > "$LOGS/real-paths.txt" 2>&1 ||
+  sed 's/^/FAIL real-installation: /' "$LOGS/real-paths.txt" >> "$LOGS/all.txt"
 cat "$LOGS/all.txt"
-FAILS=$(grep -c "^FAIL" "$LOGS/all.txt" || true)
+FAILS=$(grep -c "^FAIL " "$LOGS/all.txt" || true)
 echo "checks ran with $JOBS worker(s) in $(( $(date +%s) - STARTED ))s"
 echo "FAILS=$FAILS"
-[ "$FAILS" -eq 0 ]
+if [ "$FAILS" -ne 0 ] || [ "$PASSED_CHECKS" -ne "$EXPECTED_CHECKS" ]; then
+  echo "FAIL local-checks count mismatch: passed=$PASSED_CHECKS expected=$EXPECTED_CHECKS fails=$FAILS" >&2
+  exit 1
+fi
+echo "LOCAL_CHECKS_COMPLETE expected=$EXPECTED_CHECKS passed=$PASSED_CHECKS failed=0"
+DONE=1

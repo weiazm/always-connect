@@ -716,3 +716,27 @@ fn cisco_flag_round_trips_for_all_tcp_proxies_and_is_ignored_on_quic() {
     assert!(parsed.proxies[2].via_cisco, "vless keeps via_cisco");
     assert!(parsed.proxies[3].via_cisco, "ss2022 keeps via_cisco");
 }
+
+#[test]
+fn cisco_group_strips_trailing_newlines_and_rejects_internal_breaks() {
+    let trailing = r#"
+[file]
+format = 1
+kind = "alwaysconnect-share"
+
+[cisco]
+group = "Staff\r\n"
+selected = "VPN-A\n"
+"#;
+    let parsed = parse(trailing).unwrap();
+    let cisco = parsed.cisco.expect("cisco table");
+    assert_eq!(cisco.group.as_deref(), Some("Staff"));
+    assert_eq!(cisco.selected.as_deref(), Some("VPN-A"));
+
+    let internal = "[file]\nformat = 1\nkind = \"alwaysconnect-share\"\n\n[cisco]\ngroup = \"Staff\\nEvil\"\nselected = \"VPN-A\\rVPN-B\"\n";
+    let parsed_bad = parse(internal).unwrap();
+    let cisco_bad = parsed_bad.cisco.expect("cisco table");
+    assert!(cisco_bad.group.is_none(), "internal newline group must be skipped");
+    assert!(cisco_bad.selected.is_none(), "internal CR selected must be skipped");
+    assert!(parsed_bad.skipped.iter().any(|s| s.contains("Cisco 登录组") && s.contains("换行")));
+}

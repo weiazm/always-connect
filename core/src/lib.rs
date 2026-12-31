@@ -19,7 +19,9 @@ pub mod egress_control;
 pub mod egress_gate;
 mod event_history;
 pub mod ffi;
+pub mod idn;
 pub mod leak_probe;
+pub(crate) mod lock_order;
 pub mod login_cache;
 pub(crate) const MAX_NETWORK_FALLBACK_LEASE_SECONDS: i64 = 24 * 60 * 60;
 #[cfg(any(target_os = "macos", test))]
@@ -48,10 +50,15 @@ pub(crate) mod route_health;
 mod route_owner;
 pub mod rule_dns;
 pub mod rules;
+pub mod service_sync;
 pub mod session;
+pub mod session_handover;
+pub mod skywalk_residuals;
 pub mod split_policy;
 pub mod split_proxy;
 pub mod state_machine;
+pub mod test_env;
+pub(crate) mod threads;
 pub mod traffic;
 pub mod tun;
 pub mod geodata;
@@ -84,3 +91,14 @@ pub fn reset_child_signals(cmd: &mut std::process::Command) {
 }
 
 pub mod on_demand;
+
+#[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
+mod persisted_files_tests;
+#[cfg(test)]
+mod boundary_input_tests;
+#[cfg(test)]
+mod env_soak_tests;
+#[cfg(test)]
+mod matrix_coverage_tests;

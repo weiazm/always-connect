@@ -236,4 +236,75 @@ mod tests {
         assert_eq!(limiter.admit(23 * 60 * minute, Reason::Manual), None);
         assert_eq!(limiter.admit(24 * 60 * minute, Reason::Manual), Some(1));
     }
+
+    #[test]
+    fn persisted_file_incidents_and_rate_seven_faults() {
+        use std::os::unix::fs::PermissionsExt;
+        let non_root = unsafe { libc::geteuid() != 0 };
+        let modes = ["corrupt", "truncated", "empty", "legacy", "future", "ro", "powerloss"];
+        for mode in modes {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let incidents = dir.path().join("incidents");
+            std::fs::create_dir_all(&incidents).unwrap();
+            std::fs::set_permissions(&incidents, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let rate = incidents.join("rate.json");
+            let snap = incidents.join("00000000001700000000-abcd1234.txt");
+            match mode {
+                "corrupt" => {
+                    std::fs::write(&rate, b"{broken").unwrap();
+                    std::fs::set_permissions(&rate, std::fs::Permissions::from_mode(0o600)).unwrap();
+                    std::fs::write(&snap, &[0xff, 0xfe, 0x00]).unwrap();
+                    std::fs::set_permissions(&snap, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "truncated" => {
+                    std::fs::write(&rate, b"{\"admissions\":").unwrap();
+                    std::fs::set_permissions(&rate, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "empty" => {
+                    std::fs::write(&rate, b"").unwrap();
+                    std::fs::set_permissions(&rate, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "legacy" => {
+                    // Older/incomplete JSON missing required fields: must fail cleanly and rebuild via update_limiter.
+                    std::fs::write(&rate, b"{}").unwrap();
+                    std::fs::set_permissions(&rate, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "future" => {
+                    std::fs::write(&rate, b"{\"admissions\":[],\"futureField\":true}").unwrap();
+                    std::fs::set_permissions(&rate, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "ro" => {
+                    if non_root {
+                        std::fs::set_permissions(&incidents, std::fs::Permissions::from_mode(0o500)).unwrap();
+                    }
+                }
+                "powerloss" => {
+                    std::fs::write(&rate, b"{\"admissions\":[]}").unwrap();
+                    std::fs::set_permissions(&rate, std::fs::Permissions::from_mode(0o600)).unwrap();
+                    std::fs::write(incidents.join(".write-deadbeef"), b"{\"admissions\":[").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let store = Store::open(dir.path()).unwrap();
+            let lim = store.limiter();
+            let snaps = store.snapshots(10, None);
+            match mode {
+                "corrupt" | "truncated" | "empty" | "legacy" => {
+                    assert!(lim.is_err(), "{mode}: unreadable/legacy rate.json must fail cleanly");
+                    assert!(snaps.is_empty(), "{mode}: non-UTF8 snapshot skipped cleanly");
+                    store.update_limiter(&Limiter::default()).unwrap();
+                    assert!(store.limiter().is_ok(), "{mode}: update_limiter must rebuild rate.json");
+                }
+                "future" | "powerloss" => {
+                    assert!(lim.is_ok(), "{mode}: compatible rate.json loads cleanly");
+                }
+                "ro" if non_root => {
+                    assert!(store.update_limiter(&Limiter::default()).is_err(), "ro dir rejects write");
+                    let _ = std::fs::set_permissions(&incidents, std::fs::Permissions::from_mode(0o700));
+                }
+                _ => {}
+            }
+        }
+    }
 }

@@ -1,0 +1,323 @@
+# Manual on-demand deep quality audit workflow (C-11, C-12, C-13; DESIGN §147).
+# Runs heavy sanitizer, coverage, mutation, extended fuzzing and stress jobs on
+# GitHub Actions runners instead of contending with local VM regressions.
+# Not part of scripts/release-ci.py required PR/main gate jobs.
+name: Quality Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: 'Which audit suite to run'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - linux
+          - tsan
+          - rust-tsan
+          - swift-tsan
+          - coverage
+          - mutants
+          - timing
+          - fuzz
+      timing_runs:
+        description: 'Iterations for timing-stress job'
+        required: false
+        default: '10'
+        type: string
+      fuzz_iters:
+        description: 'Iterations per target for fuzz-extended job'
+        required: false
+        default: '3000'
+        type: string
+      mutants_module:
+        description: 'Comma-separated modules to mutate (or all)'
+        required: false
+        default: 'all'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  rust-tsan:
+    if: ${{ inputs.scope == 'all' || inputs.scope == 'linux' || inputs.scope == 'tsan' || inputs.scope == 'rust-tsan' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust nightly with rust-src for ThreadSanitizer
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Run Rust core unit tests under ThreadSanitizer
+        working-directory: core
+        env:
+          RUSTFLAGS: "-Z sanitizer=thread"
+          TSAN_OPTIONS: "halt_on_error=0:second_deadlock_stack=1"
+        run: |
+          set +e
+          cargo +nightly test -Z build-std --target x86_64-unknown-linux-gnu --lib -- --test-threads=4 2>&1 | tee ../rust-tsan.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "TSAN_WARNINGS=$(grep -c 'WARNING: ThreadSanitizer:' ../rust-tsan.log || true)"
+          exit "$rc"
+      - name: Upload Rust TSan log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-tsan-report
+          path: rust-tsan.log
+
+  swift-tsan:
+    if: ${{ inputs.scope == 'all' || inputs.scope == 'tsan' || inputs.scope == 'swift-tsan' }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run Swift SessionHarness (all scenarios) under ThreadSanitizer
+        run: |
+          set +e
+          SESSION_JOBS=4 scripts/tsan-swift-test.sh 2>&1 | tee swift-tsan.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "TSAN_WARNINGS=$(grep -c 'WARNING: ThreadSanitizer:' swift-tsan.log || true)"
+          exit "$rc"
+      - name: Upload Swift TSan log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swift-tsan-report
+          path: swift-tsan.log
+
+  rust-coverage:
+    if: ${{ inputs.scope == 'all' || inputs.scope == 'linux' || inputs.scope == 'coverage' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install llvm-tools and cargo-llvm-cov
+        run: |
+          rustup component add llvm-tools-preview
+          curl -fsSL https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$HOME/.cargo/bin"
+      - name: Measure coverage for core modules
+        working-directory: core
+        run: |
+          cargo llvm-cov --lib --json --output-path ../coverage.json
+          cargo llvm-cov report --summary-only | tee ../coverage-summary.txt
+          python3 - <<'PY'
+          import json
+          data = json.load(open("../coverage.json"))
+          targets = (
+              "network_guard", "oc_engine", "egress_control", "egress_gate",
+              "route_owner", "direct_routes", "login_cache", "dns_forwarder",
+              "rule_dns", "on_demand", "protected_login",
+          )
+          lines = ["# Core Coverage Report (C-13)", "", "| File | Lines | Covered | % | Uncovered line ranges |", "|---|---:|---:|---:|---|"]
+          for f in sorted(data["data"][0]["files"], key=lambda x: x["filename"]):
+              name = f["filename"]
+              if "/core/src/" not in name:
+                  continue
+              rel = name.split("/core/src/", 1)[1]
+              if any(p in rel for p in ("tests.rs", "_tests.rs", "/tests/")):
+                  continue
+              if not any(rel.startswith(t) for t in targets):
+                  continue
+              s = f["summary"]["lines"]
+              # Collect uncovered segment start lines
+              uncov = sorted({seg[0] for seg in f["segments"] if seg[2] == 0 and seg[3] and not seg[4]})
+              ranges = []
+              for ln in uncov:
+                  if ranges and ranges[-1][1] + 1 == ln:
+                      ranges[-1][1] = ln
+                  else:
+                      ranges.append([ln, ln])
+              rtext = ", ".join(f"{a}" if a == b else f"{a}-{b}" for a, b in ranges[:25])
+              if len(ranges) > 25:
+                  rtext += f" (+{len(ranges)-25} more)"
+              lines.append(f"| {rel} | {s['count']} | {s['covered']} | {s['percent']:.1f}% | {rtext} |")
+          report = "\n".join(lines) + "\n"
+          open("../coverage-core-modules.md", "w").write(report)
+          print(report)
+          PY
+      - name: Upload coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-coverage-report
+          path: |
+            coverage-summary.txt
+            coverage-core-modules.md
+
+  rust-mutants:
+    if: ${{ inputs.scope == 'all' || inputs.scope == 'linux' || inputs.scope == 'mutants' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: network_guard
+            shard: "0/3"
+            shard_id: "0-3"
+            filter: "network_guard pf_verify matrix_coverage_tests"
+          - module: network_guard
+            shard: "1/3"
+            shard_id: "1-3"
+            filter: "network_guard pf_verify matrix_coverage_tests"
+          - module: network_guard
+            shard: "2/3"
+            shard_id: "2-3"
+            filter: "network_guard pf_verify matrix_coverage_tests"
+          - module: oc_engine
+            shard: "0/6"
+            shard_id: "0-6"
+            filter: "oc_engine"
+          - module: oc_engine
+            shard: "1/6"
+            shard_id: "1-6"
+            filter: "oc_engine"
+          - module: oc_engine
+            shard: "2/6"
+            shard_id: "2-6"
+            filter: "oc_engine"
+          - module: oc_engine
+            shard: "3/6"
+            shard_id: "3-6"
+            filter: "oc_engine"
+          - module: oc_engine
+            shard: "4/6"
+            shard_id: "4-6"
+            filter: "oc_engine"
+          - module: oc_engine
+            shard: "5/6"
+            shard_id: "5-6"
+            filter: "oc_engine"
+          - module: egress_control
+            shard: "0/3"
+            shard_id: "0-3"
+            filter: "egress_control egress_gate"
+          - module: egress_control
+            shard: "1/3"
+            shard_id: "1-3"
+            filter: "egress_control egress_gate"
+          - module: egress_control
+            shard: "2/3"
+            shard_id: "2-3"
+            filter: "egress_control egress_gate"
+          - module: egress_gate
+            shard: "0/2"
+            shard_id: "0-2"
+            filter: "egress_gate egress_control"
+          - module: egress_gate
+            shard: "1/2"
+            shard_id: "1-2"
+            filter: "egress_gate egress_control"
+          - module: route_owner
+            shard: "0/2"
+            shard_id: "0-2"
+            filter: "route_owner direct_routes matrix_coverage_tests"
+          - module: route_owner
+            shard: "1/2"
+            shard_id: "1-2"
+            filter: "route_owner direct_routes matrix_coverage_tests"
+          - module: direct_routes
+            shard: "0/2"
+            shard_id: "0-2"
+            filter: "direct_routes route_owner"
+          - module: direct_routes
+            shard: "1/2"
+            shard_id: "1-2"
+            filter: "direct_routes route_owner"
+          - module: login_cache
+            shard: "0/1"
+            shard_id: "0-1"
+            filter: "login_cache protected_login"
+          - module: on_demand
+            shard: "0/2"
+            shard_id: "0-2"
+            filter: "on_demand"
+          - module: on_demand
+            shard: "1/2"
+            shard_id: "1-2"
+            filter: "on_demand"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install cargo-mutants and lld fast linker
+        if: ${{ inputs.mutants_module == 'all' || contains(format(',{0},', inputs.mutants_module), format(',{0},', matrix.module)) }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq lld
+          mkdir -p "$HOME/.cargo/bin"
+          TMPD=$(mktemp -d)
+          curl -fsSL "https://github.com/sourcefrog/cargo-mutants/releases/latest/download/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C "$TMPD"
+          BIN=$(find "$TMPD" -type f -name cargo-mutants | head -n 1)
+          install -m 755 "$BIN" "$HOME/.cargo/bin/cargo-mutants"
+          rm -rf "$TMPD"
+          cargo mutants --version
+      - name: Run mutation testing for ${{ matrix.module }} (${{ matrix.shard }})
+        if: ${{ inputs.mutants_module == 'all' || contains(format(',{0},', inputs.mutants_module), format(',{0},', matrix.module)) }}
+        working-directory: core
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: |
+          MOD="${{ matrix.module }}"
+          FILES=()
+          [ -f "src/${MOD}.rs" ] && FILES+=(--file "src/${MOD}.rs")
+          if [ -d "src/${MOD}" ]; then
+            while IFS= read -r f; do
+              FILES+=(--file "$f")
+            done < <(find "src/${MOD}" -name '*.rs' ! -name 'tests.rs' ! -name '*_tests.rs' ! -path '*/tests/*')
+          fi
+          # Tests use include_str!("../Sources/...") and ../docs/, so run --in-place
+          # inside the ephemeral runner (also reuses incremental target/ per mutant).
+          # Scope cargo test to the module and its direct consumers so every shard
+          # completes in minutes instead of running unrelated slow socket tests.
+          set +e
+          cargo mutants --in-place --no-times --timeout 60 --shard "${{ matrix.shard }}" "${FILES[@]}" -- --lib -- ${{ matrix.filter }}
+          rc=$?
+          set -e
+          echo "=== SUMMARY ($MOD ${{ matrix.shard }}, rc=$rc) ==="
+          for f in caught.txt missed.txt timeout.txt unviable.txt; do
+            if [ -f "mutants.out/$f" ]; then
+              echo "$f: $(wc -l < "mutants.out/$f")"
+            fi
+          done
+          if [ -f mutants.out/missed.txt ]; then
+            echo "--- MISSED MUTANTS ($MOD ${{ matrix.shard }}) ---"
+            head -n 80 mutants.out/missed.txt
+          fi
+          # rc=2 means missed mutants (expected audit output); rc=4/other means baseline build/test failure.
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
+            echo "Baseline or tool failure (rc=$rc)"
+            exit "$rc"
+          fi
+      - name: Upload mutation results for ${{ matrix.module }} (${{ matrix.shard }})
+        if: ${{ always() && (inputs.mutants_module == 'all' || contains(format(',{0},', inputs.mutants_module), format(',{0},', matrix.module))) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-${{ matrix.module }}-${{ matrix.shard_id }}
+          path: core/mutants.out
+
+  timing-stress:
+    if: ${{ inputs.scope == 'all' || inputs.scope == 'timing' }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run Rust & Swift timing-stress x${{ inputs.timing_runs }}
+        run: scripts/timing-stress-test.sh --mode all --runs "${{ inputs.timing_runs }}"
+
+  fuzz-extended:
+    if: ${{ inputs.scope == 'all' || inputs.scope == 'linux' || inputs.scope == 'fuzz' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run extended seeded malformed-input fuzz suite
+        env:
+          AC_FUZZ_ITERS: ${{ inputs.fuzz_iters }}
+        run: scripts/fuzz-test.sh --long

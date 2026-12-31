@@ -14,7 +14,8 @@ import tomllib
 from uuid import uuid4
 
 from lifecycle_cases import (
-    APP, APP_EXEC, HELPER, _anchor_count, _app_pid, _guest_result, _host, _https, _require, _seed_hold_account,
+    APP, APP_EXEC, HELPER, _anchor_count, _app_pid, _guest_result, _host, _https, _require,
+    _seed_hold_account, _seeded_hold_account,
 )
 from protection_cases import _panel_caption, root_observer
 from quality_ui_cases import GuestUI, _ack, _normalize, _observe_ui, _phase, _read, _ui_report
@@ -50,6 +51,19 @@ class FlowUI(GuestUI):
             rows, key=lambda row: row["y"], default=None), seconds=seconds, read=read)
 
     def click_in(self, kind, label, *, bottom=False):
+        row = self.label_in(kind, label, bottom=bottom)
+        self.point(row["x"], row["y"])
+
+    def hover_click_in(self, kind, label, *, bottom=False):
+        """Move the pointer onto the button first, re-read its position, then click.
+
+        Matches a real user pointing at the bottom toolbar: once the pointer enters
+        the toolbar, PanelController locks window height (DESIGN §152.3) so async
+        panel growth cannot push the button away before the click lands.
+        """
+        row = self.label_in(kind, label, bottom=bottom)
+        with self.screen() as screen:
+            screen.move(round(row["x"] * screen.width), round(row["y"] * screen.height))
         row = self.label_in(kind, label, bottom=bottom)
         self.point(row["x"], row["y"])
 
@@ -181,7 +195,7 @@ def case_ui_02(guest, output):
 
 def case_ui_03(guest, output):
     """Out of a hold with the panel's red button, then with 恢复网络."""
-    _seed_hold_account(guest)
+    from lifecycle_cases import _seeded_hold_account
     host = _host()
     ui = FlowUI(guest, output)
     evidence = {}
@@ -218,7 +232,7 @@ def case_ui_03(guest, output):
         evidence[way] = {"seconds_to_direct": elapsed, "https_status": http, "protection_rules": rules}
         _ui_report(output, evidence)
 
-    with _observe_ui(guest, output, ui):
+    with _seeded_hold_account(guest), _observe_ui(guest, output, ui):
         evidence["caption"], _ = blocked("blocked")
         # 「断开 Cisco，恢复直连网络」. Vision may drop the space or the comma.
         ui.click_steady("恢复直连网络", region=ui.window("menu-panel"))
@@ -445,10 +459,10 @@ def case_ui_07(guest, output):
         _phase(guest, output, "connected", seconds=110)
         ui.panel()
         ui.text("Cisco 已连接", read=ui.panel_rows)
-        ui.click_in("menu-panel", "恢复网络", bottom=True)
+        ui.hover_click_in("menu-panel", "恢复网络", bottom=True)
         ui.expect("恢复网络 did not ask first", lambda rows: len(rows) == 2,
-                  read=lambda: ui.labels("恢复网络", ui.window("menu-panel")))
-        ui.click_in("menu-panel", "退出", bottom=True)
+                  read=lambda: ui.labels("恢复网络", ui.window("menu-panel")), seconds=5)
+        ui.hover_click_in("menu-panel", "退出", bottom=True)
         ui.text("断开并退出", read=ui.panel_rows)
         fits("two-questions")
         ui.cisco_switch("已连接", True)
@@ -495,7 +509,7 @@ def case_nq_03(guest, output):
         _ui_report(output, evidence)
         _ack(output, phase)
 
-    with _observe_ui(guest, output, ui):
+    with _seeded_hold_account(guest), _observe_ui(guest, output, ui):
         _phase(guest, output, "healthy")
         ui.answer_network_prompt()
         ui.panel()
@@ -510,7 +524,7 @@ def case_nq_03(guest, output):
 def case_upd_07(guest, output):
     """The menu-bar panel shows the cross-version update highlights in the signed guest."""
     ui = FlowUI(guest, output)
-    with _observe_ui(guest, output, ui):
+    with _seeded_hold_account(guest), _observe_ui(guest, output, ui):
         _phase(guest, output, "notes_ready", seconds=90)
         ui.answer_network_prompt()
         ui.panel()

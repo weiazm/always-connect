@@ -140,6 +140,24 @@ def case_hy_05(scratch)
                          https_elapsed_ms: reopened.fetch(:elapsed_ms) }
     check(after.size == 1 && after != before.fetch(:client_pids) && reauthenticated.positive?,
           'Fixture log and process state did not confirm an authenticated replacement Hysteria2 client')
+
+    # Second phase: switch to gvproxy's second router so HY-05 proves recovery
+    # across a different router (not just link bounce on the same gateway).
+    router_attempts = []
+    observed[:router_switch] = { probes: router_attempts }
+    before_switch_sessions = vm_hysteria_connection_times(log).size
+    VMFaults.with_fault('router-switch', seconds: 35) do |lease|
+      observed[:router_switch][:applied] = lease.applied
+      switched_at = vm_proxy_now
+      recovered = vm_hysteria_link_recovery(scratch, address, port, switched_at, router_attempts)
+      check(recovered && recovered.fetch(:elapsed_ms) <= 15_000,
+            'Fixture HTTPS did not recover through Hysteria2 within 15 seconds after router switch')
+      observed[:router_switch][:https_elapsed_ms] = recovered.fetch(:elapsed_ms)
+      observed[:router_switch][:after_sessions] = vm_hysteria_connection_times(log).size
+      check(observed[:router_switch][:after_sessions] >= before_switch_sessions,
+            'Hysteria2 session count regressed after router switch')
+      observed[:router_switch][:restored] = lease.restore
+    end
   end
   observed
 rescue VMFaults::Error => error

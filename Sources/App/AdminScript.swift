@@ -18,21 +18,33 @@ enum AdminScript {
     }
 
     static let flag = "--admin-script"
+    static let timeoutErrorNumber = -1712
     static var isChild: Bool { CommandLine.arguments.contains(flag) }
 
-    /// Runs `source`; `completion` on the main queue.
-    static func run(_ source: String, completion: @escaping (Result) -> Void) {
+    /// Runs `source`; `completion` on the main queue. When `timeout` is set
+    /// (CLI-triggered recovery, §161), the timer bounds waiting for human
+    /// authorization only: if `shouldAbortOnTimeout()` returns `false` (root
+    /// script is already executing), the child is left to finish and return its
+    /// real result. UI manual recovery passes `nil` (unlimited human prompt).
+    static func run(_ source: String, timeout: TimeInterval? = nil,
+                    shouldAbortOnTimeout: (() -> Bool)? = nil,
+                    completion: @escaping (Result) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = runInChild(source) ?? runHere(source)
+            let result = runInChild(source, timeout: timeout,
+                                    shouldAbortOnTimeout: shouldAbortOnTimeout ?? { true })
+                ?? runHere(source)
             DispatchQueue.main.async { completion(result) }
         }
     }
 
-    private static func runInChild(_ source: String) -> Result? {
-        guard let executable = Bundle.main.executableURL else { return nil }
+    static func runInChild(_ source: String, timeout: TimeInterval? = nil,
+                           shouldAbortOnTimeout: @escaping () -> Bool = { true },
+                           executable: URL? = Bundle.main.executableURL,
+                           arguments: [String] = [flag]) -> Result? {
+        guard let executable else { return nil }
         let p = Process()
         p.executableURL = executable
-        p.arguments = [flag]
+        p.arguments = arguments
         guard let input = PrivatePipe(), let output = PrivatePipe() else { return nil }
         p.standardInput = input.fileHandleForReading
         p.standardOutput = output.fileHandleForWriting
@@ -42,12 +54,53 @@ enum AdminScript {
         try? output.fileHandleForWriting.close()
         try? input.fileHandleForWriting.write(contentsOf: Data(source.utf8))
         try? input.fileHandleForWriting.close()
+
+        let lock = NSLock()
+        var timedOut = false
+        var finished = false
+        var timer: DispatchSourceTimer?
+        if let timeout, timeout > 0 {
+            let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+            watchdog.schedule(deadline: .now() + timeout, leeway: .milliseconds(50))
+            watchdog.setEventHandler {
+                guard shouldAbortOnTimeout() else { return }
+                lock.lock()
+                let alreadyDone = finished
+                if !alreadyDone { timedOut = true }
+                lock.unlock()
+                guard !alreadyDone else { return }
+                let pid = p.processIdentifier
+                p.terminate()
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1) {
+                    lock.lock()
+                    let done = finished
+                    lock.unlock()
+                    if !done && pid > 0 { _ = Darwin.kill(pid, SIGKILL) }
+                }
+            }
+            timer = watchdog
+            watchdog.resume()
+        }
+
         let data = output.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        return Result(output: json["output"] as? String ?? "",
-                      errorNumber: json["errorNumber"] as? Int,
-                      errorMessage: json["errorMessage"] as? String)
+        lock.lock()
+        finished = true
+        let didTimeout = timedOut
+        lock.unlock()
+        timer?.cancel()
+
+        if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            return Result(output: json["output"] as? String ?? "",
+                          errorNumber: json["errorNumber"] as? Int,
+                          errorMessage: json["errorMessage"] as? String)
+        }
+        if didTimeout {
+            return Result(output: String(decoding: data, as: UTF8.self),
+                          errorNumber: timeoutErrorNumber,
+                          errorMessage: "等管理员授权超时，已取消本次恢复网络。")
+        }
+        return nil
     }
 
     private static func runHere(_ source: String) -> Result {

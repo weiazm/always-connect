@@ -985,4 +985,191 @@ mod tests {
         assert_eq!((waits.get(), probes.get()), (1, 1));
         assert!(!store.path().exists());
     }
+
+    #[test]
+    fn persisted_file_deadline_json_seven_faults() {
+        use std::os::unix::fs::PermissionsExt;
+        let non_root = unsafe { libc::geteuid() != 0 };
+        let modes = ["corrupt", "truncated", "empty", "legacy", "future", "ro", "powerloss"];
+        for mode in modes {
+            let dir = fixture();
+            let store = Store { directory: dir.path(), boot: "boot-1" };
+            let pending = store.pending();
+            std::fs::create_dir_all(&pending).unwrap();
+            std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = store.path();
+            match mode {
+                "corrupt" => {
+                    std::fs::write(&path, b"not-json").unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "truncated" => {
+                    std::fs::write(&path, b"{\"boot\":\"boot-1\",\"uid\":").unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "empty" => {
+                    std::fs::write(&path, b"").unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "legacy" => {
+                    // Legacy lease without monotonic uptime/sleep fields + legacy host-network.json.
+                    std::fs::write(&path, r#"{"boot":"boot-1","uid":501,"deadline":9999999999}"#).unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                    std::fs::write(store.fingerprint_path(), b"{}").unwrap();
+                }
+                "future" => {
+                    std::fs::write(
+                        &path,
+                        r#"{"boot":"boot-1","uid":501,"deadline":9999999999,"futurePolicy":"strict"}"#,
+                    )
+                    .unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "ro" => {
+                    if non_root {
+                        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+                    }
+                }
+                "powerloss" => {
+                    std::fs::write(&path, r#"{"boot":"boot-1","uid":501,"deadline":9999999999}"#).unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                    std::fs::write(dir.path().join(".deadline.12345"), b"{\"boot\":\"boot-").unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            match mode {
+                "corrupt" | "truncated" | "empty" => {
+                    assert!(store.current().unwrap().is_none(), "{mode}: unreadable deadline must be cleared");
+                    assert!(!path.exists(), "{mode}: unreadable deadline.json deleted");
+                    // Rebuilds cleanly on next arm.
+                    store.arm(501, 2000, 1000, || ()).unwrap();
+                    assert!(store.current().unwrap().is_some());
+                }
+                "legacy" => {
+                    assert!(store.current().unwrap().is_some());
+                    store.disarm(501, || ()).unwrap();
+                    assert!(!store.fingerprint_path().exists(), "legacy host-network.json cleaned up");
+                }
+                "future" | "powerloss" => {
+                    assert!(store.current().unwrap().is_some(), "{mode}: valid lease preserved");
+                }
+                "ro" if non_root => {
+                    assert!(store.arm(501, 2000, 1000, || ()).is_err(), "read-only root must reject arm");
+                    let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn backward_wall_clock_jump_still_expires_on_awake_uptime() {
+        let temp = fixture();
+        let store = Store { directory: temp.path(), boot: "test-boot" };
+        let start = Clock { wall: 10_000, continuous: 500, uptime: 500 };
+        store.arm_with_clock(UID, 10_060, start, || ()).unwrap();
+        // Wall clock jumps backward by 1 hour (-3600s) right after arming.
+        let current = Cell::new(Clock { wall: 6_400, continuous: 500, uptime: 500 });
+        let max_wait = Cell::new(0i64);
+        let probes = Cell::new(0);
+        store
+            .run_with_clock(
+                || current.get(),
+                |seconds| {
+                    max_wait.set(max_wait.get().max(seconds));
+                    let mut c = current.get();
+                    c.wall += seconds;
+                    c.continuous += seconds;
+                    c.uptime += seconds;
+                    current.set(c);
+                    Ok(())
+                },
+                || true,
+                || {
+                    probes.set(probes.get() + 1);
+                    Ok(true)
+                },
+                || panic!("online backward clock jump must not reset"),
+                |_| {},
+            )
+            .unwrap();
+        assert!(
+            max_wait.get() <= 60,
+            "backward clock jump inflated fallback wait to {}s instead of 60s",
+            max_wait.get()
+        );
+        assert_eq!(probes.get(), 1);
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn repeated_dark_wakes_do_not_falsely_reset_or_starve_lease() {
+        let temp = fixture();
+        let store = Store { directory: temp.path(), boot: "test-boot" };
+        let start = Clock { wall: 1_000, continuous: 500, uptime: 500 };
+        store.arm_with_clock(UID, 1_060, start, || ()).unwrap();
+        let current = Cell::new(start);
+        let dark_wakes = Cell::new(0);
+        let probed_at_uptime = Cell::new(0);
+        store
+            .run_with_clock(
+                || current.get(),
+                |seconds| {
+                    let mut c = current.get();
+                    if dark_wakes.get() < 10 {
+                        // Each dark wake: Mac slept 180s and woke briefly for 5s with Wi-Fi still off.
+                        dark_wakes.set(dark_wakes.get() + 1);
+                        c.wall += 185;
+                        c.continuous += 185;
+                        c.uptime += 5;
+                    } else {
+                        c.wall += seconds;
+                        c.continuous += seconds;
+                        c.uptime += seconds;
+                    }
+                    current.set(c);
+                    Ok(())
+                },
+                // Physical network is absent across all 10 dark wakes and returns after full wake.
+                || dark_wakes.get() >= 10 && current.get().uptime >= 565,
+                || {
+                    probed_at_uptime.set(current.get().uptime);
+                    Ok(true)
+                },
+                || panic!("repeated dark wakes must not falsely trigger network reset"),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(dark_wakes.get(), 10);
+        assert!(
+            probed_at_uptime.get() >= 565 + WAKE_PHYSICAL_SETTLE_SECONDS,
+            "probed too early after repeated dark wakes at uptime {}",
+            probed_at_uptime.get()
+        );
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn deadline_json_corrupt_truncated_oversized_and_foreign_boot_are_discarded() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = fixture();
+        let store = Store { directory: temp.path(), boot: "boot-current" };
+        let huge = vec![b'x'; (MAX_RECORD_BYTES as usize) + 64];
+        let cases: &[&[u8]] = &[
+            b"",
+            b"{",
+            b"not-json",
+            b"{\"boot\":\"boot-other\",\"uid\":501,\"deadline\":9999999}",
+            b"{\"boot\":\"boot-current\",\"uid\":501,\"deadline\":0}",
+            &huge,
+        ];
+        for bad in cases {
+            fs::write(store.path(), bad).unwrap();
+            fs::set_permissions(store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+            let loaded = store.current().expect("corrupt deadline.json must not error");
+            assert!(loaded.is_none(), "invalid deadline.json must be rejected");
+            assert!(!store.path().exists(), "invalid deadline.json must be removed");
+        }
+    }
 }

@@ -92,7 +92,44 @@ for bundled in app.rglob("*"):
         contents = bundled.read_bytes()
         if any(marker in contents for marker in markers):
             sys.exit(f"Build-machine path found in {bundled.relative_to(app)}; not packaging")
+# Production App, Helper and Gate binaries must never carry test-stub tool hooks
+# (DESIGN §145.2) or compiled-out test env hooks (DESIGN §150), and the non-root
+# App binary must not reference ALWAYSCONNECT_TEST_ROOT.
+for rel in (
+    "Contents/MacOS/AlwaysConnect",
+    "Contents/Library/LaunchDaemons/AlwaysConnectHelper",
+    "Contents/Resources/openconnect/bin/alwaysconnect-gate",
+):
+    target = app / rel
+    if not target.is_file():
+        sys.exit(f"Expected packaged binary missing: {rel}; not packaging")
+    raw = target.read_bytes()
+    if b"ac_test_set_tool_root" in raw:
+        sys.exit(f"Test-stub symbol ac_test_set_tool_root found in {rel}; not packaging")
+    for forbidden in (b"ALWAYSCONNECT_TEST_PROXY_ENGINE", b"ALWAYSCONNECT_RELAY_LOG"):
+        if forbidden in raw:
+            sys.exit(f"Forbidden test env string {forbidden.decode()} found in {rel}; not packaging")
+app_bin = app / "Contents/MacOS/AlwaysConnect"
+if b"ALWAYSCONNECT_TEST_ROOT" in app_bin.read_bytes():
+    sys.exit("ALWAYSCONNECT_TEST_ROOT found in production App binary; not packaging")
 PY
+# Behavioral smoke check on the packaged App CLI personality (`AlwaysConnect ctl`):
+# setting ALWAYSCONNECT_TEST_ROOT with sentinel system-tool stubs must never execute any stub (DESIGN §145.2).
+APP_CLI="$APP/Contents/MacOS/AlwaysConnect"
+if [ -x "$APP_CLI" ]; then
+    SENTINEL_DIR=$(mktemp -d)
+    for t in route scutil ifconfig pfctl netstat; do
+        printf '#!/bin/sh\necho invoked > "%s/hit"\nexit 0\n' "$SENTINEL_DIR" > "$SENTINEL_DIR/$t"
+        chmod +x "$SENTINEL_DIR/$t"
+    done
+    ALWAYSCONNECT_TEST_ROOT="$SENTINEL_DIR" "$APP_CLI" ctl --help >/dev/null 2>&1 || true
+    if [ -e "$SENTINEL_DIR/hit" ]; then
+        rm -rf "$SENTINEL_DIR"
+        echo "packaged AlwaysConnect binary honored ALWAYSCONNECT_TEST_ROOT; not packaging" >&2
+        exit 1
+    fi
+    rm -rf "$SENTINEL_DIR"
+fi
 BUILT=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
 [ "$BUILT" = "$PLIST_VERSION" ] || { echo "built App reports $BUILT, expected $PLIST_VERSION" >&2; exit 1; }
 ARCH=$(uname -m)
@@ -116,6 +153,6 @@ LISTS=("$APP/Contents/Resources/openconnect/SOURCES" "$APP/Contents/Resources/pr
 if [ -n "${ALWAYSCONNECT_EXTRA_SOURCES:-}" ]; then
     LISTS+=("$ALWAYSCONNECT_EXTRA_SOURCES")
 fi
-"$ROOT/scripts/package-sources.sh" "$PLIST_VERSION" "${LISTS[@]}"
+"$ROOT/scripts/package-sources.sh" "$PLIST_VERSION" ${LISTS[@]+"${LISTS[@]}"}
 SRC_TAR="$ROOT/.local-build/AlwaysConnect-$PLIST_VERSION-third-party-sources.tar.gz"
 echo "next: gh release create $TAG \"$ZIP\" \"$ZIP.sha256\" \"$SRC_TAR\" (add --prerelease for a pre-release)"

@@ -11,10 +11,10 @@ from quality_ui_cases import _normalize
 from ui_flow_cases import FlowUI
 
 
-CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 31)) | {"DNS-07", "DNS-08", "DNS-09"}
+CASES = frozenset(f"OWN-TUN-{number:02d}" for number in range(3, 32)) | {"DNS-07", "DNS-08", "DNS-09"}
 # These log in to a gateway that asks for no client certificate: openconnect
 # goes there itself, without the App's certificate relay.
-NO_CERTIFICATE_CASES = frozenset({"OWN-TUN-24"})
+NO_CERTIFICATE_CASES = frozenset({"OWN-TUN-24", "MIG-05"})
 FAULT_WORKER = "/private/var/root/alwaysconnect-vm-tests/faults.rb"
 
 
@@ -127,6 +127,19 @@ def case_own_tun_15(guest, output):
 
 def case_own_tun_16(guest, output):
     host = _host()
+    focus = {}
+
+    def frontmost_app():
+        # Query LaunchServices directly without System Events Automation prompts.
+        out = guest.graphical_call(
+            "/bin/sh", "-c",
+            '/usr/bin/lsappinfo info -only name "$(/usr/bin/lsappinfo front)" | /usr/bin/head -n 1',
+            timeout=8,
+        ).stdout.strip()
+        # Line format: '"TextEdit" ASN:0x0-...:'
+        if out.startswith('"') and '"' in out[1:]:
+            return out[1:out.index('"', 1)]
+        return out
 
     def bubble():
         connection, secret = guest.console()
@@ -140,21 +153,31 @@ def case_own_tun_16(guest, output):
         _require(marker.is_file(), f"The guest stopped before {name}")
 
     def watch(guest, output):
-        reached("waiting-for-phone", 140)
-        host.await_condition(20, "No bubble asked to approve the login on the phone", bubble)
-        (output / "bubble-seen").touch()
-        reached("approved", 60)
-        host.await_condition(20, "The bubble stayed after the login was approved", lambda: not bubble())
-        (output / "bubble-gone").touch()
-        reached("no-phone-needed", 60)
-        (output / "watching").touch()
-        while not (output / "connected-without-phone").is_file():
-            _require(not (output / "exit-code").is_file(), "The guest stopped before the second login")
-            _require(not bubble(), "A login that needed no phone showed the approval bubble")
-        _require(not bubble(), "A login that needed no phone showed the approval bubble")
-        (output / "no-bubble").touch()
+        # Folded from APR-03: verify waiting-for-phone approval bubble does not steal focus from TextEdit.
+        guest.graphical_call("/usr/bin/open", "-a", "TextEdit", timeout=10)
+        host.await_condition(12, "TextEdit did not become frontmost", lambda: frontmost_app() == "TextEdit")
+        focus["before"] = frontmost_app()
+        try:
+            reached("waiting-for-phone", 140)
+            host.await_condition(20, "No bubble asked to approve the login on the phone", bubble)
+            focus["during"] = frontmost_app()
+            _require(focus["during"] != "AlwaysConnect",
+                     f"Approval bubble stole foreground focus from {focus['before']} -> {focus['during']}")
+            (output / "bubble-seen").touch()
+            reached("approved", 60)
+            host.await_condition(20, "The bubble stayed after the login was approved", lambda: not bubble())
+            (output / "bubble-gone").touch()
+            reached("no-phone-needed", 60)
+            (output / "watching").touch()
+            while not (output / "connected-without-phone").is_file():
+                _require(not (output / "exit-code").is_file(), "The guest stopped before the second login")
+                _require(not bubble(), "A login that needed no phone showed the approval bubble")
+            (output / "no-bubble").touch()
+        finally:
+            guest.graphical_call("/bin/sh", "-c", "/usr/bin/pkill -x TextEdit >/dev/null 2>&1 || true", timeout=8)
 
-    return _run(guest, output, "OWN-TUN-16", during=watch)
+    observed = _run(guest, output, "OWN-TUN-16", during=watch)
+    return {**observed, "focus": focus}
 
 
 def case_own_tun_17(guest, output):
@@ -284,9 +307,21 @@ def case_own_tun_22(guest, output):
     def words(rows):
         return "".join(_normalize(row["text"]) for row in rows)
 
-    def close_by_icon():
+    def click_icon(behind):
+        """`behind`: the App reads the click that many seconds late, as when it is busy."""
+        place = menu_button(guest)
+        if behind:
+            guest.call("/usr/bin/pkill", "-STOP", "-x", "AlwaysConnect", timeout=8)
+        try:
+            ui.point(*place)
+            time.sleep(behind)
+        finally:
+            if behind:
+                guest.call("/usr/bin/pkill", "-CONT", "-x", "AlwaysConnect", timeout=8)
+
+    def close_by_icon(behind=0):
         """As a user does: the same icon that opened the panel."""
-        ui.point(*menu_button(guest))
+        click_icon(behind)
         host.await_condition(6, "A click on the icon did not close the panel", lambda: ui.window("menu-panel") is None)
         time.sleep(1.5)
         _require(ui.window("menu-panel") is None, "The panel opened again after the icon had closed it")
@@ -316,6 +351,15 @@ def case_own_tun_22(guest, output):
         ui.panel()
         close_by_icon()
         _require(asked not in words(ui.rows()), "A bubble closed with × came back")
+
+        # The App gets to each click a second late (DESIGN §180).
+        for turn in range(2):
+            click_icon(1)
+            host.await_condition(6, "A click on the icon did not open the panel of a busy App",
+                                 lambda: ui.window("menu-panel") is not None)
+            time.sleep(1.5)
+            _require(ui.window("menu-panel") is not None, "The panel of a busy App closed again by itself")
+            close_by_icon(1)
         (output / "card-checked").touch()
 
     return _run(guest, output, "OWN-TUN-22", during=screen.evidence()(watch))
@@ -393,8 +437,59 @@ def case_own_tun_30(guest, output):
     def watch(guest, output):
         screen.reached("proxy-warning-ready", 210)
         screen.ui.panel()
-        screen.says("系统设置里的代理", "没有在运行", seconds=25)
+        screen.says("系统设置里", "代理", "没有在运行", seconds=25)
         screen.ui.shot("panel-proxy-warning")
         (output / "panel-verified").touch()
 
     return _run(guest, output, "OWN-TUN-30", link_fault=True, during=screen.evidence()(watch), timeout=290)
+
+
+def case_own_tun_31(guest, output):
+    """Panel 「恢复网络」 while connected with drop protection on, then reconnect (§153.1)."""
+    host = _host()
+    screen = Questions(guest, output, "OWN-TUN-31")
+
+    def watch(guest, output):
+        screen.reached("connected-ready", 200)
+        ui = screen.ui
+        ui.panel()
+        ui.shot("connected-panel")
+        ui.click_in("menu-panel", "恢复网络", bottom=True)
+        confirm = ui.expect("恢复网络 did not ask first", lambda rows: rows if len(rows) == 2 else None,
+                            read=lambda: ui.labels("恢复网络", ui.window("menu-panel")))
+        ui.shot("reset-confirm")
+        confirm = min(confirm, key=lambda row: row["y"])
+        ui.point(confirm["x"], confirm["y"])
+        host.await_condition(35, "恢复网络 did not ask for an administrator", guest.approve_helper_prompt)
+        (output / "password-approved").touch()
+
+        # Re-open the popover if the macOS password sheet dismissed it, and
+        # watch until the guest confirms restore-complete without flashing
+        # 「安装后台服务」 or reporting a false failure.
+        saw_install = False
+        saw_failure = False
+        deadline = time.monotonic() + 55
+        while time.monotonic() < deadline:
+            if ui.window("menu-panel") is None:
+                try:
+                    ui.panel()
+                except Exception:
+                    pass
+            rows = ui.panel_rows()
+            words = "".join(_normalize(row["text"]) for row in rows)
+            if "安装后台服务" in words or "后台服务未运行" in words:
+                saw_install = True
+                ui.shot("unexpected-install-banner")
+            if "没有完全恢复" in words or "恢复没有完成" in words:
+                saw_failure = True
+                ui.shot("unexpected-reset-failure")
+            if (output / "reset-observed").is_file() or (output / "exit-code").is_file():
+                ui.shot("after-reset-panel")
+                break
+            time.sleep(0.5)
+        _require(not saw_install, "Panel flashed 「安装后台服务」/「后台服务未运行」 during 恢复网络")
+        _require(not saw_failure, "Panel reported false failure during 恢复网络")
+        _require((output / "reset-observed").is_file(), "Guest did not observe restore-complete in time")
+        (output / "panel-verified").touch()
+
+    return _run(guest, output, "OWN-TUN-31", during=screen.evidence()(watch), timeout=290)

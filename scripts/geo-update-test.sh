@@ -4,10 +4,13 @@
 # no network beyond 127.0.0.1, nothing of the user's is read or written.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/test-jail.sh"
 WORK=$(mktemp -d)
 SERVER=""
-trap '[ -n "$SERVER" ] && { kill "$SERVER" 2>/dev/null; wait "$SERVER" 2>/dev/null || true; }; rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; [ -n "$SERVER" ] && { kill "$SERVER" 2>/dev/null; wait "$SERVER" 2>/dev/null || true; }; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 cd "$ROOT"
+export AC_TEST_SUITE="$WORK/geo-update"
 (cd core && cargo build --release --quiet)
 
 python3 -I - "$WORK/feed" <<'PY'
@@ -47,7 +50,7 @@ python3 -I -m http.server "$PORT" --bind 127.0.0.1 --directory "$WORK/feed" >/de
 SERVER=$!
 for _ in $(seq 50); do curl -fs "http://127.0.0.1:$PORT/api" >/dev/null && break; sleep 0.1; done
 
-sed "s/group\.com\.alwaysconnect\.app/com.example.$(basename "$WORK")/g" Sources/Shared/Models.swift > "$WORK/Models.swift"
+sed "s|group\.com\.alwaysconnect\.app|$WORK/settings|g" Sources/Shared/Models.swift > "$WORK/Models.swift"
 sed 's|"/opt/cisco/|"/nonexistent/geo-update-test/|g' Sources/App/CiscoProfiles.swift > "$WORK/CiscoProfiles.swift"
 SOURCES=("$WORK/Models.swift" "$WORK/CiscoProfiles.swift")
 for file in Sources/App/*.swift Sources/Shared/*.swift; do
@@ -56,7 +59,8 @@ for file in Sources/App/*.swift Sources/Shared/*.swift; do
         *) SOURCES+=("$file") ;;
     esac
 done
-swiftc -target "$(uname -m)-apple-macos15.0" -parse-as-library -module-name GeoUpdateTest "${SOURCES[@]}" \
+swiftc -D ALWAYSCONNECT_TEST_ENV -target "$(uname -m)-apple-macos15.0" -parse-as-library -module-name GeoUpdateTest ${SOURCES[@]+"${SOURCES[@]}"} \
     core/scripts/GeoUpdateTest.swift core/target/release/libalwaysconnect_core.a \
     -o "$WORK/GeoUpdateTest" > "$WORK/swift.log" 2>&1 || { cat "$WORK/swift.log"; exit 1; }
 ALWAYSCONNECT_GEO_DIR="$WORK/geo" ALWAYSCONNECT_GEO_FEED="http://127.0.0.1:$PORT" "$WORK/GeoUpdateTest" "$WORK/feed"
+DONE=1

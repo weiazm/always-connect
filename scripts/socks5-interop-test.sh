@@ -15,10 +15,15 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 USER_NAME=acproxytest
 PASSWORD="pw-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+DONE=0
 cleanup() {
+    local rc=$?
+    set +e
     [ -n "${PID:-}" ] && sudo kill "$PID" 2>/dev/null || true
     sudo userdel "$USER_NAME" 2>/dev/null || true
     rm -rf "$WORK"
+    [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1
+    exit "$rc"
 }
 trap cleanup EXIT
 id "$USER_NAME" >/dev/null 2>&1 || sudo useradd -M -s /usr/sbin/nologin "$USER_NAME"
@@ -47,3 +52,4 @@ if ! AC_SOCKS5_INTEROP=127.0.0.1:11080 AC_SOCKS5_INTEROP_AUTH="$USER_NAME:$PASSW
     echo "--- danted log"; tail -40 "$WORK/danted.log"; exit 1
 fi
 echo "PASS socks5 interop (Dante: username/password, CONNECT by address and name, UDP ASSOCIATE)"
+DONE=1

@@ -8,6 +8,7 @@
 # shared input copy as root. Root opens the JSONL destination as vmtest.
 
 require 'etc'
+require 'fileutils'
 require 'ipaddr'
 require 'json'
 require 'open3'
@@ -32,7 +33,10 @@ module VMFaults
   DNCTL = '/usr/sbin/dnctl'.freeze
   SYSCTL = '/usr/sbin/sysctl'.freeze
   SLOW_ANCHOR = 'com.apple/990.VMTestFault'.freeze
+  BLOCK_UDP_ANCHOR = 'com.apple/991.VMTestBlockUDP'.freeze
+  BLOCK_TCP_ANCHOR = 'com.apple/992.VMTestBlockTCP'.freeze
   ROUTER_DEAD_ANCHOR = 'com.apple/150.VMTestRouterDead'.freeze
+  UDP_BLOCK_ANCHOR = 'com.apple/150.VMTestBlockUDP'.freeze
   BLACKHOLE_NETS = %w[0.0.0.0/1 128.0.0.0/1].freeze
   FALLBACK_DEADLINE = '/Library/Application Support/AlwaysConnect/network-fallback/pending/deadline.json'.freeze
   HELPER_JOB = 'system/com.alwaysconnect.app.helper'.freeze
@@ -42,16 +46,20 @@ module VMFaults
   TUN_CRASH_HOLD = 34
   TUN_CRASH_INTERVAL = 0.05
   PHYSICAL_FAULTS = %w[link-down no-address blackhole slow dns-servers search-domain router-arp router-lost
-                       router-switch second-interface first-router-dead system-proxy observability-gateway].freeze
+                       router-switch second-interface first-router-dead system-proxy observability-gateway
+                       ipv6-only mtu-cap dhcp-renew-ip other-vpn system-pac internet-sharing block-udp block-tcp].freeze
   FAULTS = {
     'link-down' => :link_down, 'no-address' => :no_address,
     'blackhole' => :blackhole, 'slow' => :slow,
     'dns-servers' => :dns_servers, 'search-domain' => :search_domain,
-    'clock-jump' => :clock_jump, 'lo0-skip' => :lo0_skip,
+    'clock-jump' => :clock_jump, 'timezone' => :timezone, 'sleep-wake' => :sleep_wake, 'lo0-skip' => :lo0_skip,
     'tun-crash' => :tun_crash, 'tun-rebuild' => :tun_rebuild,
     'router-arp' => :router_arp, 'router-lost' => :router_lost, 'router-switch' => :router_switch,
     'second-interface' => :second_interface, 'first-router-dead' => :first_router_dead,
-    'system-proxy' => :system_proxy,
+    'system-proxy' => :system_proxy, 'system-pac' => :system_pac,
+    'ipv6-only' => :ipv6_only, 'mtu-cap' => :mtu_cap, 'dhcp-renew-ip' => :dhcp_renew_ip,
+    'other-vpn' => :other_vpn, 'internet-sharing' => :internet_sharing,
+    'block-udp' => :block_udp, 'block-tcp' => :block_tcp, 'disk-full' => :disk_full,
     'observability-swap' => :observability_swap,
     'observability-gateway' => :observability_gateway, 'recovery-residue' => :recovery_residue
   }.freeze
@@ -444,7 +452,8 @@ module VMFaults
       log = open_log(account)
       resource = case name
                  when 'link-down', 'no-address', 'blackhole', 'slow', 'lo0-skip', 'router-arp', 'router-lost', 'router-switch',
-                      'second-interface', 'observability-gateway' then 'network-path'
+                      'second-interface', 'observability-gateway', 'ipv6-only', 'dhcp-renew-ip', 'other-vpn',
+                      'internet-sharing' then 'network-path'
                  when 'dns-servers', 'search-domain' then 'resolver'
                  else name
                  end
@@ -622,12 +631,21 @@ module VMFaults
 
     def prepare
       case @name
-      when 'slow'
-        verify(@parameters.length == 2, 'slow requires delay milliseconds and packet loss')
-      when 'dns-servers', 'search-domain', 'clock-jump', 'first-router-dead', 'system-proxy'
+      when 'slow', 'block-tcp'
+        verify(@parameters.length == 2, "#{@name} requires two arguments")
+      when 'block-udp'
+        verify(@parameters.empty? || @parameters.length == 2, 'block-udp requires either 0 or 2 arguments')
+      when 'dns-servers', 'search-domain', 'clock-jump', 'first-router-dead', 'system-proxy',
+           'mtu-cap', 'system-pac', 'timezone'
         verify(@parameters.length == 1, "#{@name} requires one argument")
+      when 'disk-full'
+        verify(@parameters.length <= 1, 'disk-full accepts at most one size argument')
+      when 'sleep-wake'
+        verify(@parameters.length <= 3, 'sleep-wake accepts at most mode, cycles and step_seconds')
       when 'second-interface'
         verify(@parameters.length <= 3, 'second-interface accepts at most mode, dns and rank')
+      when 'dhcp-renew-ip'
+        verify(@parameters.length <= 1, 'dhcp-renew-ip accepts at most one host offset')
       else
         verify(@parameters.empty?, "#{@name} does not accept arguments")
       end
@@ -639,7 +657,7 @@ module VMFaults
       verify(interface_up?, 'The default guest interface is down')
       @address = interface_address
       verify(@address && IPAddr.new(@address).ipv4?, 'The default guest interface has no IPv4 address')
-      if %w[link-down no-address].include?(@name)
+      if %w[link-down no-address ipv6-only dhcp-renew-ip].include?(@name)
         packet = read(IPCONFIG, 'getpacket', @interface)
         verify(packet.match?(/\bdhcp_message_type\b/), 'The default guest interface must use DHCP')
       end
@@ -958,7 +976,7 @@ module VMFaults
     #   [mode=same|other-router, dns=<ipv4 or auto>, rank=primary|secondary]
     def second_interface
       mode = @parameters[0] || 'same'
-      verify(%w[same other-router].include?(mode), 'second-interface mode must be same or other-router')
+      verify(%w[same other-router hotspot].include?(mode), 'second-interface mode must be same, other-router or hotspot')
       custom_dns = @parameters[1]
       custom_dns = nil if custom_dns.nil? || custom_dns.empty? || custom_dns == 'auto'
       rank = @parameters[2] || 'primary'
@@ -976,16 +994,24 @@ module VMFaults
       verify(bridge, 'No unused bridge interface is available')
 
       recorded = read('/usr/sbin/arp', '-an')
-      if mode == 'other-router'
+      if mode == 'other-router' || mode == 'hotspot'
         target_router = IPAddr.new(subnet.to_range.last.to_i - 2, Socket::AF_INET).to_s
         verify(target_router != @gateway, 'The guest already uses the second router')
         capture('/sbin/ping', '-n', '-c', '1', '-W', '500', target_router, limit: 3)
         entry, = capture('/usr/sbin/arp', '-n', target_router, limit: 3)
         verify(entry.match?(/ at (?:[0-9a-f]{1,2}:){5}[0-9a-f]{1,2}\b/i), 'The second router did not answer ARP')
-        # Upper /25 of the /24 userspace network: includes 192.168.127.253
-        # (second router) and .254 (staged gateway) while excluding .1 (en0's router).
-        bridge_netmask = '255.255.255.128'
-        offset_range = 200..245
+        if mode == 'hotspot'
+          # Narrow /28 subnet like phone personal hotspots (e.g. 172.20.10.0/28):
+          # router (.253) also acts as the sole DNS server for the hotspot card.
+          bridge_netmask = '255.255.255.240'
+          offset_range = 242..250
+          custom_dns ||= target_router
+        else
+          # Upper /25 of the /24 userspace network: includes 192.168.127.253
+          # (second router) and .254 (staged gateway) while excluding .1 (en0's router).
+          bridge_netmask = '255.255.255.128'
+          offset_range = 200..245
+        end
       else
         target_router = @gateway
         bridge_netmask = netmask
@@ -1137,7 +1163,7 @@ module VMFaults
           route_if.call(target_router) == expected_router_if
         end
         if mode == 'other-router'
-          verify(route_if.call(@gateway) == @interface, 'The first router left the original interface')
+          VMFaults.poll(10, 'The first router left the original interface') { route_if.call(@gateway) == @interface }
         end
         if rank == 'primary' && !default_route.first&.start_with?('utun')
           VMFaults.poll(8, 'The direct default route did not move to the second interface') do
@@ -1457,9 +1483,22 @@ module VMFaults
       event('apply:pf-reference', status == 0 && token ? 'ok' : 'error', exit: status, token_observed: !token.nil?)
       verify(status == 0 && token, 'Could not acquire a PF enable reference')
       @observe = lambda do
-        count, delayed = ping(5, wait_ms: delay + 1000)
-        # The pipe counts in ticks and can let a packet go a moment early.
-        verify(count.positive? && delayed && delayed >= delay * 0.95, 'Average gateway RTT did not reach the configured delay')
+        sleep 0.2
+        count = 0
+        delayed = nil
+        2.times do |attempt|
+          count, delayed = ping(5, wait_ms: delay + 2000)
+          # The pipe counts in ticks and can let a packet go a moment early.
+          break if count.positive? && delayed && delayed >= delay * 0.95
+          sleep 0.5 if attempt == 0
+        end
+        unless count.positive? && delayed && delayed >= delay * 0.95
+          raise Error.new(
+            'inject-failed',
+            "Average gateway RTT did not reach the configured delay (replies=#{count}, avg_ms=#{delayed.inspect}, target_ms=#{delay})",
+            gateway_replies: count, baseline_rtt_ms: average, average_rtt_ms: delayed, delay_ms: delay, loss: loss
+          )
+        end
         { gateway_replies: count, baseline_rtt_ms: average, average_rtt_ms: delayed, delay_ms: delay, loss: loss }
       end
     end
@@ -1527,7 +1566,8 @@ module VMFaults
 
     def clock_jump
       offset = Integer(@parameters.fetch(0), 10)
-      verify(offset.between?(1, 7200), 'Clock jump must be between +1 and +7200 seconds')
+      verify(offset.between?(-7200, 7200) && offset != 0,
+             'Clock jump must be non-zero within -7200..+7200 seconds')
       using_ntp = -> { read('/usr/sbin/systemsetup', '-getusingnetworktime').strip == 'Network Time: On' }
       verify(using_ntp.call, 'Clock injection requires network time enabled at baseline')
       before_wall = Time.now.to_f
@@ -1557,6 +1597,452 @@ module VMFaults
         delta = clock_error.call
         verify((delta - offset).abs <= 3 && !using_ntp.call, 'Wall clock did not move by the configured offset')
         { jump_seconds: delta.round, network_time_enabled: false }
+      end
+    end
+
+    # Switch guest timezone to a whitelisted IANA zone and restore on rollback (TIME-02).
+    def timezone
+      target = @parameters.fetch(0)
+      allowed = %w[UTC America/New_York Asia/Tokyo Europe/London Pacific/Auckland]
+      verify(allowed.include?(target), "timezone must be one of #{allowed.join(', ')}")
+      zone_dir = '/var/db/timezone/zoneinfo'
+      target_path = File.join(zone_dir, target)
+      verify(File.file?(target_path), "Missing zoneinfo file #{target_path}")
+      read_tz = lambda do
+        link = File.readlink('/etc/localtime') rescue nil
+        if link && link.include?('/zoneinfo/')
+          link.sub(%r{\A.*/zoneinfo/}, '')
+        else
+          out = read('/usr/sbin/systemsetup', '-gettimezone').strip
+          out[/^Time Zone:\s*(\S+)/, 1]
+        end
+      end
+      original = read_tz.call
+      verify(original && !original.empty?, 'Could not read current guest timezone')
+      verify(original != target, "Guest timezone is already #{target}")
+      original_path = File.join(zone_dir, original)
+      verify(File.file?(original_path), "Missing original zoneinfo file #{original_path}")
+      arm
+      @checks << lambda do
+        VMFaults.poll(6, 'Guest timezone did not return to baseline') { read_tz.call == original }
+        { timezone_restored: original }
+      end
+      restore = lambda do
+        execute('undo:timezone-link', '/bin/ln', '-sfn', original_path, '/etc/localtime')
+        Open3.capture3('/usr/sbin/systemsetup', '-settimezone', original) rescue nil
+      end
+      change('set-timezone', restore, '/bin/ln', '-sfn', target_path, '/etc/localtime')
+      Open3.capture3('/usr/sbin/systemsetup', '-settimezone', target) rescue nil
+      @observe = lambda do
+        VMFaults.poll(5, 'Guest timezone did not change') { read_tz.call == target }
+        { previous_timezone: original, timezone: target }
+      end
+    end
+
+    # Guest-only IPv6-only network approximation (ENV-01): strip IPv4 from en0
+    # while attaching a documentation IPv6 address, static router neighbour,
+    # default IPv6 route and IPv6 DNS server. Restores DHCP IPv4 on rollback.
+    def ipv6_only
+      service = network_service
+      baseline_dns = configured_resolver_values(service, 'dnsservers')
+      v6_addr = '2001:db8:5::2'
+      v6_dns = '2001:db8:5::53'
+      v6_router = "fe80::1%#{@interface}"
+      arm
+      @checks << lambda do
+        restore_dhcp
+        execute('undo:ipconfig-waitall', IPCONFIG, 'waitall', limit: 30)
+        restored = physical_restored
+        v6_gone = !read(IFCONFIG, @interface).include?(v6_addr)
+        verify(v6_gone, 'Injected IPv6 address survived rollback')
+        restored.merge(ipv6_only_restored: true)
+      end
+      @undo << ['ipv6-route', -> { capture(ROUTE, '-n', 'delete', '-inet6', 'default', v6_router) }]
+      @undo << ['ipv6-ndp', -> { capture('/usr/sbin/ndp', '-d', v6_router) }]
+      @undo << ['ipv6-addr', -> { capture(IFCONFIG, @interface, 'inet6', v6_addr, '-alias') }]
+      @undo << ['dns-restore', -> { execute('undo:dns-restore', DNS, '-setdnsservers', service, *(baseline_dns.empty? ? ['Empty'] : baseline_dns)) }]
+      @undo << ['restore-dhcp', -> { restore_dhcp }]
+
+      execute('apply:ipv6-addr', IFCONFIG, @interface, 'inet6', v6_addr, 'prefixlen', '64', 'alias')
+      execute('apply:ipv6-ndp', '/usr/sbin/ndp', '-s', v6_router, '02:00:5e:00:53:01')
+      execute('apply:ipv6-route', ROUTE, '-n', 'add', '-inet6', 'default', v6_router)
+      execute('apply:ipv6-dns', DNS, '-setdnsservers', service, v6_dns)
+      execute('apply:drop-ipv4', IPCONFIG, 'set', @interface, 'NONE')
+      @observe = lambda do
+        VMFaults.poll(8, 'Guest still has an IPv4 address or lacks IPv6 setup') do
+          interface_address.nil? && read(IFCONFIG, @interface).include?(v6_addr)
+        end
+        { interface: @interface, ipv4_present: false, ipv6_address: v6_addr, ipv6_dns: v6_dns }
+      end
+    end
+
+    # Cap physical interface MTU in the guest to test small-MTU paths (ENV-02).
+    def mtu_cap
+      target_mtu = Integer(@parameters.fetch(0), 10)
+      verify(target_mtu.between?(1280, 1460), 'mtu-cap must be between 1280 and 1460')
+      read_mtu = -> { read(IFCONFIG, @interface)[/\bmtu (\d+)\b/, 1]&.to_i }
+      original_mtu = read_mtu.call
+      verify(original_mtu && original_mtu > target_mtu, "Guest MTU #{original_mtu.inspect} is not above #{target_mtu}")
+      arm
+      @checks << lambda do
+        VMFaults.poll(5, 'Physical MTU did not restore') { read_mtu.call == original_mtu }
+        { mtu_restored: original_mtu }
+      end
+      restore = -> { execute('undo:mtu', IFCONFIG, @interface, 'mtu', original_mtu.to_s) }
+      change('set-mtu', restore, IFCONFIG, @interface, 'mtu', target_mtu.to_s)
+      @observe = lambda do
+        verify(read_mtu.call == target_mtu, 'Physical MTU did not change to target value')
+        { interface: @interface, previous_mtu: original_mtu, mtu: target_mtu }
+      end
+    end
+
+    # Change the guest's local IPv4 address on the same network and router
+    # (simulating DHCP renewal to a new lease IP, ENV-03). Restores DHCP on rollback.
+    def dhcp_renew_ip
+      service = network_service
+      orig_dns = configured_resolver_values(service, 'dnsservers')
+      effective_dns = orig_dns.empty? ? [@gateway] : orig_dns
+      subnet = guest_subnet
+      offset = (@parameters.first || '10').to_i
+      verify(offset.between?(3, 200), "dhcp-renew-ip offset out of range: #{@parameters.first.inspect}")
+      new_ip = IPAddr.new(subnet.to_range.first.to_i + offset, Socket::AF_INET).to_s
+      verify(subnet.include?(IPAddr.new(new_ip)) && ![@address, @gateway].include?(new_ip),
+             'Cannot pick an alternate IPv4 in the guest subnet')
+      mask_hex = read(IFCONFIG, @interface)[/\binet #{Regexp.escape(@address)} netmask (0x[0-9a-f]+)\b/i, 1]
+      verify(mask_hex, 'Could not read netmask for dhcp-renew-ip')
+      netmask = IPAddr.new(Integer(mask_hex, 16), Socket::AF_INET).to_s
+      arm
+      @checks << lambda do
+        execute('undo:ipconfig-waitall', IPCONFIG, 'waitall', limit: 30)
+        restored = physical_restored
+        VMFaults.poll(12, "Original DHCP address #{@address} did not return") do
+          interface_address == @address
+        end
+        VMFaults.poll(8, 'Original resolver settings did not return after dhcp-renew-ip') do
+          configured_resolver_values(service, 'dnsservers') == orig_dns
+        end
+        restored.merge(original_address: @address, restored_address: interface_address)
+      end
+      @undo << ['restore-dns', lambda do
+        execute('undo:restore-dns', DNS, '-setdnsservers', service, *(orig_dns.empty? ? ['Empty'] : orig_dns))
+      end]
+      @undo << ['restore-dhcp', -> { execute('undo:setdhcp', DNS, '-setdhcp', service) }]
+      execute('apply:manual-ip', DNS, '-setmanual', service, new_ip, netmask, @gateway)
+      execute('apply:manual-dns', DNS, '-setdnsservers', service, *effective_dns)
+      @observe = lambda do
+        VMFaults.poll(12, "Interface #{@interface} did not adopt new IP #{new_ip}") do
+          interface_address == new_ip && physical_route == [@interface, @gateway]
+        end
+        { interface: @interface, service: service, previous_address: @address, new_address: new_ip, router: @gateway }
+      end
+    end
+
+    # Open a real secondary utun in the guest and register it in configd as a
+    # competing VPN taking over default routing and DNS while keeping the local
+    # guest subnet reachable for SSH and the staged gateway (ENV-05).
+    def other_vpn
+      scutil = '/usr/sbin/scutil'
+      service_id = 'alwaysconnect-vm-other-vpn'
+      ipv4_key = "State:/Network/Service/#{service_id}/IPv4"
+      dns_key = "State:/Network/Service/#{service_id}/DNS"
+      global_setup_key = 'Setup:/Network/Global/IPv4'
+      old_order = capture(scutil, input: "show #{global_setup_key}\n").first
+                  .scan(/^\s*\d+\s*:\s*(\S+)\s*$/).flatten
+      verify(old_order.any?, 'Could not read Setup:/Network/Global/IPv4 ServiceOrder')
+      arm
+      utun = open_utun
+      local_ip = '198.18.250.2'
+      peer_ip = '198.18.250.1'
+
+      @checks << lambda do
+        remaining = capture(scutil, input: "show #{ipv4_key}\n").first
+        verify(remaining.include?('No such key'), 'Competing VPN dynamic store key survived rollback')
+        { other_vpn_removed: true, interface: utun }
+      end
+
+      @undo << ['restore-order', lambda do
+        lines = ["open\n", "get #{global_setup_key}\n", "d.add ServiceOrder * #{old_order.join(' ')}\n",
+                 "set #{global_setup_key}\n", "close\n"]
+        execute('undo:service-order', scutil, input: lines.join)
+      end]
+      @undo << ['remove-scutil', -> { execute('undo:other-vpn-scutil', scutil, input: "open\nremove #{ipv4_key}\nremove #{dns_key}\nclose\n") }]
+      @undo << ['del-cover-routes', lambda do
+        capture(ROUTE, '-n', 'delete', '-net', '0.0.0.0/1', '-interface', utun)
+        capture(ROUTE, '-n', 'delete', '-net', '128.0.0.0/1', '-interface', utun)
+      end]
+
+      execute('apply:utun-up', IFCONFIG, utun, 'inet', local_ip, peer_ip, 'up')
+      execute('apply:utun-cover-0', ROUTE, '-n', 'add', '-net', '0.0.0.0/1', '-interface', utun)
+      execute('apply:utun-cover-128', ROUTE, '-n', 'add', '-net', '128.0.0.0/1', '-interface', utun)
+      scutil_in = <<~SCUTIL
+        open
+        d.init
+        d.add Addresses * #{local_ip}
+        d.add DestAddresses * #{peer_ip}
+        d.add InterfaceName #{utun}
+        d.add Router #{peer_ip}
+        d.add OverridePrimary # 1
+        set #{ipv4_key}
+        d.init
+        d.add ServerAddresses * #{peer_ip}
+        d.add SupplementalMatchDomains * ""
+        set #{dns_key}
+        get #{global_setup_key}
+        d.add ServiceOrder * #{([service_id] + old_order).join(' ')}
+        set #{global_setup_key}
+        close
+      SCUTIL
+      execute('apply:other-vpn-scutil', scutil, input: scutil_in)
+      @observe = lambda do
+        VMFaults.poll(6, "Competing VPN #{utun} did not become primary or take default route") do
+          global = capture(scutil, input: "show State:/Network/Global/IPv4\n").first
+          global.include?("PrimaryInterface : #{utun}") || default_route.first == utun
+        end
+        { interface: utun, local_ip: local_ip, peer_ip: peer_ip, service_id: service_id }
+      end
+    end
+
+    # Configure macOS PAC auto-proxy URL on the guest's Ethernet service (ENV-06).
+    def system_pac
+      port = Integer(@parameters.fetch(0), 10)
+      verify(port.between?(1024, 65_535), 'system-pac requires a port between 1024 and 65535')
+      service = network_service
+      url = "http://127.0.0.1:#{port}/proxy.pac"
+      read_pac = -> { read(DNS, '-getautoproxyurl', service) }
+      verify(read_pac.call[/^Enabled:\s*(\S+)/, 1] != 'Yes', 'Auto proxy URL must start disabled before injection')
+      arm
+      @checks << lambda do
+        VMFaults.poll(8, 'Auto proxy URL did not return to disabled') do
+          read_pac.call[/^Enabled:\s*(\S+)/, 1] != 'Yes'
+        end
+        { system_pac_restored: true }
+      end
+      off_pac = lambda do
+        execute('undo:pac-off', DNS, '-setautoproxystate', service, 'off')
+        capture(DNS, '-setautoproxyurl', service, '')
+      end
+      change('set-pac-url', off_pac, DNS, '-setautoproxyurl', service, url)
+      execute('apply:pac-on', DNS, '-setautoproxystate', service, 'on')
+      @observe = lambda do
+        VMFaults.poll(5, 'PAC proxy did not appear in scutil --proxy') do
+          text = read('/usr/sbin/scutil', '--proxy')
+          text.include?('ProxyAutoConfigEnable : 1') && text.include?(url)
+        end
+        { service: service, url: url, port: port, enabled: true }
+      end
+    end
+
+    # Simulate macOS Internet Sharing inside the guest only: routerless bridge100
+    # with private subnet 192.168.2.1/24 and guest net.inet.ip.forwarding=1 (ENV-07).
+    def internet_sharing
+      bridge = 'bridge100'
+      verify(!VMFaults.interfaces.include?(bridge), 'Guest already has bridge100')
+      orig_fwd = read(SYSCTL, '-n', 'net.inet.ip.forwarding').strip
+      arm
+      @checks << lambda do
+        verify(!VMFaults.interfaces.include?(bridge), 'Guest bridge100 survived rollback')
+        verify(read(SYSCTL, '-n', 'net.inet.ip.forwarding').strip == orig_fwd, 'Guest ip.forwarding did not restore')
+        { internet_sharing_restored: true }
+      end
+      @undo << ['restore-forwarding', -> { execute('undo:ip-forwarding', SYSCTL, '-w', "net.inet.ip.forwarding=#{orig_fwd}") }]
+      @undo << ['destroy-bridge100', -> { execute('undo:destroy-bridge100', IFCONFIG, bridge, 'destroy') }]
+      execute('apply:create-bridge100', IFCONFIG, bridge, 'create')
+      execute('apply:addr-bridge100', IFCONFIG, bridge, 'inet', '192.168.2.1', 'netmask', '255.255.255.0', 'up')
+      execute('apply:ip-forwarding', SYSCTL, '-w', 'net.inet.ip.forwarding=1')
+      @observe = lambda do
+        verify(VMFaults.interfaces.include?(bridge) &&
+               read(SYSCTL, '-n', 'net.inet.ip.forwarding').strip == '1',
+               'Guest internet-sharing fixture did not come up')
+        { interface: bridge, address: '192.168.2.1/24', forwarding: '1' }
+      end
+    end
+
+    # Drop all outbound UDP on the physical interface except DHCP (67/68),
+    # keeping TCP and SSH working to test UDP-blocked networks (ENV-08).
+    def block_udp
+      return block_transport('udp', BLOCK_UDP_ANCHOR) if @parameters.any?
+
+      rules = -> { read(PF, '-a', UDP_BLOCK_ANCHOR, '-sr').strip }
+      verify(rules.call.empty?, 'The block-udp test anchor is already loaded')
+      pf_text = <<~PF
+        pass out quick on #{@interface} inet proto udp from any port 68 to any port 67
+        block drop out quick on #{@interface} proto udp all
+      PF
+      read(PF, '-n', '-a', UDP_BLOCK_ANCHOR, '-f', '-', input: pf_text)
+      arm
+      token = nil
+      @undo << ['pf-reference', -> { execute('undo:pf-reference', PF, '-X', token) if token }]
+      clear = -> { execute('undo:block-udp', PF, '-a', UDP_BLOCK_ANCHOR, '-f', '-', input: '') }
+      change('block-udp', clear, PF, '-a', UDP_BLOCK_ANCHOR, '-f', '-', input: pf_text)
+      out, err, status = capture(PF, '-E')
+      token = [out, err].join("\n")[/^\s*Token\s*:\s*(\d+)\s*$/i, 1]
+      verify(status.zero? && token, 'Could not acquire a PF reference for block-udp')
+      @checks << lambda do
+        verify(rules.call.empty?, 'block-udp rule survived rollback')
+        { block_udp_restored: true }
+      end
+      @observe = lambda do
+        loaded = rules.call
+        verify(loaded.include?("block drop out quick on #{@interface} proto udp all"),
+               'block-udp rule was not loaded')
+        { blocked_interface: @interface, udp_blocked: true }
+      end
+    end
+
+    # Guest-side sleep/wake probe and multi-cycle dark-wake clock advance.
+    # Host-level VM freeze (SIGSTOP/SIGCONT) is driven via sleep_fixture.py.
+    def sleep_wake
+      mode = @parameters[0] || 'probe-pmset'
+      verify(%w[probe-pmset dark-wake].include?(mode), 'sleep-wake mode must be probe-pmset or dark-wake')
+      if mode == 'probe-pmset'
+        arm
+        before = Time.now.to_f
+        out, err, code = capture('/usr/bin/pmset', 'sleepnow', limit: 6)
+        elapsed = (Time.now.to_f - before).round(3)
+        supported = code.zero? && elapsed >= 1.5
+        @observe = lambda do
+          {
+            mode: 'probe-pmset',
+            pmset_exit: code,
+            elapsed_seconds: elapsed,
+            pmset_supported: supported,
+            detail: [out, err].join(' ').strip[0, 160]
+          }
+        end
+        return
+      end
+
+      cycles = Integer(@parameters[1] || '3', 10)
+      step_seconds = Integer(@parameters[2] || '15', 10)
+      verify(cycles.between?(1, 15) && step_seconds.between?(1, 300),
+             'dark-wake requires 1..15 cycles and 1..300 second steps')
+      using_ntp = -> { read('/usr/sbin/systemsetup', '-getusingnetworktime').strip == 'Network Time: On' }
+      verify(using_ntp.call, 'dark-wake requires network time enabled at baseline')
+      before_wall = Time.now.to_f
+      before_mono = VMFaults.now
+      expected_wall = -> { before_wall + VMFaults.now - before_mono }
+      clock_error = -> { Time.now.to_f - expected_wall.call }
+      set_date = ->(stage, value) { execute(stage, '/bin/date', '-u', Time.at(value).utc.strftime('%m%d%H%M%Y.%S')) }
+      arm
+      @checks << lambda do
+        begin
+          capture_step('undo:time-sync', '/usr/bin/sntp', '-sS', 'time.apple.com', limit: 8)
+        rescue Error => error
+          log_failure('undo:time-sync', error)
+        end
+        verify(using_ntp.call && clock_error.call.abs <= 5, 'The guest clock did not return after dark-wake')
+        { clock_error_seconds: clock_error.call.round, network_time_enabled: true }
+      end
+      @undo << ['network-time', -> { execute('undo:network-time', '/usr/sbin/systemsetup', '-setusingnetworktime', 'on') }]
+      execute('apply:disable-network-time', '/usr/sbin/systemsetup', '-setusingnetworktime', 'off')
+      @undo << ['wall-clock', -> { set_date.call('undo:wall-clock', expected_wall.call) }]
+      cumulative = 0
+      cycles.times do |idx|
+        cumulative += step_seconds
+        set_date.call("apply:dark-wake-#{idx + 1}", expected_wall.call + cumulative)
+        sleep 0.35 if idx + 1 < cycles
+      end
+      @observe = lambda do
+        delta = clock_error.call
+        verify((delta - cumulative).abs <= 4, 'Dark-wake clock did not advance as configured')
+        { mode: 'dark-wake', cycles: cycles, step_seconds: step_seconds, jump_seconds: delta.round }
+      end
+    end
+
+    def block_tcp
+      block_transport('tcp', BLOCK_TCP_ANCHOR)
+    end
+
+    def block_transport(proto, anchor)
+      target = @parameters.fetch(0)
+      port = Integer(@parameters.fetch(1), 10)
+      parsed = IPAddr.new(target)
+      verify(port.between?(1, 65_535), "block-#{proto} requires port 1..65535")
+      allowed_nets = [guest_subnet] + %w[192.0.2.0/24 198.51.100.0/24 203.0.113.0/24 198.18.0.0/15].map { |n| IPAddr.new(n) }
+      verify(target == parsed.to_s && parsed.ipv4? && allowed_nets.any? { |net| net.include?(parsed) } &&
+             ![@address, @gateway].include?(target),
+             "block-#{proto} requires an isolated fixture/subnet IPv4 target")
+      rules = -> { read(PF, '-a', anchor, '-sr').strip }
+      verify(rules.call.empty?, "The block-#{proto} test anchor is already loaded")
+      rule = "block drop out quick on #{@interface} inet proto #{proto} from any to #{target} port #{port}\n"
+      read(PF, '-n', '-a', anchor, '-f', '-', input: rule)
+      arm
+      token = nil
+      @undo << ['pf-reference', -> { execute('undo:pf-reference', PF, '-X', token) if token }]
+      clear = -> { execute("undo:block-#{proto}", PF, '-a', anchor, '-f', '-', input: '') }
+      change("block-#{proto}", clear, PF, '-a', anchor, '-f', '-', input: rule)
+      out, err, status = capture(PF, '-E')
+      token = [out, err].join("\n")[/^\s*Token\s*:\s*(\d+)\s*$/i, 1]
+      verify(status.zero? && token, "Could not acquire a PF reference for block-#{proto}")
+      @checks << lambda do
+        verify(rules.call.empty?, "block-#{proto} rule survived rollback")
+        { restored: true, proto: proto }
+      end
+      @observe = lambda do
+        loaded = rules.call
+        verify(loaded.include?("proto #{proto}") && loaded.include?(target),
+               "block-#{proto} rule was not loaded")
+        { proto: proto, interface: @interface, target: target, port: port }
+      end
+    end
+
+    # Mount a small 8 MiB APFS disk image and fill it to ENOSPC for SYS-02.
+    def disk_full
+      size_mb = Integer(@parameters[0] || '8', 10)
+      verify(size_mb.between?(4, 32), 'disk-full image size must be between 4 and 32 MiB')
+      account = VMFaults.guest_account
+      base = Dir.mktmpdir('ac-diskfull-', '/private/tmp')
+      dmg = File.join(base, 'small.dmg')
+      mnt = File.join(base, 'mnt')
+      Dir.mkdir(mnt, 0o700)
+      File.chmod(0o755, base)
+      volname = "ACFull#{SecureRandom.hex(3)}"
+      arm
+      @undo << ['cleanup-disk-full-dir', lambda do
+        if File.directory?(mnt)
+          capture_step('undo:detach-disk-full', '/usr/bin/hdiutil', 'detach', '-force', mnt, limit: 15)
+        end
+        FileUtils.rm_rf(base)
+      end]
+      execute('apply:create-disk-image', '/usr/bin/hdiutil', 'create', '-size', "#{size_mb}m",
+              '-fs', 'APFS', '-volname', volname, '-ov', dmg, limit: 25)
+      execute('apply:attach-disk-image', '/usr/bin/hdiutil', 'attach', '-nobrowse',
+              '-mountpoint', mnt, dmg, limit: 20)
+      File.chown(account.uid, account.gid, mnt)
+      File.chmod(0o700, mnt)
+      filler = File.join(mnt, 'filler.bin')
+      written = 0
+      enospc = false
+      chunk = "\0" * 65_536
+      File.open(filler, 'wb') do |file|
+        begin
+          while written < (size_mb + 4) * 1024 * 1024
+            file.write(chunk)
+            written += chunk.bytesize
+          end
+        rescue Errno::ENOSPC
+          enospc = true
+        end
+        file.flush rescue Errno::ENOSPC
+      end
+      unless enospc
+        small_chunk = "\0" * 512
+        begin
+          File.open(File.join(mnt, 'filler-tail.bin'), 'wb') do |file|
+            2048.times { file.write(small_chunk) }
+          end
+        rescue Errno::ENOSPC
+          enospc = true
+        end
+      end
+      File.chown(account.uid, account.gid, filler) if File.exist?(filler)
+      verify(enospc, 'Could not fill the temporary APFS image to ENOSPC')
+      @checks << lambda do
+        verify(!File.exist?(base), 'disk-full temporary directory survived rollback')
+        { disk_full_cleaned: true }
+      end
+      @observe = lambda do
+        { mount_point: mnt, size_mb: size_mb, written_bytes: written, enospc_verified: true }
       end
     end
 
@@ -1697,6 +2183,15 @@ def vm_fault_run(scratch, expected: 0, seconds: 125, offline: 30)
     ensure
       input.close unless input.closed?
       stderr.join
+      # Wait briefly for launchd to finish disarming the network-fallback job
+      # after `alwaysconnect run` exits so reuse_gate does not race its teardown.
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+      while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        _, _, st = Open3.capture3('/bin/launchctl', 'print', 'system/com.alwaysconnect.app.network-fallback')
+        break unless st.success?
+
+        sleep 0.15
+      end
     end
   end
 end
@@ -1737,49 +2232,27 @@ def vm_fault_failed_action(*args, limit: 20)
   { exit: code, error: error.fetch('code'), reason: reason }
 end
 
-def case_upd_02(scratch)
-  observed = nil
-  run = vm_fault_run(scratch) do |finish|
-    pid = vm_fault_app_pid
-    _, _, baseline = VMFaults.capture(CLI, '--json', 'app', 'update', 'check', limit: 35)
-    unless baseline == 0
-      raise VMFaults::Error.new('blocked', 'The guest App update feed was unavailable before blackhole injection')
-    end
-    observed = VMFaults.with_fault('blackhole', seconds: 60) do |fault|
-      rejection = vm_fault_failed_action('app', 'update', 'check', limit: 35)
-      check(rejection.fetch(:reason).include?('请检查网络') && vm_fault_app_pid == pid,
-            'App update check did not report its network failure or the App exited')
-      { fault: fault.applied, baseline_update_exit: baseline, update: rejection,
-        app_pid_unchanged: true, rollback: fault.restore }
-    end
-    finish.call
-  end
-  observed.merge(run: run)
-end
-
-def case_fb_07(scratch)
-  observed = nil
-  run = vm_fault_run(scratch, seconds: 108, offline: 42) do |finish|
-    baseline = VMFaults.inspect_guest('fallback')
-    remaining = baseline.fetch('deadline') - Time.now.to_i if baseline.fetch('deadline').is_a?(Integer)
-    check(remaining && remaining.between?(120, 150), 'Expected the new 150-second fallback registration')
-    _, _, apple = VMFaults.capture('/usr/bin/curl', '--disable', '--noproxy', '*', '--silent',
-                                  '--max-time', '6', '--output', File::NULL, 'https://www.apple.com/')
-    check(apple == 0, 'The registered fallback HTTPS probe does not have an online guest baseline')
-    observed = VMFaults.with_fault('clock-jump', seconds: 75, parameters: [7200]) do |fault|
-      expiry = wait_until(45, 'The clock jump did not trigger one online-only fallback expiry') do
-        state = VMFaults.inspect_guest('fallback')
-        check(state.fetch('offline') == 0, 'Fallback tried to recover the guest network while it was online')
-        state if state.fetch('deadline').nil? && state.fetch('online') == 1
-      end
-      { fault: fault.applied, lease_remaining_before_jump_sec: remaining, cleared: expiry.fetch('deadline').nil?,
-        reachable_expiry_events: expiry.fetch('online'), recovery_events: expiry.fetch('offline'), rollback: fault.restore }
-    end
-    finish.call
-  end
-  observed.merge(run: run)
-end
-
 if $PROGRAM_NAME == __FILE__
   exit VMFaults.worker_main(ARGV)
+end
+
+# Request a host-side SIGSTOP/SIGCONT VM pause via the shared case directory.
+# Shared by SLP-03, ROUTE-03 and Batch-D TIME-05.
+def vm_request_host_pause(case_dir, seconds:, cycles: 1, awake_between: 1.0, timeout: 180)
+  stem = "host-pause-#{SecureRandom.hex(6)}"
+  req = File.join(case_dir, "#{stem}.req")
+  tmp = File.join(case_dir, ".#{stem}.tmp")
+  reply = File.join(case_dir, "#{stem}.reply")
+  payload = JSON.generate(seconds: seconds, cycles: cycles, awake_between: awake_between)
+  File.write(tmp, payload)
+  File.rename(tmp, req)
+  wait_until(timeout, 'Host did not complete the requested VM pause') { File.file?(reply) }
+  data = JSON.parse(File.read(reply))
+  unless data['status'] == 'ok'
+    raise VMFaults::Error.new('inject-failed', "Host VM pause failed: #{data['detail']}")
+  end
+  data.fetch('observed')
+ensure
+  File.unlink(req) if req && File.exist?(req)
+  File.unlink(reply) if reply && File.exist?(reply)
 end

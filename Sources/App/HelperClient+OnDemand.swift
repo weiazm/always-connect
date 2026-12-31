@@ -29,6 +29,7 @@ extension HelperClient {
         setupOnDemandDisconnection()
         setupReachability()
         onDemand.disconnect = { [weak self] in
+            // Still asked for: a service that is gone cannot end the session itself.
             self?.awaitingRestartRecovery = false
             self?.sessions.invalidate(.onDemandStop)
             self?.onDemandDisconnect.begin()
@@ -45,7 +46,7 @@ extension HelperClient {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
         onDemand.refreshService = { [weak self] in
-            self?.awaitingRestartRecovery = false
+            self?.endRestartRecovery()
             self?.markHelperReachable()
             self?.onDemandDisconnect.recover()
             self?.refreshStatus()
@@ -78,7 +79,11 @@ extension HelperClient {
         onDemandDisconnect.verifyIdle = { [weak self] done in self?.verifyOnDemandIdle(done) }
         onDemandDisconnect.needsAttention = { [weak self] in self?.helperUnresponsive = true }
         onDemandDisconnect.restartRecovery = { [weak self] active in
-            self?.scheduleRestartRecovery(wasActive: active)
+            guard let self else { return }
+            // Every request to a service that is gone ends its connection once
+            // more: the tries already counting go on, not from the start (§175.8).
+            if self.restartRecoveryPending { self.awaitingRestartRecovery = self.awaitingRestartRecovery || active; return }
+            self.scheduleRestartRecovery(wasActive: active)
         }
         onDemandDisconnect.settled = { [weak self] in
             self?.helperUnresponsive = false

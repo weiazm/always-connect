@@ -90,11 +90,13 @@ pub const MAX_COMPANY_RULES: usize = 512;
 
 /// An old suffix can be a single label. Keep its suffix meaning explicitly.
 pub(crate) fn legacy_company_rule(value: &str) -> Option<String> {
-    let name = value.trim().trim_matches('.');
+    let normalized = crate::idn::normalize_dots(value.trim());
+    let name = normalized.trim_matches('.');
     if !crate::egress_control::valid_host(name) || name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
     }
-    Some(if name.contains('.') { name.to_ascii_lowercase() } else { format!("domain:{}", name.to_ascii_lowercase()) })
+    let lower = name.to_lowercase();
+    Some(if lower.contains('.') { lower } else { format!("domain:{lower}") })
 }
 
 pub(crate) fn company_rule(raw: &str) -> Option<String> {
@@ -104,8 +106,10 @@ pub(crate) fn company_rule(raw: &str) -> Option<String> {
         Some(("regexp", _)) => Some(rule.to_owned()),
         Some(("keyword" | "geosite", _)) => Some(rule.to_ascii_lowercase()),
         Some(("domain", name)) => legacy_company_rule(name),
-        Some(("full", name)) if name.trim_end_matches('.').parse::<IpAddr>().is_err() =>
-            Some(format!("full:{}", name.trim_end_matches('.').to_ascii_lowercase())),
+        Some(("full", name)) if name.trim_end_matches('.').parse::<IpAddr>().is_err() => {
+            let normalized = crate::idn::normalize_dots(name);
+            Some(format!("full:{}", normalized.trim_end_matches('.').to_lowercase()))
+        }
         None if !rule.contains('/') => legacy_company_rule(rule),
         _ => None,
     }
@@ -423,10 +427,21 @@ impl HttpsState {
 
 /// Idle connections belong to one forwarder and one bound tunnel epoch.
 /// A query owns its socket until the complete response has been read.
-#[derive(Default)]
 pub(crate) struct HttpsPool {
-    state: Mutex<HttpsState>,
+    state: crate::lock_order::OrderedMutex<HttpsState>,
     has_idle: AtomicBool,
+}
+
+impl Default for HttpsPool {
+    fn default() -> Self {
+        Self {
+            state: crate::lock_order::OrderedMutex::new(
+                crate::lock_order::LockRank::DnsForwarderTunnelHttps,
+                HttpsState::default(),
+            ),
+            has_idle: AtomicBool::new(false),
+        }
+    }
 }
 
 impl HttpsPool {

@@ -11,6 +11,7 @@
 //   RelayHarness relay ... <client.pem> <renewal.p12>
 //       The same, but the first identity counts as expired and the
 //       renewal (same passphrase) is the newest valid one (§45).
+import Darwin
 import Foundation
 import Security
 
@@ -22,10 +23,12 @@ struct RelayHarness {
         let args = CommandLine.arguments
         if args.count == 2, args[1] == "framing" {
             framing()
+        } else if args.count == 6, args[1] == "port-lifecycle" {
+            portLifecycle(Array(args.dropFirst(2)))
         } else if (8...10).contains(args.count), args[1] == "relay" {
             relay(Array(args.dropFirst(2)))
         } else {
-            fputs("usage: RelayHarness framing | relay <p12> <pass> <ca.der> <listen> <upstream> <client.pem> [<renewal.p12> [removed]]\n", stderr)
+            fputs("usage: RelayHarness framing | port-lifecycle <p12> <pass> <ca.der> <client.pem> | relay <p12> <pass> <ca.der> <listen> <upstream> <client.pem> [<renewal.p12> [removed]]\n", stderr)
             exit(2)
         }
     }
@@ -113,6 +116,20 @@ struct RelayHarness {
         check("manual choice always overrides last successful issuer+subject",
               CertificateRelay.decideLoginIdentity(choice: "wifi-newer", valid: [wifiNewer, vpnOld],
                                                    all: [wifiNewer, vpnOld], preferred: lastSuccess, now: now) == .use("wifi-newer"))
+        // TIME-04 notice guard: clearing expired notice never wipes password/approval errors.
+        var activeExpired: String? = nil
+        let pwdDenied = "账号或密码被拒绝"
+        check("password rejection survives nil expired-cert clear",
+              CertificateRelay.applyClientCertificateExpiredNotice(currentLastError: pwdDenied, activeNotice: &activeExpired, incoming: nil) == pwdDenied)
+        let expiredNotice = "公司登录证书已于 2026-12-01 过期，钥匙串里还没有新证书，请联系管理员更新后再连接"
+        let shown = CertificateRelay.applyClientCertificateExpiredNotice(currentLastError: nil, activeNotice: &activeExpired, incoming: expiredNotice)
+        check("expired-cert notice sets lastError", shown == expiredNotice && activeExpired == expiredNotice)
+        check("expired-cert clear does not wipe newer password rejection",
+              CertificateRelay.applyClientCertificateExpiredNotice(currentLastError: pwdDenied, activeNotice: &activeExpired, incoming: nil) == pwdDenied)
+        _ = CertificateRelay.applyClientCertificateExpiredNotice(currentLastError: nil, activeNotice: &activeExpired, incoming: expiredNotice)
+        check("expired-cert clear removes active expired-cert notice after renewal",
+              CertificateRelay.applyClientCertificateExpiredNotice(currentLastError: expiredNotice, activeNotice: &activeExpired, incoming: nil) == nil
+                && activeExpired == nil)
         print("framing FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }
@@ -139,9 +156,23 @@ struct RelayHarness {
         var renewal: (() -> CertificateRelay.ClientIdentity?)?
         let removedMode = a.count >= 8 && a[7] == "removed"
         let mode = a.count >= 8 ? a[7] : ""
+        let expiredNoRenewalMode = mode == "expired-no-renewal"
+        let expiredThenRenewedMode = mode == "expired-then-renewed"
         let keyModes = ["key-prompt", "slow-no-prompt", "dead-after-cert", "prompt-dismissed-dead", "path-events"]
         let isKeyMode = keyModes.contains(mode)
-        if a.count >= 7 && !isKeyMode {
+        if expiredNoRenewalMode {
+            renewal = { nil }
+        } else if expiredThenRenewedMode {
+            guard a.count >= 7, let data = FileManager.default.contents(atPath: a[6]), let fresh = identity(data)
+            else { fputs("renewal import failed\n", stderr); exit(2) }
+            let flagPath = a[6] + ".renew-now"
+            renewal = {
+                guard FileManager.default.fileExists(atPath: flagPath) else { return nil }
+                return CertificateRelay.ClientIdentity(identity: fresh, name: "renewal",
+                                                       expires: Date(timeIntervalSinceNow: 86_400), issued: Date(),
+                                                       selfSigned: false, digest: "renewal")
+            }
+        } else if a.count >= 7 && !isKeyMode {
             guard let data = FileManager.default.contents(atPath: a[6]), let fresh = identity(data)
             else { fputs("renewal import failed\n", stderr); exit(2) }
             renewal = {
@@ -151,7 +182,7 @@ struct RelayHarness {
             }
         }
         let relay = CertificateRelay(host: "localhost", port: listen, identity: first,
-                                     expires: renewal == nil || removedMode ? Date(timeIntervalSinceNow: 86_400) : Date(timeIntervalSinceNow: -60),
+                                     expires: (renewal == nil || removedMode) && !expiredNoRenewalMode && !expiredThenRenewedMode ? Date(timeIntervalSinceNow: 86_400) : Date(timeIntervalSinceNow: -60),
                                      digest: "initial-digest",
                                      renewal: renewal,
                                      isPresent: removedMode ? { $0 != "initial-digest" } : { _ in true },
@@ -166,6 +197,14 @@ struct RelayHarness {
             relay.keyPromptWatchInterval = 0.2
             relay.challengeDelay = 1.6
             relay.isKeyPromptVisible = { true }
+        case "ask-again":
+            // §175.7: SIGUSR2 asks whether the address is still silent.
+            relay.gatewaySilentTimeout = 0.6
+            signal(SIGUSR2, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+            source.setEventHandler { print("ASKED"); fflush(stdout); relay.repeatUnreachable() }
+            source.resume()
+            retainedSignalSources.append(source)
         case "slow-no-prompt":
             // Slow gateway (0.6 s after CertificateRequest), no SecurityAgent dialog:
             // must complete without showing the key-permission notice.
@@ -241,6 +280,10 @@ struct RelayHarness {
             print("GATEWAY_TRUST \(trusted ? "accepted" : "rejected")")
             fflush(stdout)
         }
+        relay.onClientCertificateExpired = { message in
+            print("CLIENT_CERT_EXPIRED \(message ?? "cleared")")
+            fflush(stdout)
+        }
         relay.onGatewayUnreachable = { ip in
             print("GATEWAY_UNREACHABLE \(ip)")
             fflush(stdout)
@@ -261,5 +304,163 @@ struct RelayHarness {
             fflush(stdout)
         }
         dispatchMain()
+    }
+
+    private static func bindLoopbackSocket(port: UInt16 = 0) -> (fd: Int32, port: UInt16)? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = port.bigEndian
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(fd, 5) == 0 else { close(fd); return nil }
+        var actual = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &actual) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard named == 0 else { close(fd); return nil }
+        return (fd, UInt16(bigEndian: actual.sin_port))
+    }
+
+    /// §160 (fix-relay-once): verifies real CertificateRelay stop->immediate start
+    /// (20x back-to-back on the same port), transient EADDRINUSE retry, permanent
+    /// external port-in-use error, and stop() during retry wait.
+    static func portLifecycle(_ a: [String]) {
+        guard let p12 = FileManager.default.contents(atPath: a[0]),
+              let caData = FileManager.default.contents(atPath: a[2]),
+              let ca = SecCertificateCreateWithData(nil, caData as CFData),
+              let pem = try? String(contentsOfFile: a[3], encoding: .utf8),
+              let der = Data(base64Encoded: pem.components(separatedBy: "\n")
+                .filter { !$0.hasPrefix("-----") }.joined())
+        else { fputs("bad arguments\n", stderr); exit(2) }
+        var items: CFArray?
+        let options = [kSecImportExportPassphrase as String: a[1],
+                       kSecImportToMemoryOnly as String: true] as CFDictionary
+        guard SecPKCS12Import(p12 as CFData, options, &items) == errSecSuccess,
+              let value = (items as? [[String: Any]])?.first?[kSecImportItemIdentity as String]
+        else { fputs("identity import failed\n", stderr); exit(2) }
+        let identity = value as! SecIdentity
+
+        var fails = 0
+        func check(_ name: String, _ ok: Bool) {
+            print("\(ok ? "PASS" : "FAIL") \(name)")
+            fflush(stdout)
+            if !ok { fails += 1 }
+        }
+
+        // Pick a free loopback port by binding port 0 and closing immediately.
+        guard let probe = bindLoopbackSocket(port: 0) else {
+            fputs("failed to reserve ephemeral test port\n", stderr); exit(2)
+        }
+        let port = probe.port
+        close(probe.fd)
+
+        func makePreparedRelay(port: UInt16) -> CertificateRelay {
+            let r = CertificateRelay(host: "localhost", port: port, identity: identity,
+                                     expires: Date(timeIntervalSinceNow: 86_400),
+                                     digest: "lifecycle-digest",
+                                     upstreamPort: port, anchor: ca)
+            _ = try! r.prepare(known: ["127.0.0.1"])
+            return r
+        }
+
+        func startSync(_ relay: CertificateRelay, timeout: TimeInterval = 5) -> Error? {
+            let sem = DispatchSemaphore(value: 0)
+            var result: Error?
+            relay.start(clientCertificate: der) { err in
+                result = err
+                sem.signal()
+            }
+            if sem.wait(timeout: .now() + timeout) == .timedOut {
+                return CertificateRelay.RelayError.listener("start timed out")
+            }
+            return result
+        }
+
+        // 1. Disconnect -> immediate reconnect on the exact same port, 20 times in a row.
+        var previous: CertificateRelay? = makePreparedRelay(port: port)
+        let firstErr = startSync(previous!)
+        check("initial relay starts on port \(port)", firstErr == nil)
+        var rapidFails = 0
+        for i in 1...20 {
+            let next = makePreparedRelay(port: port)
+            previous?.stop()
+            let err = startSync(next)
+            if let err {
+                fputs("rapid restart #\(i) failed: \(err.localizedDescription)\n", stderr)
+                rapidFails += 1
+                next.stop()
+                previous = nil
+            } else {
+                previous = next
+            }
+        }
+        previous?.stop()
+        check("20 rapid stop->immediate-start cycles on the same port succeed without EADDRINUSE (fails=\(rapidFails))",
+              rapidFails == 0)
+
+        // 2. Transient port holder releasing after 150 ms: relay waits briefly and succeeds.
+        guard let transient = bindLoopbackSocket(port: 0) else {
+            fputs("failed to bind transient socket\n", stderr); exit(2)
+        }
+        let transientPort = transient.port
+        let transientRelay = makePreparedRelay(port: transientPort)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15) {
+            close(transient.fd)
+        }
+        let transientErr = startSync(transientRelay)
+        transientRelay.stop()
+        check("transient port occupation (150 ms) recovers cleanly via bounded retry (err=\(transientErr?.localizedDescription ?? "nil"))",
+              transientErr == nil)
+
+        // 3. Genuine external process permanently holding the port reports the exact port-in-use error.
+        guard let permanent = bindLoopbackSocket(port: 0) else {
+            fputs("failed to bind permanent socket\n", stderr); exit(2)
+        }
+        let permanentPort = permanent.port
+        let permanentRelay = makePreparedRelay(port: permanentPort)
+        let permanentErr = startSync(permanentRelay)
+        permanentRelay.stop()
+        close(permanent.fd)
+        let expectedMsg = "本机 \(permanentPort) 端口被其他程序占用，转接无法启动"
+        check("permanent external listener reports exact port-in-use error (got='\(permanentErr?.localizedDescription ?? "nil")')",
+              permanentErr?.localizedDescription == expectedMsg)
+
+        // 4. stop() while waiting on EADDRINUSE retry cancels cleanly and does not block a later relay.
+        guard let cancelHolder = bindLoopbackSocket(port: 0) else {
+            fputs("failed to bind cancel-holder socket\n", stderr); exit(2)
+        }
+        let cancelPort = cancelHolder.port
+        let cancellingRelay = makePreparedRelay(port: cancelPort)
+        let cancelSem = DispatchSemaphore(value: 0)
+        var cancellingErr: Error?
+        cancellingRelay.start(clientCertificate: der) { err in
+            cancellingErr = err
+            cancelSem.signal()
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.06) {
+            cancellingRelay.stop()
+            close(cancelHolder.fd)
+        }
+        let waited = cancelSem.wait(timeout: .now() + 3)
+        let followUp = makePreparedRelay(port: cancelPort)
+        let followUpErr = startSync(followUp)
+        followUp.stop()
+        check("stop() during retry wait ends cleanly and lets the next relay bind (waited=\(waited == .success), err=\(cancellingErr != nil), followUp=\(followUpErr == nil))",
+              waited == .success && followUpErr == nil)
+
+        print("port-lifecycle FAILS=\(fails)")
+        exit(fails == 0 ? 0 : 1)
     }
 }

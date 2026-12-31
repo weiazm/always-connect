@@ -133,8 +133,9 @@ final class NetworkGuard {
     /// Re-allow PF loads for active own holders under the state lock (DESIGN §144.4).
     func enableDropProtection() { ac_guard_enable_drop_protection() }
 
-    /// Non-blocking snapshot for read-only status XPC only (DESIGN §141, §144).
+    /// Non-blocking snapshots for read-only status XPC only (DESIGN §141, §144, §145.3).
     var isBlockingOwnSnapshot: Bool { ac_guard_is_blocking_own_snapshot() }
+    var isConfirmedSnapshot: Bool { ac_guard_is_confirmed_snapshot() }
 
     /// Authoritative locked readers for Helper decisions (DESIGN §144).
     var isHoldingLocked: Bool { ac_guard_is_holding_locked() }
@@ -208,6 +209,9 @@ final class NetworkGuard {
     /// JSON string value of the old-connection notice (§94.2), if any.
     var oldStateNoticeJSON: String? { Self.take(ac_guard_old_state_notice_json()) }
 
+    /// Cached JSON object of pre-protection Skywalk user-space flows (§163), O(1).
+    var preProtectionFlowsJSON: String? { Self.take(ac_skywalk_residuals_json()) }
+
     var lastRelease: Release? {
         guard let json = Self.take(ac_guard_last_release()) else { return nil }
         return try? JSONDecoder.iso.decode(Release.self, from: Data(json.utf8))
@@ -219,6 +223,10 @@ final class NetworkGuard {
 
     @discardableResult
     func ownerLost(sessionActive: Bool = false) -> Bool { ac_guard_owner_lost(sessionActive) }
+
+    /// The service's 15 s check: a grace clock whose thread could not start
+    /// goes on with the time it has left (§169).
+    func checkGrace() { ac_guard_check_grace() }
 
     func adoptAtStart() { ac_guard_adopt_at_start() }
 
@@ -297,6 +305,7 @@ func ac_guard_apply(_ holder: UnsafePointer<CChar>, _ connected: Bool, _ inputs:
 @_silgen_name("ac_guard_enable_drop_protection") func ac_guard_enable_drop_protection()
 @_silgen_name("ac_guard_is_holding_locked") func ac_guard_is_holding_locked() -> Bool
 @_silgen_name("ac_guard_is_blocking_own_snapshot") func ac_guard_is_blocking_own_snapshot() -> Bool
+@_silgen_name("ac_guard_is_confirmed_snapshot") func ac_guard_is_confirmed_snapshot() -> Bool
 @_silgen_name("ac_guard_held_locked") func ac_guard_held_locked() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_gateway_lookup_context_locked") func ac_gateway_lookup_context_locked() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_holder_locked") func ac_guard_holder_locked() -> UnsafeMutablePointer<CChar>?
@@ -314,6 +323,8 @@ private func ac_guard_update_login_networks(_ rules: UnsafePointer<CChar>) -> Un
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 func ac_guard_owner_lost(_ sessionActive: Bool) -> Bool { ac_guard_owner_lost_c32(sessionActive ? 1 : 0) }
 @_silgen_name("ac_guard_adopt_at_start") func ac_guard_adopt_at_start()
+@_silgen_name("ac_guard_check_grace") private func ac_guard_check_grace()
+@_silgen_name("ac_skywalk_residuals_json") private func ac_skywalk_residuals_json() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_text")
 private func ac_guard_text_c32(_ connected: UInt32, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).

@@ -1,0 +1,21 @@
+{
+  "profile": {
+    "server": "vpn-a.example.com",
+    "group": "Staff"
+  },
+  "appSettings": {
+    "dropProtection": true,
+    "connectionMode": "cisco",
+    "presetsDropped": true,
+    "networksMigrated": true,
+    "directSites": [
+      {
+        "id": "00000000-0000-0000-0000-000000007240",
+        "name": "DirectA",
+        "domains": [
+          "direct-v0724.example"
+        ]
+      }
+    ]
+  }
+}

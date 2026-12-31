@@ -131,7 +131,7 @@ def run09_trial(scratch, phase)
   original = setting('general.approval_card')
   errors = File.join(scratch, "run-errors-#{phase}")
   started = Time.now.strftime('%Y-%m-%d %H:%M:%S')
-  pid = Process.spawn(CLI, 'run', '--timeout', '60', '--max-offline', '120', '--',
+  pid = Process.spawn(CLI, 'run', '--timeout', '60', '--max-offline', '50', '--',
                       RUBY, '-e', RELEASE_GUARDED_CHILD, ready, release, out: File::NULL, err: errors)
   observed = {}
   begin
@@ -141,14 +141,14 @@ def run09_trial(scratch, phase)
     cli('config', 'set', 'general.approval_card', original ? 'off' : 'on')
     check(setting('general.approval_card') != original, 'The rollback control preference did not change')
     exercise = lambda do
-      VMFaults.with_fault('link-down', seconds: 40) do |fault|
+      VMFaults.with_fault('link-down', seconds: 20) do |fault|
         check(fault.applied.values_at('interface_up', 'physical_uplink_up', 'physical_default_present') ==
               [false, false, false], 'A physical path remained up when the guarded child exited')
         lifecycle_mark(id, "offline-#{phase}", { at: Time.now.to_f })
         File.write(release, '')
         restored = fault.wait
         check(restored.values_at('trigger', 'same_default_route', 'ipv4_present') == ['deadline', true, true],
-              'The link did not recover from the autonomous 40-second fault')
+              'The link did not recover from the autonomous 20-second fault')
         lifecycle_mark(id, "link-restored-#{phase}", { same_default_route: true, ipv4_present: true })
       end
       if phase == 'approved'
@@ -227,50 +227,58 @@ def case_run_18(scratch)
   ready = File.join(scratch, 'armed')
   release = File.join(scratch, 'finish')
   errors = File.join(scratch, 'run-errors')
-  with_proxy_fixture(scratch, sites: RELEASE_PROXY_SITES) do
-    release_proxy_and_exit_on
-    before = release_proxy_observation(scratch)
-    original = setting('general.approval_card')
-    started = Time.now.strftime('%Y-%m-%d %H:%M:%S')
-    # Without --probe: the default page is the one that took too long.
-    pid = Process.spawn(CLI, 'run', '--timeout', '60', '--max-offline', '120', '--',
-                        RUBY, '-e', RELEASE_GUARDED_CHILD, ready, release, out: File::NULL, err: errors)
-    begin
-      wait_until(10, 'The guarded child did not start') { File.file?(ready) }
-      cli('config', 'set', 'general.approval_card', original ? 'off' : 'on')
-      slow = VMFaults.with_fault('slow', seconds: 100, parameters: [1200, 0.0]) do |fault|
-        # Both have to hold, or this network would not tell the old probe
-        # from the present one.
-        page = run18_probe(limit: 4)
-        VMFaults.assert(page.fetch(:exit) == 28, "The whole page arrived within four seconds: #{page}")
-        headers = run18_probe('--head', limit: 8)
-        VMFaults.assert(headers.fetch(:exit).zero?, "The slow network was not usable: #{headers}")
-        File.write(release, '')
-        released = lifecycle_now
-        status = cli_case_wait_pid(pid, 45)
-        pid = nil
-        run_seconds = (lifecycle_now - released).round(2)
-        check(fault.restore.fetch('trigger') == 'requested', 'The network was no longer slow when run finished')
-        diagnostics = File.read(errors)
-        vm_fault_run_report(status.exitstatus, diagnostics, 23)
-        check(!diagnostics.include?('恢复网络'), 'run tried to recover a slow network')
-        { average_rtt_ms: fault.applied.fetch('average_rtt_ms'), whole_page: page, headers: headers,
-          run_exit: status.exitstatus, run_seconds: run_seconds }
+  snapshot = File.join(scratch, 'run18-before.json')
+  cli('config', 'export', snapshot, '--snapshot')
+  begin
+    with_proxy_fixture(scratch, sites: RELEASE_PROXY_SITES) do
+      release_proxy_and_exit_on
+      before = release_proxy_observation(scratch)
+      original = setting('general.approval_card')
+      started = Time.now.strftime('%Y-%m-%d %H:%M:%S')
+      # Without --probe: the default page is the one that took too long.
+      pid = Process.spawn(CLI, 'run', '--timeout', '60', '--max-offline', '120', '--',
+                          RUBY, '-e', RELEASE_GUARDED_CHILD, ready, release, out: File::NULL, err: errors)
+      begin
+        wait_until(10, 'The guarded child did not start') { File.file?(ready) }
+        cli('config', 'set', 'general.approval_card', original ? 'off' : 'on')
+        slow = VMFaults.with_fault('slow', seconds: 100, parameters: [1200, 0.0]) do |fault|
+          # Both have to hold, or this network would not tell the old probe
+          # from the present one.
+          page = run18_probe(limit: 4)
+          VMFaults.assert(page.fetch(:exit) == 28, "The whole page arrived within four seconds: #{page}")
+          headers = run18_probe('--head', limit: 8)
+          VMFaults.assert(headers.fetch(:exit).zero?, "The slow network was not usable: #{headers}")
+          File.write(release, '')
+          released = lifecycle_now
+          status = cli_case_wait_pid(pid, 45)
+          pid = nil
+          run_seconds = (lifecycle_now - released).round(2)
+          check(fault.restore.fetch('trigger') == 'requested', 'The network was no longer slow when run finished')
+          diagnostics = File.read(errors)
+          vm_fault_run_report(status.exitstatus, diagnostics, 23)
+          check(!diagnostics.include?('恢复网络'), 'run tried to recover a slow network')
+          { average_rtt_ms: fault.applied.fetch('average_rtt_ms'), whole_page: page, headers: headers,
+            run_exit: status.exitstatus, run_seconds: run_seconds }
+        end
+        check(setting('general.approval_card') == original, 'run did not roll the setting back')
+        actions = cli_case_diag_log_evidence(started, /action=config\.set source=cli result=ok/)
+        check(actions.fetch(:action_log_matches).positive?, 'The App log did not show the actions of this run')
+        recovery = cli_case_diag_log_evidence(started, /action=recover\b/)
+        check(recovery.fetch(:action_log_json_valid) && recovery.fetch(:action_log_matches).zero?,
+              'The App was asked to recover a slow network')
+        slow.merge(before: before, after: release_proxy_observation(scratch), recover_actions: 0)
+      ensure
+        if pid
+          cli_case_kill(pid)
+          Process.waitpid(pid)
+        end
+        # Protected sites keep the proxy's tunnel up, and the fixture waits for it to go.
+        Open3.capture3(CLI, 'egress', 'set', 'off')
       end
-      check(setting('general.approval_card') == original, 'run did not roll the setting back')
-      actions = cli_case_diag_log_evidence(started, /action=config\.set source=cli result=ok/)
-      check(actions.fetch(:action_log_matches).positive?, 'The App log did not show the actions of this run')
-      recovery = cli_case_diag_log_evidence(started, /action=recover\b/)
-      check(recovery.fetch(:action_log_json_valid) && recovery.fetch(:action_log_matches).zero?,
-            'The App was asked to recover a slow network')
-      slow.merge(before: before, after: release_proxy_observation(scratch), recover_actions: 0)
-    ensure
-      if pid
-        cli_case_kill(pid)
-        Process.waitpid(pid)
-      end
-      # Protected sites keep the proxy's tunnel up, and the fixture waits for it to go.
-      Open3.capture3(CLI, 'egress', 'set', 'off')
     end
+  ensure
+    # Restore the exact pre-case snapshot AFTER with_proxy_fixture finishes its own
+    # `split proxy off` teardown so proxiesPaused and proxyRoutes match baseline.
+    Open3.capture3(CLI, 'config', 'import', snapshot, '--snapshot') if File.file?(snapshot)
   end
 end

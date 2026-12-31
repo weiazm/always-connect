@@ -8,11 +8,16 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 W=$(mktemp -d)
 ORIG=$(security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')
+DONE=0
 restore() {
+    local rc=$?
+    set +e
     local IFS=$'\n'
     # shellcheck disable=SC2086
     security list-keychains -d user -s $ORIG
     rm -rf "$W"
+    [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1
+    exit "$rc"
 }
 trap restore EXIT
 NAME="AlwaysConnect Release Keychain Test"
@@ -45,3 +50,4 @@ echo "PASS import and sign"
 SIGNING_KEYCHAIN="$SIGNING_KEYCHAIN" SIGNING_DIR="$SIGNING_DIR" "$ROOT/scripts/release-keychain.sh" delete
 [ ! -e "$SIGNING_KEYCHAIN" ] && [ ! -e "$SIGNING_DIR" ] || { echo "FAIL keychain or directory left behind"; exit 1; }
 echo "PASS delete"
+DONE=1

@@ -32,7 +32,7 @@ struct UpdateCheckTest {
         let args = CommandLine.arguments
         let base = args[1]          // http://127.0.0.1:<port>/
         let closed = args[2]        // a URL nothing listens on
-        let suite = "com.alwaysconnect.update-check-test"
+        let suite = ProcessInfo.processInfo.environment["AC_TEST_SUITE"]!   // a file path inside the test's own directory
         UserDefaults().removePersistentDomain(forName: suite)
         UpdateChecker.store = UserDefaults(suiteName: suite)!
         UpdateChecker.currentVersion = "0.1.0"

@@ -96,10 +96,12 @@ impl Shared {
                 // Drop protection was turned off under the guard lock (§144.4):
                 // skip without setting pf_error or triggering retries.
                 c.pf_error = None;
+                c.pf_needs_load = false;
                 return true;
             }
             Ok(true) => {}
             Err(error) => {
+                c.pf_needs_load = true;
                 c.pf_error = Some(error.clone());
                 self.report(c, &error);
                 return false;
@@ -111,7 +113,12 @@ impl Shared {
         if let Some(notice) = self.guard.old_state_notice() {
             self.report(c, &notice);
         }
-        !inputs.gateway_ips.is_empty()
+        let ok = !inputs.gateway_ips.is_empty();
+        c.pf_needs_load = !ok;
+        if ok {
+            c.last_pf_audit = Instant::now();
+        }
+        ok
     }
 
     pub(in crate::oc_engine) fn spawn_next(self: &Arc<Self>, c: &mut Core) {
@@ -129,9 +136,20 @@ impl Shared {
             self.check_paths(c, "重试前", false);
         }
         if self.guard.was_superseded_locked(&self.holder) {
-            // A delayed backoff timer may outlive the handover to another engine.
+            // A delayed backoff timer may outlive the handover to another
+            // engine: its stop arrives at once. Never wait here in silence —
+            // without a stop this is the engine in use (§171).
+            if std::mem::replace(&mut c.superseded_once, true) {
+                network_guard::log("[engine] login stopped: its network hold was given to another connection");
+                c.last_error = Some(LOGIN_SUPERSEDED.to_owned());
+                self.finish_terminal(c, Terminal::AttemptsExhausted, LOGIN_SUPERSEDED);
+            } else {
+                network_guard::log("[engine] login paused: its network hold is not current, checking again");
+                self.respawn_after(c, SUPERSEDED_RECHECK_SECS);
+            }
             return;
         }
+        c.superseded_once = false;
         if !self.require_login_hold(c) {
             self.respawn_after(c, 5.0);
             return;
@@ -183,21 +201,41 @@ impl Shared {
         c.tunnel_connected_at_ms = None;
         c.server_disconnected = false;
         c.server_disconnect_reason = None;
-        Self::cancel(c, Timer::ConnectHook);
+        self.cancel(c, Timer::ConnectHook);
         self.close_login_input(c);
         c.challenge = Default::default();
         c.transport_error = None;
-        c.gateway_answered = false;
+        c.gateway_reply = hand_back::GatewayReply::None;
+        c.gateway_retry_after = None;
+        c.captured_cookie_in_attempt = false;
         c.gave_back_in_login = false;
         c.tunnel_dns.clear();
         c.cstp_dns = Default::default();
+        c.out_redactor.reset();
+        c.err_redactor.reset();
         c.tunnel_lease = None;
         c.tunnel_if = None;
         self.update_forwarder(c);
         if c.in_drop_episode {
             c.episode_retries += 1;
         }
-        let cookie = cookie_load(&c.config.cookie_store_path, &c.config.server);
+        let force_password = std::mem::take(&mut c.force_password_once);
+        let cookie = if force_password {
+            None
+        } else {
+            cookie_load(&c.config.cookie_store_path, &c.config.server)
+        };
+        if let Err(detail) = super::redact::validate_login_inputs(
+            &c.config.username,
+            &c.config.group,
+            cookie.is_none().then_some(c.config.password.as_str()),
+        ) {
+            self.stop_split(c);
+            c.last_error = Some(detail.into());
+            c.driver.on_manual_disconnect();
+            self.finish_terminal(c, Terminal::AuthFailure, detail);
+            return;
+        }
         let root = unsafe { libc::geteuid() } == 0;
         let Some(executable) = Self::executable(&c.config, root, || {
             verify_openconnect_bundle(&*self.hooks.verify_bundled_code)
@@ -317,7 +355,30 @@ impl Shared {
         c.driver.on_authenticated();
         let label = if c.fed == Credential::Cookie { "cookie" } else { "password" };
         self.report(c, &format!("spawning openconnect (attempt {}, credential {label})", c.attempts));
-        let mut child = match crate::child_io::spawn(&mut cmd) {
+        // The thread that notices openconnect's end comes first: without it a
+        // child would run that this engine can never see finish (§169).
+        type Running = (std::process::Child, u64, Arc<AtomicBool>, mpsc::Receiver<()>);
+        let (running_tx, running_rx) = mpsc::channel::<Running>();
+        let me = Arc::downgrade(self);
+        let waiter = crate::threads::start("ac-engine-wait", 64 * 1024, move || {
+            let Ok((mut child, generation, alive, done_rx)) = running_rx.recv() else { return };
+            let _ = child.wait();
+            alive.store(false, Ordering::SeqCst);
+            // What the pipes still hold first — but never wait on a write
+            // end something else inherited (a hang is worse than a lost
+            // straggler line; the deciding lines come well before exit).
+            let deadline = Instant::now() + Duration::from_millis(500);
+            for _ in 0..2 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if done_rx.recv_timeout(left).is_err() {
+                    break;
+                }
+            }
+            if let Some(me) = me.upgrade() {
+                me.send(Event::Exited { generation });
+            }
+        });
+        let mut child = match waiter.and_then(|()| crate::child_io::spawn(&mut cmd)) {
             Ok(child) => child,
             Err(e) => {
                 wipe(&mut credential);
@@ -336,6 +397,7 @@ impl Shared {
             alive: Arc::clone(&alive),
             has_tunnel: false,
             stop_signaled: false,
+            kill_unarmed: false,
         });
         c.out_buffer.clear();
         c.err_buffer.clear();
@@ -385,24 +447,7 @@ impl Shared {
             });
         }
         drop(done_tx);
-        let me = Arc::downgrade(self);
-        let _ = std::thread::Builder::new().name("ac-engine-wait".into()).stack_size(64 * 1024).spawn(move || {
-            let _ = child.wait();
-            alive.store(false, Ordering::SeqCst);
-            // What the pipes still hold first — but never wait on a write
-            // end something else inherited (a hang is worse than a lost
-            // straggler line; the deciding lines come well before exit).
-            let deadline = Instant::now() + Duration::from_millis(500);
-            for _ in 0..2 {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if done_rx.recv_timeout(left).is_err() {
-                    break;
-                }
-            }
-            if let Some(me) = me.upgrade() {
-                me.send(Event::Exited { generation });
-            }
-        });
+        let _ = running_tx.send((child, generation, alive, done_rx));
     }
 
     // MARK: Output
@@ -410,12 +455,60 @@ impl Shared {
     pub(in crate::oc_engine) fn consume(
         self: &Arc<Self>, c: &mut Core, stdout: bool, bytes: &[u8], read_at_ms: u64, read_at_awake_ms: u64,
     ) {
+        const MAX_CHILD_LINE_BYTES: usize = 64 * 1024;
+        fn bounded_line_split(buf: &[u8], limit: usize) -> usize {
+            let mut cut = limit.min(buf.len());
+            if cut == buf.len() {
+                return cut;
+            }
+            // Do not split mid-UTF-8 character.
+            let mut utf8_cut = cut;
+            let mut steps = 0;
+            while utf8_cut > 0 && steps < 4 && (buf[utf8_cut] & 0b1100_0000) == 0b1000_0000 {
+                utf8_cut -= 1;
+                steps += 1;
+            }
+            if utf8_cut > 0 {
+                cut = utf8_cut;
+            }
+            // Avoid splitting across an open XML tag (<password>/<auth>) or cookie token near the boundary.
+            let window_start = cut.saturating_sub(32);
+            let window = &buf[window_start..cut];
+            if let Some(lt) = window.iter().rposition(|&b| b == b'<') {
+                if !window[lt..].contains(&b'>') && window_start + lt > 0 {
+                    cut = window_start + lt;
+                }
+            }
+            let window_start = cut.saturating_sub(32);
+            if let Some(pos) = buf[window_start..cut].windows(6).rposition(|w| w == b"webvpn") {
+                if window_start + pos > 0 {
+                    cut = window_start + pos;
+                }
+            }
+            cut
+        }
+
         let buffer = if stdout { &mut c.out_buffer } else { &mut c.err_buffer };
         buffer.extend_from_slice(bytes);
         let mut lines = Vec::new();
-        while let Some(i) = buffer.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=i).collect();
-            lines.push(String::from_utf8_lossy(&line).trim_matches(|ch| ch == '\n' || ch == '\r').to_string());
+        loop {
+            if let Some(i) = buffer.iter().position(|&b| b == b'\n') {
+                if i < MAX_CHILD_LINE_BYTES {
+                    let line: Vec<u8> = buffer.drain(..=i).collect();
+                    lines.push(String::from_utf8_lossy(&line).trim_matches(|ch| ch == '\n' || ch == '\r').to_string());
+                    continue;
+                }
+            }
+            if buffer.len() > MAX_CHILD_LINE_BYTES {
+                let cut = bounded_line_split(buffer, MAX_CHILD_LINE_BYTES);
+                let chunk: Vec<u8> = buffer.drain(..cut).collect();
+                lines.push(String::from_utf8_lossy(&chunk).trim_matches(|ch| ch == '\n' || ch == '\r').to_string());
+                continue;
+            }
+            break;
+        }
+        if buffer.capacity() > MAX_CHILD_LINE_BYTES * 2 {
+            buffer.shrink_to(MAX_CHILD_LINE_BYTES);
         }
         for line in lines {
             self.handle_line_at(c, &line, stdout, read_at_ms, read_at_awake_ms);
@@ -483,7 +576,11 @@ impl Shared {
             return;
         }
         if !c.hook_fired { c.note_gateway_answer(line); }
-        let redacted = redact(line);
+        let redacted = if stdout {
+            c.out_redactor.redact_line(line)
+        } else {
+            c.err_redactor.redact_line(line)
+        };
         if cstp_dns::transport_event(line) {
             let now = Instant::now();
             if cstp_dns::log_transport_event(&c.transport_logged, &redacted, now) {
@@ -544,7 +641,11 @@ impl Shared {
             }
         }
         if let Some(cookie) = capture_cookie(line) {
-            cookie_save(&c.config.cookie_store_path, &cookie, &c.config.server);
+            // SH-1: do not write session.json back while a stop/disconnect is already in flight.
+            if !c.stop_requested && !self.stopping.load(Ordering::SeqCst) {
+                cookie_save(&c.config.cookie_store_path, &cookie, &c.config.server);
+                c.captured_cookie_in_attempt = true;
+            }
             return;
         }
         if Self::carries_login_input(c, line) {
@@ -574,4 +675,61 @@ fn wipe(s: &mut String) {
         }
     }
     s.clear();
+}
+
+#[cfg(test)]
+mod line_buffer_cap_tests {
+    use crate::network_guard::{self, Guard};
+    use crate::oc_engine::{Config, Engine, Hooks};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn unbounded_newline_free_output_is_bounded_and_still_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Arc::new(Guard::new(network_guard::Settings {
+            support_dir: dir.path().to_path_buf(),
+            boot: Some("test-boot".into()),
+            grace: Duration::from_secs(120),
+            pfctl: None,
+        }));
+        let hooks = Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        };
+        let engine = Engine::new(
+            Config {
+                no_routes: true,
+                test_active: true,
+                support_dir: dir.path().to_string_lossy().into_owned(),
+                boot_session: "test-boot".into(),
+                script_path: "/usr/bin/true".into(),
+                ..Config::default()
+            },
+            hooks,
+            guard,
+        );
+        let mut core = engine.shared.core.lock().unwrap();
+        // Feed 200 KiB without any newline, including a secret right across the 64 KiB boundary.
+        let mut chunk = vec![b'x'; 65_530];
+        chunk.extend_from_slice(b"<password>TOPSECRET99</password>");
+        chunk.extend(std::iter::repeat(b'y').take(140_000));
+        engine.shared.consume(&mut core, true, &chunk, 1000, 1000);
+        assert!(
+            core.out_buffer.len() <= 64 * 1024,
+            "out_buffer grew unbounded to {} bytes",
+            core.out_buffer.len()
+        );
+        assert!(
+            core.tail.iter().all(|l| !l.contains("TOPSECRET99")),
+            "secret leaked across chunk boundary: {:?}",
+            core.tail
+        );
+    }
 }

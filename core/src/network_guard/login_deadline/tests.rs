@@ -309,6 +309,39 @@ fn candidate_readback_failure_restores_the_verified_empty_block() {
     assert_eq!(calls, ["empty", "carrier", "empty"]);
 }
 
+/// R4-4 (review4-a): `apply_deadline_rules` MUST persist `guard.json` BEFORE
+/// invoking `pfctl -f -` (§145.3) and MUST propagate `lan_closed` into `guard.json`.
+#[test]
+fn r4_4_deadline_persists_guard_before_pf_load_and_preserves_lan_closed() {
+    let fixture = Fixture::new();
+    // Augment stub pfctl to check whether guard.json already exists on disk at `-f -` time.
+    let tool = fixture.dir.join("pfctl");
+    let orig = fs::read_to_string(&tool).unwrap();
+    let patched = orig.replace(
+        "cat > \"$D/rules\"",
+        "if [ -f \"$D/guard.json\" ]; then echo guard-before-load >> \"$D/calls\"; else echo guard-missing-at-load >> \"$D/calls\"; fi\n        cat > \"$D/rules\"",
+    );
+    fs::write(&tool, patched).unwrap();
+
+    fixture.guard.close_lan(true);
+    let holder = fixture.guard.new_own_holder();
+    let token = fixture.arm(&holder, Duration::from_secs(3));
+    assert_ne!(token, 0);
+    assert_eq!(fixture.finish(token), Ok(()));
+
+    let calls = fixture.read("calls");
+    assert!(
+        calls.contains("guard-before-load") && !calls.contains("guard-missing-at-load"),
+        "R4-4: guard.json must be written BEFORE pfctl -f - runs: {calls}"
+    );
+    let saved = fs::read_to_string(fixture.dir.join("guard.json")).unwrap();
+    assert!(
+        saved.contains("\"lanClosed\":true"),
+        "R4-4: deadline guard.json must persist lanClosed=true when LAN direct is off: {saved}"
+    );
+    fixture.guard.release(None, reason::USER);
+}
+
 #[test]
 fn only_a_current_direct_generation_can_arm() {
     let fixture = Fixture::new();
@@ -370,4 +403,93 @@ fn restore_cancel_and_supersede_retire_only_the_matching_deadline() {
     std::thread::sleep(until.saturating_duration_since(Instant::now()));
     assert_eq!(fixture.read("rules"), "");
     assert!(!fixture.read("calls").contains("-f -\n"));
+}
+
+#[test]
+fn verify_login_install_and_verify_and_deadline_accessors_cover_all_guards() {
+    let fixture = Fixture::new();
+
+    // 1. Empty physical interface rejected by arm_login_deadline.
+    let h0 = fixture.guard.new_own_holder();
+    assert_eq!(
+        fixture.guard.arm_login_deadline(
+            &h0,
+            "",
+            443,
+            uptime_ns().unwrap() + Duration::from_secs(2).as_nanos() as u64,
+        ),
+        0
+    );
+
+    // 2. Snapshot pending flag, update_login_networks while armed, and login_deadline_error.
+    assert!(!fixture.guard.has_pending_login_deadline_snapshot());
+    let token = fixture.arm(&h0, Duration::from_secs(3));
+    assert_ne!(token, 0);
+    assert!(fixture.guard.has_pending_login_deadline_snapshot());
+    assert_eq!(fixture.guard.login_deadline_error(token), None);
+    assert_eq!(fixture.guard.login_deadline_error(token ^ 1), None);
+    assert_eq!(fixture.guard.update_login_networks("directnet:198.51.100.0/24"), None);
+    assert_eq!(fixture.guard.finish_login_deadline(token, Vec::new()), Ok(()));
+    assert!(!fixture.guard.has_pending_login_deadline_snapshot());
+    assert!(
+        fixture.read("rules").contains("198.51.100.0/24"),
+        "update_login_networks during armed deadline must propagate to loaded rules"
+    );
+    assert!(!fixture.guard.release(None, reason::USER));
+
+    // 3. Timed-out deadline surfaces TIMEOUT via login_deadline_error(token) only for matching token.
+    let h_to = fixture.guard.new_own_holder();
+    let t_to = fixture.arm(&h_to, CUTOFF);
+    assert_ne!(t_to, 0);
+    fixture.until(|| {
+        fixture.guard.login_deadline_status(t_to) == LoginDeadlineStatus::TimedOutBlocked
+    });
+    assert_eq!(fixture.guard.login_deadline_error(t_to).as_deref(), Some(TIMEOUT));
+    assert_eq!(fixture.guard.login_deadline_error(t_to ^ 1), None);
+    assert!(!fixture.guard.release(None, reason::USER));
+
+    // 4. install_and_verify_login returns Ok(true) and verify_login checks every guard condition.
+    let h1 = fixture.guard.new_own_holder();
+    let login = Inputs::login("en0", vec![GATEWAY.into()], 443);
+    assert!(fixture.guard.verify_login(&h1).is_err(), "no hold yet must fail verify_login");
+    assert_eq!(fixture.guard.install_and_verify_login(&h1, &login), Ok(true));
+    assert_eq!(fixture.guard.verify_login(&h1), Ok(()));
+    assert!(fixture.guard.verify_login("cisco").is_err(), "wrong holder must fail verify_login");
+
+    // Mutating to connected or tunnel_if non-empty or superseding holder fails verify_login with exact error.
+    {
+        let mut s = fixture.guard.state.lock().unwrap();
+        s.record.as_mut().unwrap().connected = true;
+    }
+    assert_eq!(fixture.guard.verify_login(&h1).unwrap_err(), "登录保护已变化");
+    {
+        let mut s = fixture.guard.state.lock().unwrap();
+        s.record.as_mut().unwrap().connected = false;
+        s.record.as_mut().unwrap().inputs.tunnel_if = "utun5".into();
+    }
+    assert_eq!(fixture.guard.verify_login(&h1).unwrap_err(), "登录保护已变化");
+    {
+        let mut s = fixture.guard.state.lock().unwrap();
+        s.record.as_mut().unwrap().inputs.tunnel_if.clear();
+    }
+    fixture.guard.supersede_own_holders();
+    assert_eq!(fixture.guard.verify_login(&h1).unwrap_err(), "登录保护已变化");
+    assert!(!fixture.guard.release(None, reason::USER));
+
+    // 5. retry_block schedules retry after RETRY_DELAY (not immediately in the past).
+    let h_retry = fixture.guard.new_own_holder();
+    let t_retry = fixture.arm(&h_retry, Duration::from_secs(3));
+    assert_ne!(t_retry, 0);
+    fixture.write("reject-next-load", "");
+    let started = Instant::now();
+    let err = fixture.guard.finish_login_deadline(t_retry, Vec::new());
+    assert!(err.is_err());
+    // First load fails and triggers retry_block; wait until retry transitions to Done (not Retrying).
+    fixture.until(|| !fixture.guard.has_pending_login_deadline_snapshot());
+    assert!(
+        started.elapsed() >= RETRY_DELAY / 2,
+        "retry_block must wait RETRY_DELAY before retrying, elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(!fixture.guard.release(None, reason::USER));
 }

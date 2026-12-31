@@ -113,17 +113,18 @@ pub extern "C" fn ac_protected_login_retry_free(
 }
 
 /// Delay in ms, or zero if this attempt should stop.
+/// `reason`: 0 = Service, 1 = PhysicalNetwork, 2 = PreviousStop.
 #[no_mangle]
 pub extern "C" fn ac_protected_login_retry_wait(
     state: *mut crate::protected_login::ProtectedLoginRetry,
-    waiting_for_network: u32,
+    reason: u32,
     automatic: u32,
 ) -> u32 {
     use crate::protected_login::WaitFor;
-    let reason = if waiting_for_network != 0 {
-        WaitFor::PhysicalNetwork
-    } else {
-        WaitFor::Service
+    let reason = match reason {
+        1 => WaitFor::PhysicalNetwork,
+        2 => WaitFor::PreviousStop,
+        _ => WaitFor::Service,
     };
     unsafe { state.as_mut() }
         .and_then(|state| state.wait(reason, automatic != 0))
@@ -162,9 +163,84 @@ pub extern "C" fn ac_protected_login_retry_waiting_for_network(
 }
 
 #[no_mangle]
+pub extern "C" fn ac_protected_login_retry_waiting_for_previous_stop(
+    state: *const crate::protected_login::ProtectedLoginRetry,
+) -> u32 {
+    unsafe { state.as_ref() }
+        .is_some_and(crate::protected_login::ProtectedLoginRetry::waiting_for_previous_stop) as u32
+}
+
+#[no_mangle]
 pub extern "C" fn ac_protected_login_retry_pending(
     state: *const crate::protected_login::ProtectedLoginRetry,
 ) -> u32 {
     unsafe { state.as_ref() }
         .is_some_and(crate::protected_login::ProtectedLoginRetry::pending) as u32
+}
+
+/// Returns 1 if non-root test environment overrides are allowed (either compiled
+/// with `test-stubs` or authorized by the root-owned marker at
+/// `/Library/Application Support/AlwaysConnect-test-env`), else 0 (DESIGN §149).
+#[no_mangle]
+pub extern "C" fn ac_test_env_overrides_allowed() -> u32 {
+    u32::from(crate::test_env::overrides_allowed())
+}
+
+/// Service-restart state re-read state machine (DESIGN §162).
+#[no_mangle]
+pub extern "C" fn ac_service_sync_new() -> *mut crate::service_sync::ServiceSync {
+    Box::into_raw(Box::new(crate::service_sync::ServiceSync::default()))
+}
+
+#[no_mangle]
+pub extern "C" fn ac_service_sync_free(state: *mut crate::service_sync::ServiceSync) {
+    if !state.is_null() {
+        unsafe { drop(Box::from_raw(state)) };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ac_service_sync_begin(state: *mut crate::service_sync::ServiceSync) -> u32 {
+    unsafe { state.as_mut() }
+        .map(crate::service_sync::ServiceSync::begin)
+        .unwrap_or(0)
+}
+
+/// 0 = ignore, 1 = synced, 2 = exhausted, >= 100 = retry delay in milliseconds.
+#[no_mangle]
+pub extern "C" fn ac_service_sync_result(
+    state: *mut crate::service_sync::ServiceSync,
+    generation: u32,
+    status_ok: u32,
+    held_ok: u32,
+) -> u32 {
+    use crate::service_sync::SyncDecision;
+    match unsafe { state.as_mut() }
+        .map(|s| s.on_result(generation, status_ok != 0, held_ok != 0))
+    {
+        Some(SyncDecision::Synced) => 1,
+        Some(SyncDecision::Exhausted) => 2,
+        Some(SyncDecision::RetryAfterMs(ms)) => ms,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ac_service_sync_cancel(state: *mut crate::service_sync::ServiceSync) {
+    if let Some(state) = unsafe { state.as_mut() } {
+        state.cancel();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ac_service_sync_note_synced(state: *mut crate::service_sync::ServiceSync) {
+    if let Some(state) = unsafe { state.as_mut() } {
+        state.note_synced();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ac_service_sync_active(state: *const crate::service_sync::ServiceSync) -> u32 {
+    unsafe { state.as_ref() }
+        .is_some_and(crate::service_sync::ServiceSync::active) as u32
 }

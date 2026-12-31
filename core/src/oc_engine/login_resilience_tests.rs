@@ -924,15 +924,22 @@ exit 1
             if attempt < SERVER_DISCONNECT_LIMIT {
                 assert!(wait_for(WAIT, || {
                     let c = engine.shared.core.lock().unwrap();
-                    c.attempts == attempt && c.respawn_waiting && c.respawn_deadline_ms.is_some()
+                    c.attempts > attempt
+                        || (c.attempts == attempt && c.respawn_waiting && c.respawn_deadline_ms.is_some())
                 }));
                 let left = {
                     let c = engine.shared.core.lock().unwrap();
-                    c.respawn_deadline_ms.unwrap().saturating_sub(engine.shared.now_ms())
+                    if c.attempts == attempt {
+                        c.respawn_deadline_ms.map(|d| d.saturating_sub(engine.shared.now_ms()))
+                    } else {
+                        None
+                    }
                 };
-                clock.fetch_add(left + 100, Ordering::SeqCst);
-                awake.fetch_add(left + 100, Ordering::SeqCst);
-                engine.system_woke();
+                if let Some(left) = left {
+                    clock.fetch_add(left + 100, Ordering::SeqCst);
+                    awake.fetch_add(left + 100, Ordering::SeqCst);
+                    engine.system_woke();
+                }
             }
         }
         assert_eq!(terminal.recv_timeout(WAIT).ok(), Some(Terminal::ServerDisconnected as i32));

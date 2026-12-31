@@ -61,7 +61,7 @@ pub struct ProxyCheckJob(Box<dyn FnOnce() -> Vec<crate::network_check::Item> + S
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_network_check_job(handle: *const ProxyOnlyHandle) -> *mut ProxyCheckJob {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return std::ptr::null_mut(); };
-    let job = handle.0.lock().unwrap().network_check_job();
+    let job = handle.session.lock().unwrap().network_check_job();
     Box::into_raw(Box::new(ProxyCheckJob(Box::new(job))))
 }
 
@@ -74,15 +74,16 @@ pub extern "C" fn ac_proxy_only_network_check_run(job: *mut ProxyCheckJob) -> *m
 }
 
 /// The proxy-only session behind an opaque handle. `StatusView` serves status
-/// and egress reads without taking the session mutex (§141).
-pub struct ProxyOnlyHandle(
-    std::sync::Mutex<crate::proxy_only::ProxyOnly>,
-    crate::proxy_only::StatusView,
-);
+/// and egress reads without taking the session mutex (§141). All mutations run
+/// serialized on `HelperSession.queue` (no background retry thread, §157.1).
+pub struct ProxyOnlyHandle {
+    session: crate::lock_order::OrderedMutex<crate::proxy_only::ProxyOnly>,
+    view: crate::proxy_only::StatusView,
+}
 
 impl ProxyOnlyHandle {
     pub(super) fn candidate_dns_source(&self) -> std::sync::Arc<crate::dns_forwarder::Inner> {
-        self.1.candidate_dns_source()
+        self.view.candidate_dns_source()
     }
 }
 
@@ -92,7 +93,7 @@ pub struct ProxyConnectionsJob {
 
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_connections_job(handle: *const ProxyOnlyHandle) -> *mut ProxyConnectionsJob {
-    let routing = unsafe { handle.as_ref() }.and_then(|handle| handle.1.routing());
+    let routing = unsafe { handle.as_ref() }.and_then(|handle| handle.view.routing());
     routing.map_or(std::ptr::null_mut(), |routing| Box::into_raw(Box::new(ProxyConnectionsJob { routing })))
 }
 
@@ -154,14 +155,23 @@ fn proxy_network(json: Option<String>) -> crate::proxy_only::Network {
         gateway: Option<String>,
         dns: Vec<String>,
         default_interface: Option<String>,
+        local_ip: Option<String>,
     }
     let wire: Wire = json.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
     let default_interface = wire.default_interface.or_else(crate::connections::default_route_interface);
+    let router_ip = wire.gateway.as_deref().and_then(|g| g.parse::<std::net::Ipv4Addr>().ok());
+    let local_ip = wire.local_ip.or_else(|| {
+        wire.interface
+            .as_deref()
+            .and_then(|iface| crate::route_owner::local_addr::interface_ipv4_for_router(iface, router_ip))
+            .map(|ip| ip.to_string())
+    });
     crate::proxy_only::Network {
         interface: wire.interface,
         gateway: wire.gateway,
         dns: wire.dns,
         default_interface,
+        local_ip,
     }
 }
 
@@ -200,7 +210,13 @@ pub extern "C" fn ac_proxy_only_start_with_egress(
     match result {
         Ok(session) => {
             let view = session.status_view();
-            Box::into_raw(Box::new(ProxyOnlyHandle(std::sync::Mutex::new(session), view)))
+            Box::into_raw(Box::new(ProxyOnlyHandle {
+                session: crate::lock_order::OrderedMutex::new(
+                    crate::lock_order::LockRank::ProxyOnlyEngine,
+                    session,
+                ),
+                view,
+            }))
         }
         Err(reason) => {
             if !error.is_null() { unsafe { *error = owned(reason.to_owned()) }; }
@@ -217,39 +233,58 @@ pub extern "C" fn ac_proxy_only_startup_retry_ms(reason: *const c_char) -> u32 {
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_update_rules(handle: *mut ProxyOnlyHandle, rules: *const c_char) {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return };
-    handle.0.lock().unwrap().update_rules(rule_lines(c_str(rules)));
+    handle.session.lock().unwrap().update_rules(rule_lines(c_str(rules)));
+}
+
+fn proxy_retry_ms(delay: Option<std::time::Duration>) -> u32 {
+    match delay {
+        Some(wait) => wait.as_millis().clamp(1, u32::MAX as u128) as u32,
+        None => 0,
+    }
 }
 
 #[no_mangle]
-pub extern "C" fn ac_proxy_only_update_egress(handle: *mut ProxyOnlyHandle, json: *const c_char) {
-    let Some(handle) = (unsafe { handle.as_ref() }) else { return };
+pub extern "C" fn ac_proxy_only_update_egress(handle: *mut ProxyOnlyHandle, json: *const c_char) -> u32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else { return 0 };
     let cfg = c_str(json).and_then(|s| serde_json::from_str::<crate::egress_control::EgressConfig>(&s).ok());
-    handle.0.lock().unwrap().update_egress(cfg);
+    proxy_retry_ms(handle.session.lock().unwrap().update_egress(cfg))
+}
+
+/// Applies a network change, returning `0` when applied (or unchanged) or a
+/// retry delay in milliseconds (`> 0`) when either a rapid same-network local
+/// IP change hit cooldown or a transient resume failure (`DNS_FAILED` /
+/// `PORT_BUSY`) deferred activation, so the caller schedules one cancellable
+/// retry on its serial queue (DESIGN §157.1).
+#[no_mangle]
+pub extern "C" fn ac_proxy_only_update_network(handle: *mut ProxyOnlyHandle, network: *const c_char) -> u32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else { return 0 };
+    let net = proxy_network(c_str(network));
+    proxy_retry_ms(handle.session.lock().unwrap().update_network_at(net, std::time::Instant::now()))
 }
 
 #[no_mangle]
-pub extern "C" fn ac_proxy_only_update_network(handle: *mut ProxyOnlyHandle, network: *const c_char) {
+pub extern "C" fn ac_proxy_only_woke(handle: *mut ProxyOnlyHandle) {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return };
-    handle.0.lock().unwrap().update_network(proxy_network(c_str(network)));
+    handle.session.lock().unwrap().woke();
 }
 
 /// The panel's split status for this session (same keys as the engine's).
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_status(handle: *mut ProxyOnlyHandle) -> *mut c_char {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return owned("{}".into()) };
-    owned(handle.1.status_json())
+    owned(handle.view.status_json())
 }
 
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_egress_status(handle: *mut ProxyOnlyHandle) -> *mut c_char {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return owned("{}".into()) };
-    owned(handle.1.egress_status())
+    owned(handle.view.egress_status())
 }
 
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_recheck_egress(handle: *mut ProxyOnlyHandle, group: u32) -> bool {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return false };
-    let job = handle.0.lock().unwrap().recheck_egress_job(group);
+    let job = handle.session.lock().unwrap().recheck_egress_job(group);
     job.is_some_and(|run| run())
 }
 
@@ -266,7 +301,7 @@ pub extern "C" fn ac_proxy_only_allow_egress_country(
         let handle = unsafe { handle.as_ref() }?;
         let cfg: crate::egress_control::EgressConfig = serde_json::from_str(&c_str(expected)?).ok()?;
         let observed: crate::egress_control::Observation = serde_json::from_str(&c_str(evidence)?).ok()?;
-        let countries = handle.0.lock().unwrap().allow_egress_country(&cfg, group, started, &c_str(country)?, &observed)?;
+        let countries = handle.session.lock().unwrap().allow_egress_country(&cfg, group, started, &c_str(country)?, &observed)?;
         serde_json::to_string(&countries).ok()
     })();
     result.map(owned).unwrap_or(std::ptr::null_mut())
@@ -283,7 +318,7 @@ pub extern "C" fn ac_proxy_only_check_egress_target(
 ) -> i32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return -1 };
     let Some(host) = c_str(host) else { return -1 };
-    let routing = handle.0.lock().unwrap().routing();
+    let routing = handle.session.lock().unwrap().routing();
     let Some(routing) = routing else { return -1 };
     let Some(server) = routing.table().server(proxy_index).cloned() else { return -1 };
     let target = crate::split_proxy::ResolvedTarget {
@@ -301,14 +336,13 @@ pub extern "C" fn ac_proxy_only_check_egress_target(
 }
 
 /// Stops the session (DNS entry first) and frees the handle.
-
 #[no_mangle]
 pub extern "C" fn ac_proxy_only_stop_handover(handle: *mut ProxyOnlyHandle, handover: u32) {
     // 32-bit at the Swift boundary (DESIGN.md §79.5).
     let handover = handover != 0;
     if handle.is_null() { return; }
     let handle = unsafe { Box::from_raw(handle) };
-    handle.0.lock().unwrap().stop_with_handover(handover);
+    handle.session.lock().unwrap().stop_with_handover(handover);
 }
 
 /// Parses a proxy link for the editor and configuration import. The input
@@ -399,3 +433,7 @@ pub extern "C" fn ac_proxy_only_should_run(wanted: u32, engine_active: u32) -> b
 pub extern "C" fn ac_proxy_only_remove_leftover() {
     crate::proxy_only::remove_leftover();
 }
+
+#[cfg(test)]
+#[path = "proxy_tests.rs"]
+mod tests;

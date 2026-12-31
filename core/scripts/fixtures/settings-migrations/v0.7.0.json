@@ -1,0 +1,25 @@
+{
+  "profile": {
+    "server": "vpn-a.example.com",
+    "group": "Staff"
+  },
+  "appSettings": {
+    "dropProtection": true,
+    "connectionMode": "own",
+    "presetsDropped": true,
+    "networksMigrated": true,
+    "tunnelDNS": {
+      "dns": {
+        "primary": "198.51.100.53",
+        "backup": "198.51.100.54",
+        "doh": false,
+        "fallback": {
+          "target": "tunnel"
+        }
+      },
+      "rules": [
+        "domain:corp.example"
+      ]
+    }
+  }
+}

@@ -29,7 +29,8 @@ HELPER=${1:-$REPO/.local-build/AlwaysConnectHelper}
 [ -x "$HELPER" ] || { echo "FAIL build first (scripts/build-local.sh)"; exit 1; }
 command -v openconnect >/dev/null || { echo "SKIP no openconnect on PATH"; exit 0; }
 W=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$W"' EXIT
+DONE=0
+trap 'rc=$?; kill $(jobs -p) 2>/dev/null; rm -rf "$W"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 openssl req -x509 -newkey rsa:2048 -keyout "$W/ca-key.pem" -out "$W/ca.pem" -days 2 -nodes -subj "/CN=Mock Test CA" 2>/dev/null
 openssl req -newkey rsa:2048 -keyout "$W/key.pem" -out "$W/csr" -nodes -subj "/CN=localhost" 2>/dev/null
 printf "subjectAltName=IP:127.0.0.1,DNS:localhost" > "$W/ext"
@@ -39,15 +40,30 @@ check() { if [ "$2" = yes ]; then echo "PASS $1"; else echo "FAIL $1"; FAILS=$((
 has() { grep -q -- "$1" "$W/$2.out" && echo yes || echo no; }
 hasnt() { grep -q -- "$1" "$W/$2.out" && echo no || echo yes; }
 
+# What the engine reported and openconnect's own last words, codes and password
+# already masked (checked below): a rare failure on CI cannot be asked again.
+show_outputs() {
+    local f
+    for f in "$W"/*.out; do
+        [ -f "$f" ] || continue
+        echo "== $(basename "$f" .out) ($(cat "${f%.out}.seconds" 2>/dev/null) s)"
+        grep -E '^(STATE|QUESTION|TERMINAL|CHILD err|run-once:)|\[engine\]' "$f" | tail -40
+    done
+}
+
 # run <name> <attempts> <mock flags...>: engine output in $W/<name>.out.
 # $ANSWERS: lines that answer the gateway's questions, in order.
+# $APPROVAL_MIN, $APPROVAL_QUIET: how late a refusal counts as an expired
+# approval, and how long the gateway may take before the phone is assumed. A
+# busy machine can take seconds over an answer that was given at once, so both
+# are out of its reach unless the scenario is about them.
 run() {
     local name=$1 attempts=$2 port; shift 2
     # The mock keeps the OS-assigned port bound from launch through the test.
     python3 -I "$REPO/core/scripts/mock-anyconnect.py" 0 "$W/cert.pem" "$W/key.pem" "$W/ca.pem" "$@" \
         > "$W/$name.mock" 2>&1 &
     local mp=$!
-    for _ in $(seq 1 20); do
+    for _ in $(seq 1 100); do
         port=$(sed -n 's/^MOCK listening on 127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$W/$name.mock")
         [ -n "$port" ] && break
         kill -0 "$mp" 2>/dev/null || break
@@ -64,10 +80,11 @@ run() {
     local extra=()
     [ -n "${GROUP:-}" ] && extra+=(--group "$GROUP")
     local started=$SECONDS
-    ( printf 'testpass\n%s' "${ANSWERS:-}" | ALWAYSCONNECT_TEST_APPROVAL_MIN=${APPROVAL_MIN:-2} ALWAYSCONNECT_TEST_PUSH_BACKOFF=1 \
+    ( printf 'testpass\n%s' "${ANSWERS:-}" | ALWAYSCONNECT_TEST_APPROVAL_MIN=${APPROVAL_MIN:-60} ALWAYSCONNECT_TEST_PUSH_BACKOFF=1 \
+        ALWAYSCONNECT_TEST_APPROVAL_QUIET=${APPROVAL_QUIET:-20} \
         ALWAYSCONNECT_TEST_APPROVAL_UNANSWERED="${APPROVAL_UNANSWERED:-}" \
         "$HELPER" run-once --server "https://127.0.0.1:$port" --user testuser "${extra[@]+"${extra[@]}"}" --cafile "$W/ca.pem" \
-        --max-attempts "$attempts" --no-routes --debug-child-output --cookie-store "$W/$name/session.json" --support-dir "$W/$name" \
+        --script /usr/bin/true --max-attempts "$attempts" --no-routes --debug-child-output --cookie-store "$W/$name/session.json" --support-dir "$W/$name" \
         > "$W/$name.out" 2>&1 ) &
     local rp=$!
     ( sleep 60; kill $rp 2>/dev/null ) & local wp=$!
@@ -77,36 +94,48 @@ run() {
     wait $mp 2>/dev/null || true
 }
 
-# The scenarios share nothing (own port, directory and output), so
-# they run at once; the checks below read their outputs afterwards.
-run approved 1 --approval-hold 6 & approval_pids=("$!")
-run quick 1 & approval_pids+=("$!")
-run expired 2 --approval-expire 4 & approval_pids+=("$!")
-APPROVAL_UNANSWERED=7 APPROVAL_MIN=60 run unanswered 2 --approval-hold 60 & approval_pids+=("$!")
-run rejected 3 --reject-password & approval_pids+=("$!")
-APPROVAL_MIN=60 run declined 3 --approval-expire 4 & approval_pids+=("$!")
-GROUP=WrongGroup run badgroup 3 --groups & approval_pids+=("$!")
+# The scenarios share nothing (own port, directory and output), so eight run
+# at once; more would only slow each other down on a CI machine. The checks
+# below read their outputs afterwards.
+pids=()
+batch_done() {
+    local pid failed=0
+    for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || failed=1; done
+    pids=()
+    [ "$failed" -eq 0 ] || { show_outputs; exit 1; }
+}
 WRONG=135790
-ANSWERS=$'246810\n' run code-form 1 --question arrow & approval_pids+=("$!")
-ANSWERS=$'246810\n' run code-other-names 1 --question other-names & approval_pids+=("$!")
-ANSWERS=$'777001\n246810\n' run code-two-fields 1 --question two-fields & approval_pids+=("$!")
-ANSWERS=$'246810\n' run code-beside 1 --otp & approval_pids+=("$!")
-ANSWERS=$'246810\n' run code-slow 1 --question arrow --code-hold 5 & approval_pids+=("$!")
-ANSWERS="$WRONG"$'\n' run code-wrong 3 --question arrow & approval_pids+=("$!")
-ANSWERS="$WRONG"$'\n' run code-beside-wrong 3 --otp & approval_pids+=("$!")
-ANSWERS=$'1\n' run code-menu-push 1 --question menu --code-hold 5 & approval_pids+=("$!")
-ANSWERS=$'2\n246810\n' run code-menu-sms 1 --question menu & approval_pids+=("$!")
-run code-unanswered 3 --question arrow & approval_pids+=("$!")
-run no-sso 3 --first sso & approval_pids+=("$!")
-run no-sso-external 3 --first sso-external & approval_pids+=("$!")
-run no-posture 3 --first posture & approval_pids+=("$!")
-run no-new-password 3 --question new-password & approval_pids+=("$!")
-run no-group 3 --groups & approval_pids+=("$!")
-run code-refusal 3 --question bare-refusal & approval_pids+=("$!")
-APPROVAL_MIN=60 run slow-bare-refusal 3 --question bare-refusal --approval-hold 6 & approval_pids+=("$!")
-setup_failed=0
-for pid in "${approval_pids[@]}"; do wait "$pid" || setup_failed=1; done
-[ "$setup_failed" -eq 0 ] || exit 1
+# About time: the phone (3 s without an answer), or a slow check of the code.
+APPROVAL_QUIET=3 run approved 1 --approval-hold 6 & pids+=("$!")
+APPROVAL_QUIET=3 APPROVAL_MIN=2 run expired 2 --approval-expire 4 & pids+=("$!")
+APPROVAL_QUIET=3 APPROVAL_UNANSWERED=7 run unanswered 2 --approval-hold 60 & pids+=("$!")
+APPROVAL_QUIET=3 run declined 3 --approval-expire 4 & pids+=("$!")
+APPROVAL_QUIET=3 run slow-bare-refusal 3 --question bare-refusal --approval-hold 6 & pids+=("$!")
+APPROVAL_QUIET=3 ANSWERS=$'246810\n' run code-slow 1 --question arrow --code-hold 5 & pids+=("$!")
+APPROVAL_QUIET=3 ANSWERS=$'1\n' run code-menu-push 1 --question menu --code-hold 5 & pids+=("$!")
+GROUP=WrongGroup run badgroup 3 --groups & pids+=("$!")
+batch_done
+run rejected 3 --reject-password & pids+=("$!")
+ANSWERS=$'246810\n' run code-form 1 --question arrow & pids+=("$!")
+ANSWERS=$'246810\n' run code-other-names 1 --question other-names & pids+=("$!")
+ANSWERS=$'777001\n246810\n' run code-two-fields 1 --question two-fields & pids+=("$!")
+ANSWERS=$'246810\n' run code-beside 1 --otp & pids+=("$!")
+ANSWERS="$WRONG"$'\n' run code-wrong 3 --question arrow & pids+=("$!")
+ANSWERS="$WRONG"$'\n' run code-beside-wrong 3 --otp & pids+=("$!")
+ANSWERS=$'2\n246810\n' run code-menu-sms 1 --question menu & pids+=("$!")
+batch_done
+# "At once" is measured against quick, an ordinary login next to them.
+run quick 1 & pids+=("$!")
+run code-unanswered 3 --question arrow & pids+=("$!")
+run code-refusal 3 --question bare-refusal & pids+=("$!")
+run no-sso 3 --first sso & pids+=("$!")
+run no-sso-external 3 --first sso-external & pids+=("$!")
+run no-posture 3 --first posture & pids+=("$!")
+run no-new-password 3 --question new-password & pids+=("$!")
+run no-group 3 --groups & pids+=("$!")
+batch_done
+# The engine's own limits on a login that hangs are 10 and 30 s.
+at_once() { [ "$(cat "$W/$1.seconds")" -le $(($(cat "$W/quick.seconds") + 8)) ] && echo yes || echo no; }
 
 check "approved: the held password shows as waiting for the phone" "$(has '^STATE awaiting-approval' approved)"
 check "approved: the answer ends the wait" "$(grep '^STATE' "$W/approved.out" | grep -A1 '^STATE awaiting-approval' | grep -q 'approval answered' && echo yes || echo no)"
@@ -160,7 +189,7 @@ check "code-unanswered: stopping while it asks ends the login" "$(has 'TERMINAL 
 check "code-wrong: stops and says so" "$(has '二次验证没有通过' code-wrong)"
 check "code-beside-wrong: says it may be the password or the code" "$(has '密码或验证码没有通过' code-beside-wrong)"
 check "code-refusal: never taken for a question" "$(hasnt '^QUESTION' code-refusal)"
-check "code-refusal: stops at once" "$([ "$(cat "$W/code-refusal.seconds")" -le 8 ] && echo yes || echo no)"
+check "code-refusal: stops at once" "$(at_once code-refusal)"
 check "slow-bare-refusal: shown as waiting first" "$(has '^STATE awaiting-approval' slow-bare-refusal)"
 check "slow-bare-refusal: follows declined one-more-try rule" "$(has '手机上的登录确认没有通过，' slow-bare-refusal)"
 check "slow-bare-refusal: stops after the second failure" "$(has 'TERMINAL approval-declined' slow-bare-refusal)"
@@ -175,7 +204,7 @@ stops() {
     check "$1: says why" "$(has "^STATE disconnected $2" "$1")"
     check "$1: stops as auth-failure" "$(has 'TERMINAL auth-failure' "$1")"
     check "$1: no second try, no question" "$(grep -qE 'attempt 2|^QUESTION' "$W/$1.out" && echo no || echo yes)"
-    check "$1: at once" "$([ "$(cat "$W/$1.seconds")" -le 8 ] && echo yes || echo no)"
+    check "$1: at once" "$(at_once "$1")"
 }
 stops no-sso '网关要求在浏览器里完成单点登录'
 stops no-sso-external '网关要求在浏览器里完成单点登录'
@@ -185,6 +214,7 @@ stops no-group '网关有多个登录组'
 grep -qE "246810|$WRONG|777001" "$W"/*.out && check "codes never in the output" no || check "codes never in the output" yes
 
 grep -q testpass "$W"/*.out && check "password never in the output" no || check "password never in the output" yes
-[ $FAILS -eq 0 ] || for f in "$W"/*.out; do echo "== $f"; grep -E '^(STATE|QUESTION|TERMINAL)' "$f"; done
+[ $FAILS -eq 0 ] || show_outputs
+DONE=1
 echo "approval-wait FAILS=$FAILS"
 [ $FAILS -eq 0 ]

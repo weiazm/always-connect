@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import zlib
 
-from console import menu_button, run_ocr
+from console import run_ocr
 
 
 def case_dns_21(guest, output):
@@ -164,26 +164,24 @@ class _ShareImportConsole:
         return self.host.await_condition(seconds, f"Guest did not display {label}", lambda: self.visible(label))
 
     def open_preview(self, filename, *, downloads=False):
-        x, y = menu_button(self.guest)
-        menu = {"x": x, "y": y}
-        footer_label = "分流直连和断线保护"
-        if not self.visible(footer_label):
-            self.click(menu)
+        from lifecycle_cases import _open_panel
 
-        def unobstructed_footer():
-            # An active proxy/exit fixture can trigger the guest's native
-            # permission prompt over the open panel before import starts.
-            approved = self.guest.approve_local_network_prompt()
-            footer = self.visible(footer_label)
-            if approved and footer is None:
-                self.click(menu)
-            return footer
-
-        footer = self.host.await_condition(9, f"Guest did not display {footer_label}", unobstructed_footer)
-        fallback = self.offset({"x": x, "y": footer["y"]}, dx=-224, dy=86)
-        row_y = fallback["y"]
-        settings = next((row for row in self.rows("设置") if abs(row["y"] - row_y) < 0.012), None)
-        self.click(settings or fallback)
+        _open_panel(self.guest)
+        # Use word-level OCR (`self.rows("恢复网络")` / `self.rows("设置")`) rather
+        # than whole-line OCR from `_open_panel`: Vision merges the toolbar line
+        # into one string ("※ 设置 山 诊断包⑤ 恢复网络"), whose line center would
+        # shift `x - 0.15` off the left edge of the panel.
+        footer = self.host.await_condition(
+            9, "The menu panel toolbar was not visible",
+            lambda: max(self.rows("恢复网络"), key=lambda row: row["y"], default=None),
+        )
+        x, y = footer["x"], footer["y"]
+        settings = next(
+            (row for label in ("设置", "没置") for row in self.rows(label)
+             if max(0.0, x - 0.23) <= row["x"] <= x - 0.04 and abs(row["y"] - y) < 0.022),
+            None,
+        )
+        self.click(settings or {"x": max(0.0, x - 0.15), "y": y})
         self.click(self.wait("通用", 12))
         for _ in range(4):
             row = self.visible("导入…")
@@ -209,22 +207,68 @@ class _ShareImportConsole:
         self.click(self.host.await_condition(8, "The native Open button was unavailable", open_button))
         self.wait("导入配置", 12)
 
-    def capture_badge(self, path):
+    def capture_badge(self, path, *, badge=None):
         with self.connect() as screen:
             frame = screen.screenshot()
         if path is not None:
             path.write_bytes(frame)
+        if badge is not None:
+            # Once the sheet settled and the grey badge was located, sample the
+            # settled badge coordinates directly: Vision OCR frequently drops the
+            # low-contrast green-on-light-green "替换" pill after it turns green.
+            return (badge, _green_badge_pixels(frame, badge), frame)
         with tempfile.TemporaryDirectory(prefix="alwaysconnect-share-ocr-") as directory:
             temporary_frame = Path(directory) / "preview.png"
             temporary_frame.write_bytes(frame)
             recognized = json.loads(run_ocr((str(self.host.OCR), str(temporary_frame))))
-        badge = _replacement_badge(recognized)
-        return (badge, _green_badge_pixels(frame, badge), frame) if badge else None
+        found = _replacement_badge(recognized)
+        return (found, _green_badge_pixels(frame, found), frame) if found else None
 
     def import_button(self):
         cancel = self.visible("取消")
         return next((row for row in self.rows("导入") if cancel and abs(row["y"] - cancel["y"]) < 0.012
                      and row["x"] > cancel["x"]), None)
+
+
+def _select_dns_replacement(host, ui, output, badge, frame, *, timeout=12, retry_interval=1.5, max_retries=3, monotonic=None):
+    """Click the DNS replacement switch on the already-open import sheet.
+
+    Never runs `open -a /Applications/AlwaysConnect.app`: the Settings window
+    runs in the `--settings` child process, so reopening the menu-bar process
+    steals focus and can drop clicks on the attached modal sheet (CFG-12).
+    Instead, re-click the switch center up to `max_retries` times if the first
+    click only activated the sheet.
+    """
+    import time
+
+    now = monotonic or time.monotonic
+
+    def click_once(point):
+        ui.click(point)
+        with ui.connect() as screen:
+            screen.move(60, 1000)
+
+    switch_point = _switch_center_beside(frame, badge)
+    click_once(switch_point)
+    last_click = now()
+    retries = 0
+
+    def selected():
+        nonlocal last_click, retries
+        observed = ui.capture_badge(
+            output / "import-sheet-after.png" if output is not None else None,
+            badge=badge,
+        )
+        if observed and observed[1] >= 16:
+            return (*observed, retries + 1)
+        if retries < max_retries and (now() - last_click) >= retry_interval:
+            retries += 1
+            point = _switch_center_beside(observed[2], observed[0]) if observed else switch_point
+            click_once(point)
+            last_click = now()
+        return None
+
+    return host.await_condition(timeout, "The DNS replacement did not become selected", selected)
 
 
 def case_cfg_12(guest, output):
@@ -257,12 +301,7 @@ def case_cfg_12(guest, output):
 
         badge, unchecked, frame = host.await_condition(12, "The import sheet did not show the DNS replacement", steady_badge)
         _require(unchecked == 0, "The DNS replacement started selected")
-        switch_point = _switch_center_beside(frame, badge)
-        ui.click(switch_point)
-        with ui.connect() as screen:
-            screen.move(60, 1000)
-        host.await_condition(10, "The DNS replacement did not become selected",
-                             lambda: (observed := ui.capture_badge(None)) and observed[1] >= 16)
+        _, _, _, dns_switch_clicks = _select_dns_replacement(host, ui, output, badge, frame)
         (output / "preview-selected").touch()
         host.wait_for_guest_case(guest, case_id, done, ready=output / "tunnel-ready", timeout=115)
         _await_file(output, "tunnel-ready", 1)
@@ -272,4 +311,4 @@ def case_cfg_12(guest, output):
         _await_file(output, "rollback-ready", 35)
         ui.click(ui.wait("撤销", 4))
         (output / "rolled-back").touch()
-        return _guest_result(output, 40)
+        return {**_guest_result(output, 40), "dns_switch_clicks": dns_switch_clicks}

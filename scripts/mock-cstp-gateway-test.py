@@ -416,7 +416,17 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(len(self.events("tunnel-dropped")), 2)
         with self.connect_tls() as rejected:
             self.assertEqual(self.tunnel(rejected, cookie)[0], 503)
+        (self.control / "reject-connect").write_text("15\n", encoding="utf-8")
+        with self.connect_tls() as retry_after:
+            status, headers, _ = self.tunnel(retry_after, cookie)
+            self.assertEqual(status, 503)
+            self.assertEqual(headers.get("Retry-After"), "15")
         (self.control / "reject-connect").unlink()
+        (self.control / "reject-session").touch()
+        with self.connect_tls() as denied:
+            self.assertEqual(self.tunnel(denied, cookie)[0], 401)
+        self.assertEqual(len(self.events("session-rejected")), 1)
+        (self.control / "reject-session").unlink()
         with self.connect_tls() as recovered:
             self.assertEqual(self.tunnel(recovered, cookie)[0], 200)
             recovered[0].sendall(dns)
@@ -440,6 +450,89 @@ class GatewayTest(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(headers.get_all("X-CSTP-Split-Exclude", []), declared)
             (self.control / "split-exclude").touch()
+
+    def test_mtu_cap_header_and_oversized_packet_drop(self):
+        (self.control / "mtu-cap").write_text("1200\n", encoding="utf-8")
+        with self.connect_tls() as peer:
+            status, headers, _ = self.tunnel(peer, self.login(peer))
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("X-CSTP-MTU"), "1200")
+            # Oversized DATA frame (> 1200 bytes) is silently dropped; small DPD still answers.
+            oversized = frame(0, packet(TARGET, 1, b"\x08\x00" + b"\x00" * 1220))
+            peer[0].sendall(oversized + frame(3))
+            self.assertEqual(self.read_frame(peer), (4, b""))
+        dropped = self.events("mtu-dropped")
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual(dropped[0]["cap"], 1200)
+        self.assertGreater(dropped[0]["size"], 1200)
+
+    def test_session_timeout_disconnects_and_invalidates_cookie(self):
+        (self.control / "session-timeout").write_text("1\n", encoding="utf-8")
+        with self.connect_tls() as peer:
+            cookie = self.login(peer)
+            status, headers, _ = self.tunnel(peer, cookie)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("X-CSTP-Session-Timeout"), "1")
+            kind, payload = self.read_frame(peer)
+            self.assertEqual(kind, 5)  # CSTP DISCONNECT
+            self.assertIn(b"Session timeout", payload)
+        self.assertEqual(len(self.events("session-timeout")), 1)
+        # Reusing the expired cookie must be rejected with 401.
+        with self.connect_tls() as retry:
+            self.assertEqual(self.tunnel(retry, cookie)[0], 401)
+    def test_rekey_password_rejection_session_timeout_and_server_kick(self):
+        # Password rejection matches ocserv: 200 auth-request with Login failed. and no webvpn cookie.
+        (self.control / "reject-password").touch()
+        context = ""
+        for path, data in (("/", b"<config-auth/>"), ("/auth", b"<auth><username>fixture</username></auth>")):
+            with self.connect_tls() as session:
+                status, headers, _ = self.request(session, "POST", path, data, cookie=context)
+                self.assertEqual(status, 200)
+                context = headers["Set-Cookie"].split(";", 1)[0]
+        with self.connect_tls() as session:
+            status, headers, body = self.request(session, "POST", "/auth", b"<auth><password>bad</password></auth>", cookie=context)
+        self.assertEqual(status, 200)
+        root = ET.fromstring(body)
+        self.assertEqual(root.get("type"), "auth-request")
+        self.assertEqual(root.findtext(".//message"), "Login failed.")
+        self.assertFalse(any(h.startswith("webvpn=") for h in headers.get_all("Set-Cookie", [])))
+        (self.control / "reject-password").unlink()
+
+        # Rekey frame is acknowledged with REKEY (6).
+        with self.connect_tls() as peer:
+            cookie = self.login(peer)
+            self.assertEqual(self.tunnel(peer, cookie)[0], 200)
+            peer[0].sendall(frame(6))
+            self.assertEqual(self.read_frame(peer), (6, b""))
+            peer[0].sendall(frame(5))
+            self.assertEqual(peer[0].recv(1), b"")
+        self.assertEqual(len(self.events("rekey")), 1)
+        # Signed-off cookie must be rejected with 401.
+        with self.connect_tls() as peer:
+            self.assertEqual(self.tunnel(peer, cookie)[0], 401)
+
+        # Server kick sends DISCONNECT (5) carrying reason byte + text.
+        (self.control / "kick-reason").write_text("0.05\nSession terminated by administrator\n")
+        with self.connect_tls() as peer:
+            cookie = self.login(peer)
+            self.assertEqual(self.tunnel(peer, cookie)[0], 200)
+            self.assertEqual(self.read_frame(peer), (5, b"\xb0Session terminated by administrator"))
+            self.assertEqual(peer[0].recv(1), b"")
+        self.assertEqual(len(self.events("server-kicked")), 1)
+        (self.control / "kick-reason").unlink()
+
+        # Session timeout advertises X-CSTP-Session-Timeout, sends DISCONNECT and invalidates the cookie.
+        (self.control / "session-timeout").write_text("1\n")
+        with self.connect_tls() as peer:
+            cookie = self.login(peer)
+            status, headers, _ = self.tunnel(peer, cookie)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("X-CSTP-Session-Timeout"), "1")
+            self.assertEqual(self.read_frame(peer), (5, b"\xb0Session timeout"))
+            self.assertEqual(peer[0].recv(1), b"")
+        self.assertEqual(len(self.events("session-timeout")), 1)
+        with self.connect_tls() as peer:
+            self.assertEqual(self.tunnel(peer, cookie)[0], 401)
 
 
 if __name__ == "__main__":

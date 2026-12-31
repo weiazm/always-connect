@@ -62,6 +62,29 @@ BODY_USER = """<?xml version="1.0" encoding="UTF-8"?>
 </config-auth>
 """
 
+BODY_USER_BANNER = """<?xml version="1.0" encoding="UTF-8"?>
+<config-auth client="vpn" type="auth-request">
+<version who="sg">0.1(1)</version>
+<auth id="main">
+<banner>Authorized access only. Login failed attempts or expired sessions are audited.</banner>
+<message>Please enter your username.</message>
+<form method="post" action="/auth">
+<input type="text" name="username" label="Username:" />
+</form></auth>
+</config-auth>
+"""
+
+BODY_CERT_EXPIRED = """<?xml version="1.0" encoding="UTF-8"?>
+<config-auth client="vpn" type="auth-request">
+<version who="sg">0.1(1)</version>
+<auth id="main">
+<error id="86">Certificate Validation Failure</error>
+<form method="post" action="/auth">
+<select name="group_list" label="GROUP:"><option selected="true">Staff</option><option>Ops</option></select>
+</form></auth>
+</config-auth>
+"""
+
 BODY_PASS = """<?xml version="1.0" encoding="UTF-8"?>
 <config-auth client="vpn" type="auth-request">
 <version who="sg">0.1(1)</version>
@@ -217,10 +240,52 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_html(self, status_code, body):
+        data = body.encode("utf-8")
+        self.close_connection = True
+        self.send_response(status_code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_redirect(self, port):
+        self.close_connection = True
+        self.send_response(302)
+        self.send_header("Location", f"https://127.0.0.1:{port}{self.path}")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        if MODE["redirect_port"]:
+            self._send_redirect(MODE["redirect_port"])
+            return
+        if MODE["html_status"] is not None:
+            self._send_html(MODE["html_status"], "<html><body><h1>Gateway Portal / Maintenance</h1></body></html>")
+            return
+        self.send_error(404)
+
     def do_POST(self):
         sent = self._read_body()
+        if MODE["redirect_port"]:
+            self._send_redirect(MODE["redirect_port"])
+            return
+        if MODE["html_status"] is not None:
+            self._send_html(MODE["html_status"], "<html><body><h1>Gateway Portal / Maintenance</h1></body></html>")
+            return
         if self.path == "/":
-            body = FIRST[MODE["first"]] if MODE["first"] else BODY_GROUPS if MODE["groups"] else (BODY_OTP if MODE["otp"] else BODY_USER)
+            if MODE["cert_expired"]:
+                body = BODY_CERT_EXPIRED
+            elif MODE["first"]:
+                body = FIRST[MODE["first"]]
+            elif MODE["groups"]:
+                body = BODY_GROUPS
+            elif MODE["otp"]:
+                body = BODY_OTP
+            elif MODE["banner_keywords"]:
+                body = BODY_USER_BANNER
+            else:
+                body = BODY_USER
             self._send_xml(body, [
                 "webvpncontext=; expires=Thu, 01 Jan 1970 22:00:00 GMT; "
                 "path=/; Secure; HttpOnly",
@@ -229,11 +294,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.auth_count += 1
             if MODE["otp"]:
                 self._check_code(sent)
+            elif MODE["groups"] and "<username>" in sent and "<password>" in sent:
+                if MODE["hold"]:
+                    time.sleep(MODE["hold"])
+                self._send_xml(BODY_DONE, [
+                    "webvpncontext=%s; Secure; HttpOnly" % MOCK_CONTEXT,
+                    "webvpn=%s; Secure; HttpOnly" % MOCK_COOKIE,
+                ])
             elif self.auth_count == 1:
                 self._send_xml(BODY_PASS, [
                     "webvpncontext=%s; Max-Age=120; Secure; HttpOnly"
                     % MOCK_CONTEXT,
                 ])
+            elif MODE["nonstandard_refusal"] is not None:
+                if MODE["hold"]:
+                    time.sleep(MODE["hold"])
+                msg = MODE["nonstandard_refusal"]
+                refusal_xml = (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<config-auth client="vpn" type="auth-request">\n'
+                    '<auth id="main">'
+                    f'<message>{msg}</message>'
+                    '<form method="post" action="/auth">'
+                    '<input type="password" name="password" label="Password:" />'
+                    '</form></auth></config-auth>\n'
+                )
+                self._send_xml(refusal_xml, [])
             elif MODE["question"] and self.auth_count == 2:
                 if MODE["hold"]:
                     time.sleep(MODE["hold"])
@@ -275,7 +361,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 MODE = {"hold": 0.0, "expire": None, "reject": False, "groups": False, "otp": False,
-        "question": None, "code_hold": 0.0, "first": None}
+        "question": None, "code_hold": 0.0, "first": None,
+        "banner_keywords": False, "cert_expired": False,
+        "nonstandard_refusal": None, "html_status": None, "redirect_port": 0}
 
 
 
@@ -301,9 +389,17 @@ def main():
         MODE["first"] = args[args.index("--first") + 1]
     if "--code-hold" in args:
         MODE["code_hold"] = float(args[args.index("--code-hold") + 1])
+    if "--nonstandard-refusal" in args:
+        MODE["nonstandard_refusal"] = args[args.index("--nonstandard-refusal") + 1]
+    if "--html-status" in args:
+        MODE["html_status"] = int(args[args.index("--html-status") + 1])
+    if "--redirect-port" in args:
+        MODE["redirect_port"] = int(args[args.index("--redirect-port") + 1])
     MODE["reject"] = "--reject-password" in args
     MODE["groups"] = "--groups" in args
     MODE["otp"] = "--otp" in args
+    MODE["banner_keywords"] = "--banner-keywords" in args
+    MODE["cert_expired"] = "--cert-expired-form" in args
     port = int(sys.argv[1])
     cert, key = sys.argv[2], sys.argv[3]
     server = LocalServer(("127.0.0.1", port), Handler)

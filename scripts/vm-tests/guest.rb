@@ -450,7 +450,7 @@ end
 
 GUARDED_FIXTURE_CASES = %w[
   CLI-11 PRX-16 EGR-16 EGR-17 EGR-20 TRF-01 TRF-02
-  PRX-21 PRX-22 PRX-23 PRX-26 PRX-27 PRX-28
+  PRX-21 PRX-22 PRX-23 PRX-26 PRX-27 PRX-28 PRX-41
   CFG-01 CFG-12
   PRX-01 PRX-02 PRX-03 PRX-04 PRX-05 PRX-06 PRX-07 PRX-08 PRX-09 PRX-10 PRX-11 PRX-12 PRX-13 PRX-14 PRX-15
   DIAG-02 DIAG-05 DIAG-12 DIAG-13 OBS-10
@@ -460,7 +460,9 @@ GUARDED_FIXTURE_CASES = %w[
   TUN-02 TUN-06 TUN-08 TUN-09 TUN-10
   OWN-02 OWN-TUN-01 OWN-TUN-02 OWN-TUN-03 OWN-TUN-04 OWN-TUN-05 OWN-TUN-06 OWN-TUN-07 OWN-TUN-08
   OWN-TUN-09 OWN-TUN-10 OWN-TUN-11 OWN-TUN-12 OWN-TUN-13 OWN-TUN-14 OWN-TUN-15 OWN-TUN-16 OWN-TUN-17 OWN-TUN-19 OWN-TUN-20 OWN-TUN-21
-  OWN-TUN-22 OWN-TUN-23 OWN-TUN-24 OWN-TUN-25 OWN-TUN-26 OWN-TUN-27 OWN-TUN-28 OWN-TUN-29 OWN-TUN-30 CHAOS-01 SEC-06
+  OWN-TUN-22 OWN-TUN-23 OWN-TUN-24 OWN-TUN-25 OWN-TUN-26 OWN-TUN-27 OWN-TUN-28 OWN-TUN-29 OWN-TUN-30 OWN-TUN-31 OWN-TUN-32 OWN-TUN-33 OWN-TUN-34 OWN-TUN-35 OWN-TUN-36 OWN-TUN-37 CHAOS-01 SEC-06
+  ENV-02 ENV-03 ENV-04 ENV-06 ENV-07 ENV-08 ENV-10 ENV-11 TIME-01 TIME-02 TIME-03 TIME-04 TIME-05 SOAK-01 SOAK-02
+  EGR-19 EGR-32 SPD-03 LAN-03 SLP-03 ADD-02 TRJ-03 DNS-20 SYS-02
   PUB-01 PUB-02 PUB-03 PUB-04 PUB-05 PUB-06 PUB-07 PUB-08
   UI-02 UI-03 UI-04 UI-05 UI-07 NQ-03
 ].freeze
@@ -484,7 +486,13 @@ def run_registered_case(output, id, system_dns_dir = nil, batch: false)
         public_net_preflight if PUBLIC_NET_CASES.include?(id)
         if GUARDED_FIXTURE_CASES.include?(id)
           evidence = File.join(scratch, 'observed.json')
-          run_timeout = id == 'CHAOS-01' ? '470' : '360'
+          run_timeout = case id
+                        when 'SOAK-02' then '3550'
+                        when 'SOAK-01' then '560'
+                        when 'CHAOS-01' then '470'
+                        when 'ENV-10' then '480'
+                        else '360'
+                        end
           begin
             cli('run', '--timeout', run_timeout, '--max-offline', '50', '--', RUBY, __FILE__,
                 'registered-child', id, scratch, evidence, check_failed_run_cleanup: batch)
@@ -495,6 +503,14 @@ def run_registered_case(output, id, system_dns_dir = nil, batch: false)
               # A partial observation cannot replace the cleanup failure.
             end
             raise
+          ensure
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+            while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+              _, _, st = Open3.capture3('/bin/launchctl', 'print', 'system/com.alwaysconnect.app.network-fallback')
+              break unless st.success?
+
+              sleep 0.15
+            end
           end
           result = JSON.parse(File.read(evidence))
         else
@@ -611,6 +627,15 @@ when 'cstp-select-identity'
               '-data', JSON.generate(settings).unpack1('H*'))
     end
   end
+when 'cstp-restore-settings'
+  path = ARGV.fetch(0)
+  check(ARGV.size == 1 && File.file?(path), 'Expected a saved settings snapshot file')
+  settings = JSON.parse(File.read(path)).fetch('settings')
+  reopen_app do
+    command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'appSettings',
+            '-data', JSON.generate(settings).unpack1('H*'))
+  end
+  cli('config', 'import', path, '--snapshot')
 when 'reopen-ui'
   reopen_app do
     command('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', 'vm-ui')

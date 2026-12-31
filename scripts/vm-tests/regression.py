@@ -13,7 +13,7 @@ SCHEMA = 1
 MODES = {"all", "resume", "rerun-failed"}
 FAILURES = {"fail", "flaky", "inject-failed", "blocked"}
 RESULTS = FAILURES | {"pass"}
-WORKER_PROGRESS = ("vm_counts", "queued", "guest_macos", "sample_error", "host_connectivity")
+WORKER_PROGRESS = ("vm_counts", "queued", "guest_macos", "sample_error", "host_connectivity", "host_load")
 
 
 def load(work):
@@ -183,6 +183,12 @@ def _apply_report(state, report):
             row.update(status=status, sha=state["sha"], candidate=state["candidate"],
                        notes=incoming.get("notes"), attempts=deepcopy(incoming.get("attempts", [])),
                        observed=deepcopy(incoming.get("observed")), evidence=deepcopy(incoming.get("evidence", [])))
+            if incoming.get("dirty_cleanup"):
+                row["dirty_cleanup"] = True
+                row["dirty_errors"] = deepcopy(incoming.get("dirty_errors", []))
+            else:
+                row.pop("dirty_cleanup", None)
+                row.pop("dirty_errors", None)
             if incoming.get("env_reason"):
                 row["env_reason"] = incoming["env_reason"]
             else:
@@ -200,6 +206,26 @@ def _apply_report(state, report):
         state.setdefault("guest_boots", {}).update(report["guest_boots"])
 
 
+def _slow_reruns(rows):
+    """Attempts set aside because the machine was slow, not the App (DESIGN §179)."""
+    found = []
+    for case_id, row in rows.items():
+        for attempt in row.get("attempts") or []:
+            spike = attempt.get("host_load_spike") if attempt.get("host_busy") else None
+            if spike is None:
+                continue
+            slow = spike.get("guest_slow") or {}
+            normal, seen = slow.get("baseline_ms"), slow.get("median_ms")
+            found.append({
+                "id": case_id, "final_status": row["status"], "started_at": attempt.get("started_at"),
+                "times_slower": round(seen / normal, 1) if normal and seen else None,
+                "load1": spike.get("peak_load1"), "vm_pressure_level": spike.get("peak_vm_pressure_level"),
+                "swap_used_mb": spike.get("swap_used_mb"), "swapin_mb_s": spike.get("swapin_mb_s"),
+                "notes": attempt.get("notes"),
+            })
+    return found
+
+
 def _pending(state):
     completed = set(state["completed_case_ids"])
     return [case_id for case_id in state["selected_case_ids"] if case_id not in completed]
@@ -208,16 +234,28 @@ def _pending(state):
 def _summarize(state):
     rows = state["cases"]
     request = state["last_request"]
-    counts = Counter(row["status"] for row in rows.values()
-                     if (row["sha"], row["candidate"]) == (request["sha"], request["candidate"]))
+    current_key = (request["sha"], request["candidate"])
+    current_rows = {case_id: row for case_id, row in rows.items()
+                    if (row["sha"], row["candidate"]) == current_key}
+    counts = Counter(row["status"] for row in current_rows.values())
     samples = state["vm_counts"]
     boots = state.get("guest_boots", {})
     durations = [seconds for seconds in boots.values() if seconds is not None]
+    load_snap = state.get("host_load") or {}
     return {
         "selected": len(state["selected_case_ids"]), "completed": len(state["completed_case_ids"]),
         "pending_case_ids": _pending(state),
         "same_candidate_counts": {status: counts[status] for status in sorted(RESULTS)},
-        "remaining_failure_ids": [case_id for case_id, row in rows.items() if row["status"] in FAILURES],
+        "remaining_failure_ids": [case_id for case_id, row in current_rows.items() if row["status"] in FAILURES],
+        "dirty_cleanup_ids": [case_id for case_id, row in current_rows.items() if row.get("dirty_cleanup")],
+        "order_seed": state.get("options", {}).get("order_seed"),
+        "host_load_wait_seconds": load_snap.get("total_wait_seconds", 0.0),
+        "host_load_wait_warning": bool(load_snap.get("cumulative_wait_warning")),
+        "host_load_wait_warning_message": load_snap.get("cumulative_wait_warning_message"),
+        "host_busy_rerun_ids": list(load_snap.get("host_busy_rerun_ids", [])),
+        "slow_reruns": _slow_reruns(current_rows),
+        "host_sleep_rerun_ids": list(load_snap.get("host_sleep_rerun_ids", [])),
+        "host_sleep_events": list(load_snap.get("sleep_events", [])),
         "missing_entrance_ids": [case_id for case_id, row in rows.items() if row["missing_entrance_reason"]],
         "slots": {"capacity": state["slots"], "last_vm_count": samples[-1]["count"] if samples else None,
                   "peak_vm_count": max((sample["count"] for sample in samples), default=None),
@@ -244,7 +282,15 @@ def machine_summary(state):
         "schema": 2, "sha": state["sha"], "candidate": state["candidate"], "phase": state["phase"],
         "run_id": f"{request['started_at']}-{request['sha'][:8]}",
         "gate_verdict": verdict, "duration_sec": round(duration.total_seconds(), 2),
-        "tier": state.get("options", {}).get("tier", "full"), "exit_code": state["exit_code"],
+        "tier": state.get("options", {}).get("tier", "full"),
+        "order_seed": summary.get("order_seed"),
+        "dirty_cleanup_ids": summary.get("dirty_cleanup_ids", []),
+        "host_load_wait_seconds": summary.get("host_load_wait_seconds", 0.0),
+        "host_load_wait_warning": bool(summary.get("host_load_wait_warning")),
+        "host_busy_rerun_ids": summary.get("host_busy_rerun_ids", []),
+        "slow_reruns": summary.get("slow_reruns", []),
+        "host_sleep_rerun_ids": summary.get("host_sleep_rerun_ids", []),
+        "exit_code": state["exit_code"],
         "selected": summary["selected"], "completed": summary["completed"], "pending": len(summary["pending_case_ids"]),
         "guest": summary["same_candidate_counts"], "host_mock": dict(outcomes),
         "real_mac_pending": state.get("real_mac_count"),
@@ -287,11 +333,26 @@ def _markdown(state):
     lines = [
         "# 虚拟机回归", "",
         f"候选 `{request['sha'][:12]}` · {phases[state['phase']]} · {verdict[short['gate_verdict']]}",
-        f"`{request['mode']}` · 本次触发后 {short['duration_sec']:.1f} 秒 · 真机待另验 {short['real_mac_pending'] or 0} 条。",
+        f"`{request['mode']}` · tier `{short['tier']}`"
+        + (f" · order_seed `{short['order_seed']}`" if short.get("order_seed") is not None else "")
+        + f" · 本次触发后 {short['duration_sec']:.1f} 秒 · 真机待另验 {short['real_mac_pending'] or 0} 条。",
         f"当前候选通过 **{counts['pass']}/{len(rows)}** 条来宾用例。",
         f"所选用例已出结果 **{summary['completed']}/{summary['selected']}**，本次启动时待跑 {len(state['case_ids'])} 条。",
         f"来宾槽位 {slots['capacity']}，观测峰值 {slots['peak_vm_count'] if slots['peak_vm_count'] is not None else '待采样'}。",
     ]
+    slow = summary.get("slow_reruns") or []
+    if slow:
+        rerun = {item["id"] for item in slow}
+        passed = sum(row["status"] == "pass" for case_id, row in rows.items() if case_id in rerun)
+        lines.append(f"其中 {passed} 条是环境慢、重跑后才通过的，不算一次通过；明细见「环境慢而重跑」。")
+    if summary.get("dirty_cleanup_ids"):
+        lines.append(f"收拾不干净的用例（已判定失败并换克隆）：{ids(summary['dirty_cleanup_ids'])}。")
+    if summary.get("host_load_wait_warning"):
+        wait_sec = summary.get("host_load_wait_seconds", 0.0)
+        warn_text = summary.get("host_load_wait_warning_message") or f"整轮宿主机过载等待累计 {wait_sec:.1f} 秒（已超 10 分钟）"
+        lines.append(f"**[警告] {warn_text}**")
+    elif summary.get("host_load_wait_seconds", 0.0) > 0:
+        lines.append(f"宿主机过载等待累计 {summary['host_load_wait_seconds']:.1f} 秒（不计入用例耗时）。")
     if request["no_op_reason"]:
         lines.append("本次未启动来宾。")
     if boots["started"]:
@@ -313,6 +374,14 @@ def _markdown(state):
         lines.append(f"- `{case_id}` · {row['status']} · `{row['sha'][:12]}`{note}")
     if not summary["remaining_failure_ids"]:
         lines.append("暂无失败记录。")
+    if slow:
+        lines.extend(["", f"## 环境慢而重跑（{len(rerun)}）", ""])
+        for item in slow:
+            times = f"慢了 {item['times_slower']} 倍" if item["times_slower"] else "没有测虚拟机内的快慢"
+            swap = f"，交换区已用 {item['swap_used_mb'] / 1024:.1f} GiB" if item["swap_used_mb"] is not None else ""
+            speed = f"，换入 {item['swapin_mb_s']} MB/s" if item["swapin_mb_s"] is not None else ""
+            lines.append(f"- `{item['id']}` · 重跑结果 {item['final_status']} · {times} · 负载 {item['load1']}，"
+                         f"内存压力 {item['vm_pressure_level']} 级{swap}{speed} · {plain(item['notes'] or '')}")
     missing = summary["missing_entrance_ids"]
     lines.extend(["", f"## 缺逐条入口（{len(missing)}）", "", ids(missing)])
     pending_notes = [case_id for case_id in summary["pending_case_ids"] if rows.get(case_id, {}).get("pending_reason")]

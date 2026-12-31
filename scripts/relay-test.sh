@@ -26,9 +26,14 @@ W=$(mktemp -d /tmp/ac-relay.XXXXXX)
 # The relay's log goes here, not into the user's ~/Library/Logs.
 export ALWAYSCONNECT_RELAY_LOG="$W/relay.log"
 PIDS=()
+DONE=0
 cleanup() {
+    local rc=$?
+    set +e
     for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
     rm -rf "$W"
+    [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1
+    exit "$rc"
 }
 trap cleanup EXIT
 FAILS=0
@@ -37,12 +42,15 @@ fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
 ssl() { /usr/bin/openssl "$@" >/dev/null 2>&1; }
 
 # The relay's plaintext side and DTLS channel are Rust (§32.7); their
-# unit checks are cargo tests (core/src/relay.rs).
-(cd "$ROOT/core" && cargo build --release --quiet)
+# unit checks are cargo tests (core/src/relay.rs). Build with --features
+# test-stubs into an isolated target dir so ALWAYSCONNECT_RELAY_LOG is
+# enabled here without polluting core/target/release (DESIGN §149).
+(cd "$ROOT/core" && CARGO_TARGET_DIR="$ROOT/core/target-test-stubs" cargo build --release --features test-stubs --quiet)
 swiftc -parse-as-library -module-name RelayHarness \
-    "$ROOT/Sources/App/CertificateRelay.swift" "$ROOT/Sources/Shared/GatewayAddress.swift" \
+    "$ROOT/Sources/App/CertificateRelay.swift" "$ROOT/Sources/App/CertificateRelay+Port.swift" \
+    "$ROOT/Sources/Shared/GatewayAddress.swift" \
     "$ROOT/Sources/Shared/Observability.swift" "$ROOT/Sources/Shared/PhysicalConnectivity.swift" \
-    "$ROOT/core/scripts/RelayHarness.swift" "$ROOT/core/target/release/libalwaysconnect_core.a" \
+    "$ROOT/core/scripts/RelayHarness.swift" "$ROOT/core/target-test-stubs/release/libalwaysconnect_core.a" \
     -o "$W/RelayHarness" 2>&1 | grep -v -e warning -e "built for newer" || true
 [ -x "$W/RelayHarness" ] || { echo "FAIL relay harness build"; exit 1; }
 
@@ -68,7 +76,7 @@ ssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost \
     -addext subjectAltName=DNS:localhost -keyout untrusted.key -out untrusted.pem
 issue company clientAuth
 issue stranger clientAuth
-for who in company stranger; do
+for who in company stranger untrusted; do
     ssl pkcs12 -export -inkey "$who.key" -in "$who.pem" -out "$who.p12" -passout pass:test \
         -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
 done
@@ -77,13 +85,17 @@ done
 cp "$W/support/relay/client.key" relay-client.key
 [ -s relay-client.pem ] && [ -s relay-client.key ] || { echo "FAIL relay client identity"; exit 1; }
 
+# 1b (§160): rapid stop->start on the same port, transient EADDRINUSE retry,
+# genuine external port-in-use error, and stop() during retry wait.
+"$W/RelayHarness" port-lifecycle company.p12 test ca.der relay-client.pem || FAILS=$((FAILS + 1))
+
 start_relay() { # listen upstream [identity.p12 [renewal.p12 [mode]]] -> sets RELAY_IP RELAY_PIN RELAY_PID
     "$W/RelayHarness" relay "${3:-company.p12}" test ca.der "$1" "$2" relay-client.pem ${4:+"$4"} ${5:+"$5"} \
         > "$W/relay-$1.out" 2>&1 &
     RELAY_PID=$!
     PIDS+=($RELAY_PID)
     for _ in $(seq 1 40); do grep -q "^READY\|^SKIP" "$W/relay-$1.out" && break; sleep 0.25; done
-    if grep -q "^SKIP" "$W/relay-$1.out"; then echo "SKIP relay: $(cat "$W/relay-$1.out")"; exit 0; fi
+    if grep -q "^SKIP" "$W/relay-$1.out"; then echo "SKIP relay: $(cat "$W/relay-$1.out")"; DONE=1; exit 0; fi
     read -r _ RELAY_IP RELAY_PIN < <(grep "^READY" "$W/relay-$1.out")
     [ -n "${RELAY_PIN:-}" ] || { echo "FAIL relay start: $(cat "$W/relay-$1.out")"; exit 1; }
 }
@@ -114,6 +126,40 @@ python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4473 4474 "$D" c
 grep -q "client certificate removed: switched" "$W/relay.log" &&
     pass "relay log records switch after certificate removal" || fail "relay log: no removal switch recorded"
 
+# 3c-expired-no-renewal (TIME-04): an expired certificate with no valid renewal
+# rejected at the TLS layer surfaces the dated expiry notice to the App.
+start_relay 4485 4486 untrusted.p12 untrusted.p12 expired-no-renewal
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4485 4486 "$D" untrusted >/dev/null 2>&1 || true
+sleep 0.2
+grep -q "CLIENT_CERT_EXPIRED 公司登录证书已于 .* 过期" "$W/relay-4485.out" &&
+    pass "expired client certificate TLS rejection surfaces dated expiry notice" ||
+    { fail "expired client certificate TLS rejection did not emit CLIENT_CERT_EXPIRED notice"; cat "$W/relay-4485.out"; }
+
+# Normal carried connections that never reported expiry must NOT emit CLIENT_CERT_EXPIRED cleared
+# (otherwise a carried auth-rejection HTTP reply would wipe "账号或密码被拒绝").
+! grep -q "^CLIENT_CERT_EXPIRED " "$W/relay-4461.out" && ! grep -q "^CLIENT_CERT_EXPIRED " "$W/relay-4467.out" &&
+    pass "normal carried connections never emit spurious CLIENT_CERT_EXPIRED clear" ||
+    { fail "normal carried connection emitted spurious CLIENT_CERT_EXPIRED"; cat "$W/relay-4461.out" "$W/relay-4467.out"; }
+
+# 3c-expired-then-renewed: once expired notice is reported, switching to a valid renewal
+# clears it exactly once and subsequent carried connections emit nothing more.
+rm -f "$D/company.p12.renew-now"
+start_relay 4487 4488 untrusted.p12 company.p12 expired-then-renewed
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4487 4488 "$D" untrusted >/dev/null 2>&1 || true
+sleep 0.3
+touch "$D/company.p12.renew-now"
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4487 4488 "$D" company || FAILS=$((FAILS + 1))
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" presents 4487 4488 "$D" company || FAILS=$((FAILS + 1))
+sleep 0.2
+EXPIRED_LINES=$(grep -c "^CLIENT_CERT_EXPIRED 公司登录证书已于 " "$W/relay-4487.out" || true)
+CLEARED_LINES=$(grep -c "^CLIENT_CERT_EXPIRED cleared$" "$W/relay-4487.out" || true)
+if [ "$EXPIRED_LINES" -ge 1 ] && [ "$CLEARED_LINES" -eq 1 ]; then
+    pass "expired notice clears exactly once after switching to a valid certificate"
+else
+    fail "expected expired>=1 and cleared==1, got expired=$EXPIRED_LINES cleared=$CLEARED_LINES"
+    cat "$W/relay-4487.out"
+fi
+
 # 3d (F-08): refused or reset gateway handshakes also count toward §30.6 failover;
 # rejected gateway certificates never do.
 start_relay 4469 4470
@@ -133,6 +179,14 @@ grep -q "^GATEWAY_UNREACHABLE 127.0.0.1$" "$W/relay-4471.out" &&
 grep -q "^GATEWAY_UNREACHABLE" "$W/relay-4461.out" &&
     fail "rejected gateway certificate must not trigger failover" ||
     pass "rejected gateway certificate does not trigger failover"
+
+# §175.7: what the gateway did before it answered again does not count any more.
+start_relay 4491 4492 company.p12 company.p12 ask-again
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" back_again 4491 4492 "$D" "$RELAY_PID" || FAILS=$((FAILS + 1))
+sleep 0.2
+[ "$(grep -c "^ASKED$" "$W/relay-4491.out")" = 2 ] && [ "$(grep -c "^GATEWAY_UNREACHABLE" "$W/relay-4491.out")" = 2 ] &&
+    pass "a gateway that answers again, with its connection still open, is no longer called silent" ||
+    { fail "silence from before the gateway came back still counts"; cat "$W/relay-4491.out"; }
 
 # 3e (F-16): only relax the handshake deadline and show key-permission wait
 # when positive evidence confirms SecurityAgent is on screen.
@@ -197,14 +251,14 @@ start_relay 4463 4464
 OCARG=(); [ -n "${ALWAYSCONNECT_TEST_OPENCONNECT:-}" ] && OCARG=(--openconnect "$ALWAYSCONNECT_TEST_OPENCONNECT")
 # Direct OpenConnect, using a test CA which did not sign this gateway.
 printf 'testpass\n' | "$HELPER" run-once --server https://localhost:4464 --user testuser ${OCARG[@]+"${OCARG[@]}"} \
-    --cafile untrusted.pem --max-attempts 1 --no-routes --cookie-store "$W/rejected.json" --support-dir "$W/direct-rejected" > "$W/rejected.out" 2>&1
+    --cafile untrusted.pem --script /usr/bin/true --max-attempts 1 --no-routes --cookie-store "$W/rejected.json" --support-dir "$W/direct-rejected" > "$W/rejected.out" 2>&1
 if grep -q '^STATE .*Cisco 网关证书校验失败' "$W/rejected.out" && ! grep -q '^STATE connected ' "$W/rejected.out"; then
     pass "direct engine reports the gateway certificate failure before connection"
 else
     fail "direct engine certificate failure status"
 fi
 printf 'testpass\n' | "$HELPER" run-once --server https://localhost:4463 --user testuser ${OCARG[@]+"${OCARG[@]}"} \
-    --relay-ip "$RELAY_IP" --relay-pin "$RELAY_PIN" --max-attempts 3 --no-routes --debug-child-output \
+    --relay-ip "$RELAY_IP" --relay-pin "$RELAY_PIN" --script /usr/bin/true --max-attempts 3 --no-routes --debug-child-output \
     --cookie-store "$W/session.json" --support-dir "$W/support" > "$W/engine.out" 2>&1 &
 RP=$!
 ( sleep 120; kill $RP 2>/dev/null ) & WP=$!
@@ -227,9 +281,10 @@ grep -qE 'testpass|mockcookie123|webvpn=' "$W/relay.log" && fail "relay log leak
     pass "relay log carries no password or cookie"
 # Straight to the mock without the relay: refused for want of a certificate.
 printf 'testpass\n' | "$HELPER" run-once --server https://127.0.0.1:4464 --user testuser --cafile ca.pem \
-    --max-attempts 1 --no-routes --cookie-store "$W/direct.json" --support-dir "$W/direct" > "$W/direct.out" 2>&1
+    --script /usr/bin/true --max-attempts 1 --no-routes --cookie-store "$W/direct.json" --support-dir "$W/direct" > "$W/direct.out" 2>&1
 grep -q "credential password" "$W/direct.out" && ! grep -q mockcookie123 "$W/direct.json" 2>/dev/null &&
     pass "without the relay the gateway refuses openconnect" || fail "direct login unexpectedly worked"
 
 echo "relay FAILS=$FAILS"
-[ "$FAILS" = 0 ]
+[ "$FAILS" = 0 ] || exit 1
+DONE=1

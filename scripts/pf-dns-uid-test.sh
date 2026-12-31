@@ -23,6 +23,7 @@ cleanup() {
     if [ -n "$SERVER" ]; then kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true; fi
     rm -rf "$WORK"
     if [ "$errors" != 0 ]; then echo 'FAIL UID harness cleanup not confirmed'; status=1; fi
+    [ "$TEST_OK" = 1 ] || [ "$status" != 0 ] || status=1
     if [ "$status" = 0 ] && [ "$TEST_OK" = 1 ]; then echo 'PASS kernel DNS UID barrier and cleanup'; fi
     exit "$status"
 }
@@ -68,7 +69,7 @@ probe() {
     args=(-n -w 1); if [ "$proto" = udp ]; then args+=(-u); else args+=(-G 2); fi
     if [ "$who" = root ]; then command=(sudo -n /usr/bin/nc); else command=(/usr/bin/nc); fi
     code=0
-    reply=$(printf uid-query | "${command[@]}" "${args[@]}" 127.0.0.1 "$PORT" 2> "$WORK/$stage-$who-$proto.err") || code=$?
+    reply=$(printf uid-query | ${command[@]+"${command[@]}"} ${args[@]+"${args[@]}"} 127.0.0.1 "$PORT" 2> "$WORK/$stage-$who-$proto.err") || code=$?
     PROBE_REPLY=$reply; PROBE_CODE=$code
     if grep -Eiq 'permission denied|too many open files|invalid|illegal|not found|not permitted' "$WORK/$stage-$who-$proto.err"; then
         cat "$WORK/$stage-$who-$proto.err" >&2; echo 'Probe could not be initiated' >&2; exit 1

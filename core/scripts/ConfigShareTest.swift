@@ -8,6 +8,8 @@ import Foundation
 // MARK: - Stand-ins for the App pieces that talk to the service
 
 final class HelperClient {
+    var loginSettingsSaves = 0
+    func loginSettingsSaved() { loginSettingsSaves += 1 }
     enum State { case disconnected, connected }
     static let shared = HelperClient()
     var state = State.disconnected
@@ -75,7 +77,7 @@ struct ConfigShareTest {
     }
 
     static func main() {
-        precondition(AppGroups.suiteName.hasPrefix("com.example."), "the test must not use the App's own settings")
+        precondition(AppGroups.suiteName.hasPrefix("/"), "the test must not use the App's own settings")
         let legacyDNS = try? JSONDecoder().decode(DNSOverride.self, from: Data(#"{"primary":"203.0.113.53","companyFallback":true}"#.utf8))
         check("the old fallback preference selects tunnel DNS", legacyDNS?.fallback?.target == .tunnel)
         let legacyTunnel = try? JSONDecoder().decode(TunnelDNSSettings.self,
@@ -432,6 +434,39 @@ struct ConfigShareTest {
               CiscoProfiles.resolve("VPN-Uninstalled") == "gone.example.com"
               && CiscoProfiles.resolve("VPN-Unknown") == "VPN-Unknown"
               && CiscoProfiles.resolve("vpn.example.com") == "vpn.example.com")
+
+        // Share import normalizes NFD combining-diacritic domains to NFC before Rust core validation,
+        // and rejects uncomposable combining marks with a clear Chinese reason.
+        wipe()
+        let nfdTOML = """
+        [file]
+        kind = "alwaysconnect-share"
+        format = 2
+        [split.direct]
+        rules = ["mu\u{0308}nchen.de", "z\u{0308}.example"]
+        exceptions = ["full:e\u{0301}cole.fr"]
+        [tunnel_dns]
+        rules = ["man\u{0303}ana.com"]
+        [tunnel_dns.dns]
+        primary = "1.1.1.1"
+        doh = false
+        """
+        let nfdPreview = ConfigShare.preview(nfdTOML)
+        check("share preview normalizes NFD domains to NFC UTF-8 and skips uncomposable combining mark",
+              nfdPreview?.ok == true
+              && (nfdPreview?.direct?.rules.contains { Array($0.text.utf8) == Array("m\u{00FC}nchen.de".utf8) } == true)
+              && (nfdPreview?.direct?.exceptions.contains { Array($0.text.utf8) == Array("full:\u{00E9}cole.fr".utf8) } == true)
+              && (nfdPreview?.tunnel_dns?.rules.contains { Array($0.text.utf8) == Array("ma\u{00F1}ana.com".utf8) } == true)
+              && (nfdPreview?.skipped.contains { $0.contains("组合音标") } == true))
+        var nfdImported: ConfigShare.Outcome?
+        let nfdChoices = ConfigShare.Choices(direct: true, proxies: false, egress: false, cisco: false, general: false, tunnelDNS: true)
+        ConfigShare.importNow(nfdTOML, choices: nfdChoices) { nfdImported = $0 }
+        let afterNFD = ProfileStore.loadAppSettings()
+        check("share import stores NFC UTF-8 bytes in settings",
+              nfdImported?.undo != nil
+              && (afterNFD.directSites?.flatMap(\.domains).contains { Array($0.utf8) == Array("m\u{00FC}nchen.de".utf8) } == true)
+              && (afterNFD.directExceptions?.contains { Array($0.utf8) == Array("full:\u{00E9}cole.fr".utf8) } == true)
+              && (afterNFD.tunnelDNS?.rules.contains { Array($0.utf8) == Array("ma\u{00F1}ana.com".utf8) } == true))
 
         wipe()
         print(fails == 0 ? "config-share: all passed" : "config-share: \(fails) failed")

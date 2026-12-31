@@ -85,6 +85,10 @@ final class CertificateRelay {
     /// Called on the relay queue when waiting for the user to approve
     /// using the client certificate's private key in the keychain (F-16).
     var onKeyPermissionChanged: ((Bool) -> Void)?
+    /// Called on the relay queue when the gateway rejects an expired client
+    /// certificate at the TLS layer with no valid renewal in the keychain
+    /// (TIME-04), or with `nil` once a valid certificate is active again.
+    var onClientCertificateExpired: ((String?) -> Void)?
     /// Handshake budgets (overridable in the relay harness to test F-16 quickly).
     var gatewaySilentTimeout: TimeInterval = 10
     var handshakeMaxTimeout: TimeInterval = 20
@@ -146,7 +150,7 @@ final class CertificateRelay {
         }
     }
 
-    private static let log = Logger(subsystem: "com.alwaysconnect.app", category: "relay")
+    static let log = Logger(subsystem: "com.alwaysconnect.app", category: "relay")
 
     let host: String
     let port: UInt16
@@ -158,18 +162,37 @@ final class CertificateRelay {
     private let renewal: (() -> ClientIdentity?)?
     private let isPresent: ((String) -> Bool)?
     private var reportedNoRenewal = false
+    private var clientExpiredMessage: String?
+    private var notifiedClientCertExpired = false
+
+    /// Clears `lastError` on `incoming == nil` only when still showing the
+    /// exact expired-cert notice, never wiping password/approval errors.
+    static func applyClientCertificateExpiredNotice(currentLastError: String?, activeNotice: inout String?, incoming: String?) -> String? {
+        if let incoming { activeNotice = incoming; return incoming }
+        let previous = activeNotice
+        activeNotice = nil
+        return (previous != nil && currentLastError == previous) ? nil : currentLastError
+    }
     private let upstreamPort: UInt16
     private let anchor: SecCertificate?
-    private let queue = DispatchQueue(label: "com.alwaysconnect.app.relay")
-    private var listenerIdentity: sec_identity_t?
-    private var gatewayIp: String? {
+    let queue = DispatchQueue(label: "com.alwaysconnect.app.relay")
+    var listenerIdentity: sec_identity_t?
+    var gatewayIp: String? {
         didSet {
             endpointLock.lock()
             endpoint = gatewayIp.map { "\($0):\(upstreamPort)" }
             endpointLock.unlock()
         }
     }
-    private var listener: NWListener?
+    var listener: NWListener?
+    let portToken = RelayPortBook.shared.newToken()
+    var bindRetryDelays: [TimeInterval] = [0.05, 0.1, 0.15, 0.25, 0.4, 0.5]
+    var bindRetryWork: DispatchWorkItem?
+    var cancelPortWait: (() -> Void)?
+    var pendingStartFinish: ((Error?) -> Void)?
+    private var startRequested = false
+    private var stoppedFlag = false
+    var isStopped: Bool { endpointLock.lock(); defer { endpointLock.unlock() }; return stoppedFlag }
     private var pairs: [ObjectIdentifier: Pair] = [:]
     private var pairCount = 0
 
@@ -185,7 +208,7 @@ final class CertificateRelay {
     var activeCertificateDigest: String {
         endpointLock.lock(); defer { endpointLock.unlock() }; return activeDigest
     }
-    private let endpointLock = NSLock()
+    let endpointLock = NSLock()
     private var endpoint: String?
     private var activeIdentity: IssuerSubject?
     private var activeDigest = ""
@@ -506,62 +529,33 @@ final class CertificateRelay {
         return String(cString: raw)
     }
 
+    static func listenerFailureReason(port: UInt16, addressInUse: Bool) -> String {
+        let reason: String
+        if addressInUse {
+            reason = "本机 \(port) 端口被其他程序占用，转接无法启动"
+        } else {
+            reason = "本机转接启动失败"
+        }
+        return reason
+    }
+
     /// Listens on 127.0.0.1:<port>, accepting only `clientCertificate`
     /// (DER, from the Helper). Completion on the relay queue.
     func start(clientCertificate: Data, completion: @escaping (Error?) -> Void) {
-        queue.async {
-            guard let identity = self.listenerIdentity, self.gatewayIp != nil else {
-                completion(RelayError.certificate)
-                return
-            }
-            let tls = NWProtocolTLS.Options()
-            let options = tls.securityProtocolOptions
-            sec_protocol_options_set_local_identity(options, identity)
-            sec_protocol_options_set_peer_authentication_required(options, true)
-            sec_protocol_options_set_verify_block(options, { _, trust, complete in
-                let object = sec_trust_copy_ref(trust).takeRetainedValue()
-                let leaf = (SecTrustCopyCertificateChain(object) as? [SecCertificate])?.first
-                complete(leaf.map { SecCertificateCopyData($0) as Data == clientCertificate } ?? false)
-            }, self.queue)
-            let parameters = NWParameters(tls: tls)
-            parameters.requiredLocalEndpoint = .hostPort(
-                host: "127.0.0.1", port: NWEndpoint.Port(rawValue: self.port)!)
-            let listener: NWListener
-            do {
-                listener = try NWListener(using: parameters)
-            } catch {
-                completion(RelayError.listener("本机转接启动失败"))
-                return
-            }
-            var reported = false
-            listener.stateUpdateHandler = { [weak self] state in
-                switch state {
-                case .ready:
-                    if !reported { reported = true; completion(nil) }
-                case .failed(let error):
-                    Self.log.error("relay listener failed: \(String(describing: error), privacy: .public)")
-                    let reason: String
-                    if case .posix(let code) = error, code == .EADDRINUSE {
-                        reason = "本机 \(self?.port ?? 0) 端口被其他程序占用，转接无法启动"
-                    } else {
-                        reason = "本机转接启动失败"
-                    }
-                    if !reported { reported = true; completion(RelayError.listener(reason)) }
-                    self?.stopLocked()
-                default:
-                    break
-                }
-            }
-            listener.newConnectionHandler = { [weak self] connection in
-                self?.accept(connection)
-            }
-            self.listener = listener
-            listener.start(queue: self.queue)
-            self.watchNetwork()
-        }
+        endpointLock.lock()
+        startRequested = true
+        endpointLock.unlock()
+        startListener(clientCertificate: clientCertificate, completion: completion)
     }
 
     func stop() {
+        let markClosing: Bool
+        endpointLock.lock()
+        let alreadyStopped = stoppedFlag
+        stoppedFlag = true
+        markClosing = startRequested && !alreadyStopped
+        endpointLock.unlock()
+        if markClosing { RelayPortBook.shared.markClosing(port: port, token: portToken) }
         queue.async { self.stopLocked() }
     }
 
@@ -570,7 +564,7 @@ final class CertificateRelay {
     /// publishes a usable new path.
     private var pathMonitor: NWPathMonitor?
 
-    private func watchNetwork() {
+    func watchNetwork() {
         // The physical network only: our own tunnel coming and going is
         // not a change of network (the relay itself needs macOS 15).
         let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
@@ -585,11 +579,23 @@ final class CertificateRelay {
         pathMonitor = monitor
     }
 
-    private func stopLocked() {
+    func stopLocked() {
+        cancelPortWait?()
+        cancelPortWait = nil
+        bindRetryWork?.cancel()
+        bindRetryWork = nil
         pathMonitor?.cancel()
         pathMonitor = nil
-        listener?.cancel()
-        listener = nil
+        if let active = listener {
+            listener = nil
+            active.cancel()
+        } else {
+            RelayPortBook.shared.release(port: port, token: portToken)
+        }
+        if let finish = pendingStartFinish {
+            pendingStartFinish = nil
+            finish(RelayError.listener(Self.listenerFailureReason(port: port, addressInUse: false)))
+        }
         for pair in pairs.values { pair.close("relay stopped") }
         pairs.removeAll()
     }
@@ -598,29 +604,53 @@ final class CertificateRelay {
     /// With the automatic choice, an expired or removed identity is swapped
     /// for the best valid candidate in the keychain at the next connection.
     private func identityForNextConnection() -> SecIdentity {
-        guard let renewal else { return clientIdentity }
         let expired = clientExpires.map { $0 <= Date() } ?? false
+        guard let renewal else {
+            if expired, let expires = clientExpires {
+                clientExpiredMessage = Self.expiredMessage(expires: expires, manual: true)
+                if !reportedNoRenewal {
+                    reportedNoRenewal = true
+                    RelayLog.write("manual client certificate expired")
+                }
+            } else {
+                clientExpiredMessage = nil
+            }
+            return clientIdentity
+        }
         let removed = !expired && !clientDigest.isEmpty && (isPresent.map { !$0(clientDigest) } ?? false)
-        guard expired || removed else { return clientIdentity }
+        guard expired || removed else {
+            clientExpiredMessage = nil
+            return clientIdentity
+        }
         if let fresh = renewal(), (fresh.expires ?? .distantFuture) > Date() {
             clientIdentity = fresh.identity
             clientExpires = fresh.expires
             clientDigest = fresh.digest
             setActiveIdentity(digest: fresh.digest, issuer: fresh.issuerDigest, subject: fresh.subjectDigest)
             reportedNoRenewal = false
+            clientExpiredMessage = nil
+            if notifiedClientCertExpired {
+                notifiedClientCertExpired = false
+                onClientCertificateExpired?(nil)
+            }
             RelayLog.write(removed
                 ? "client certificate removed: switched to another valid one in the keychain"
                 : "client certificate expired: switched to the newest valid one in the keychain")
-        } else if !reportedNoRenewal {
-            reportedNoRenewal = true
-            RelayLog.write(removed
-                ? "client certificate removed and the keychain has no valid one"
-                : "client certificate expired and the keychain has no valid one")
+        } else {
+            if expired, let expires = clientExpires {
+                clientExpiredMessage = Self.expiredMessage(expires: expires, manual: false)
+            }
+            if !reportedNoRenewal {
+                reportedNoRenewal = true
+                RelayLog.write(removed
+                    ? "client certificate removed and the keychain has no valid one"
+                    : "client certificate expired and the keychain has no valid one")
+            }
         }
         return clientIdentity
     }
 
-    private func accept(_ incoming: NWConnection) {
+    func accept(_ incoming: NWConnection) {
         guard let ip = gatewayIp else { incoming.cancel(); return }
         let tls = NWProtocolTLS.Options()
         let options = tls.securityProtocolOptions
@@ -694,11 +724,23 @@ final class CertificateRelay {
             let after = self.keyPermissionPairs > 0
             if before != after { self.onKeyPermissionChanged?(after) }
         }
+        pair.onClientCertificateRejected = { [weak self] in
+            guard let self, let message = self.clientExpiredMessage else { return }
+            self.notifiedClientCertExpired = true
+            self.onClientCertificateExpired?(message)
+        }
+        // The gateway answers again: what it did before does not count any more.
+        pair.onStarted = { [weak self] in self?.silentHandshakes = 0 }
         pair.onClose = { [weak self] outcome in
             guard let self else { return }
             self.pairs.removeValue(forKey: key)
             switch outcome {
-            case .carried: self.silentHandshakes = 0
+            case .carried:
+                self.silentHandshakes = 0
+                if self.clientExpiredMessage == nil, self.notifiedClientCertExpired {
+                    self.notifiedClientCertExpired = false
+                    self.onClientCertificateExpired?(nil)
+                }
             case .gatewaySilent:
                 // openconnect was there, the gateway never answered: three
                 // in a row (about a minute) and this address is given up.
@@ -718,6 +760,15 @@ final class CertificateRelay {
                 queue.async { pair?.handleBetterPathUpdate(better) }
             }
         ))
+    }
+
+    /// Says once more that the gateway's address is silent, if it still is:
+    /// nobody could act on it the first time (§175.6).
+    func repeatUnreachable() {
+        queue.async { [weak self] in
+            guard let self, self.silentHandshakes >= 3, let ip = self.gatewayIp else { return }
+            self.onGatewayUnreachable?(ip)
+        }
     }
 
     // MARK: - Helpers
@@ -857,9 +908,12 @@ private final class Pair {
     let gatewayIp: String
     enum Outcome { case carried, gatewaySilent, other }
     var onDatagramFlow: ((String) -> Void)?
+    /// Both sides are up and bytes flow.
+    var onStarted: (() -> Void)?
     var onClose: ((Outcome) -> Void)?
     var onGatewayNetworkFailure: ((Observability.Detail) -> Void)?
     var onKeyPermissionChanged: ((Bool) -> Void)?
+    var onClientCertificateRejected: (() -> Void)?
     private let gatewaySilentTimeout: TimeInterval
     private let handshakeMaxTimeout: TimeInterval
     private let keyPermissionTimeout: TimeInterval
@@ -1139,6 +1193,7 @@ private final class Pair {
             }
             if incomingReady, outgoingReady, !started {
                 started = true
+                onStarted?()
                 pump(self.incoming, self.outgoing)
                 pump(self.outgoing, self.incoming)
             }
@@ -1181,7 +1236,19 @@ private final class Pair {
                 break
             }
         }
+        if Self.isClientCertificateRejectedError(error) {
+            onClientCertificateRejected?()
+        }
         onGatewayNetworkFailure?(detail)
+    }
+
+    static func isClientCertificateRejectedError(_ error: NWError) -> Bool {
+        switch error {
+        case .tls(let s):
+            return [errSSLPeerCertExpired, errSSLCertExpired, errSSLPeerBadCert, errSSLPeerAccessDenied, errSSLPeerUnknownCA, errSSLClosedAbort, errSSLClosedNoNotify].contains(s)
+        case .posix(let c): return c == .ECONNRESET || c == .EPIPE
+        default: return false
+        }
     }
 
     private func handshakeTimeout() {
@@ -1194,7 +1261,13 @@ private final class Pair {
         let fromClient = source === incoming
         source.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, end, error in
             guard let self, !self.closed else { return }
-            if let error { self.close("receive from \(self.side(fromClient)): \(error)"); return }
+            if let error {
+                if !fromClient, Self.isClientCertificateRejectedError(error) {
+                    self.onClientCertificateRejected?()
+                }
+                self.close("receive from \(self.side(fromClient)): \(error)")
+                return
+            }
             var batch = Data()
             var count = 0
             if let data, !data.isEmpty {

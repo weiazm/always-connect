@@ -19,7 +19,7 @@ impl Utun {
         peer: std::net::Ipv4Addr,
         mtu: u16,
     ) -> io::Result<()> {
-        let status = crate::child_io::status(std::process::Command::new("/sbin/ifconfig").args([
+        let status = crate::child_io::status(std::process::Command::new(crate::child_io::system_tool("/sbin/ifconfig")).args([
             self.name(),
             "inet",
             &local.to_string(),

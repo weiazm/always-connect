@@ -22,9 +22,9 @@ struct ConnectPage: View {
                 }
             } header: {
                 TimelineView(.periodic(from: .now, by: 30)) { _ in
-                    let look = self.look
+                    let look = Self.statusLook(for: manager, serverName: serverName)
                     PageHeader(symbol: "power", color: look.color, title: "连接", status: look.line, dot: look.dot) {
-                        if manager.state == .disconnected, !manager.networkHeld, manager.hasCredentials {
+                        if Self.showsConnectButton(for: manager) {
                             Button("连接") { ActionDispatcher.ui("connect") }
                                 .buttonStyle(.borderedProminent)
                         }
@@ -50,8 +50,11 @@ struct ConnectPage: View {
             } header: {
                 Text("断线了怎么办")
             } footer: {
-                if egressDisabledWithDrop {
-                    Footnote("出口保护已关闭。Cisco 需要重新连接一次才能生效。")
+                VStack(alignment: .leading, spacing: 4) {
+                    if egressDisabledWithDrop {
+                        Footnote("出口保护已关闭。Cisco 需要重新连接一次才能生效。")
+                    }
+                    Footnote("开机后、首次打开 AlwaysConnect 之前已建好的少数 QUIC 连接不受断线保护约束；在「通用」打开「开机时自动打开」能减少这种情况。")
                 }
             }
         }
@@ -65,22 +68,53 @@ struct ConnectPage: View {
         settings = ProfileStore.loadAppSettings()
     }
 
-    /// The card's colour and line follow the panel's VPN card: green
-    /// connected, red held or refused, orange on the way, neutral off.
-    private var look: (line: String, color: Color, dot: Color?) {
+    /// Whether Settings → 连接 offers the primary Connect button.
+    static func showsConnectButton(for manager: HelperClient) -> Bool {
+        manager.panelConnectionState == .disconnected
+            && !manager.networkHeld
+            && !manager.rejectedLoginHeld
+            && !manager.helperUpdatePending
+            && manager.hasCredentials
+    }
+
+    /// The card's colour and line stay consistent with the menu icon, panel
+    /// and CLI status (DESIGN §146.5): green only when actually reachable,
+    /// red when cut off / held / reconnecting / certificate-rejected, orange
+    /// when preparing / logging in / updating / stopped, neutral only when idle.
+    static func statusLook(for manager: HelperClient, serverName: String) -> (line: String, color: Color, dot: Color?) {
+        let p = StatusLook.presentation(for: manager)
         if manager.showsConnected {
+            if manager.cutOff {
+                return ("Cisco 连着，但上不了网 · 请重新连接", .red, .red)
+            }
             let since = manager.connectedSince.map { " · " + PanelView.duration(Date().timeIntervalSince($0)) } ?? ""
             return ("已连接 \(serverName)\(since)", SettingsTone.vpn, .green)
         }
-        if manager.gatewayTrustFailed || manager.state == .reconnecting || manager.networkHeld {
-            return (manager.stateLine, .red, .red)
+        if manager.gatewayTrustFailed || manager.panelConnectionState == .reconnecting
+            || p.holding || manager.localNetworkRecoveryUnconfirmed {
+            return (p.stateLine, .red, .red)
         }
-        if manager.loginStopped { return (manager.stateLine, .orange, .orange) }
-        if manager.state == .disconnected {
+        if manager.helperUpdatePending {
+            let line = manager.helperUpdateWaiting ? "等待登录完成后更新后台服务…" : "正在更新后台服务…"
+            return (line, .orange, .orange)
+        }
+        if manager.loginStopped || manager.stoppedLogin != nil || manager.serverDisconnectedStop
+            || manager.authRefused || manager.terminalReasonCode == 7 {
+            return (p.stateLine, .orange, .orange)
+        }
+        if manager.panelConnectionState == .disconnected {
+            if manager.isDisconnecting {
+                return ("正在断开…", SettingsTone.neutral, nil)
+            }
+            if manager.proxyOnlyRunning {
+                return manager.cutOff
+                    ? ("只开分流代理 · 上不了网", .red, .red)
+                    : ("只开分流代理 · 未连接 Cisco", SettingsTone.vpn, .green)
+            }
             return (manager.hasCredentials ? "没有连接 · 正在用本地网络上网" : "先在「账号」页填服务器、账号和密码",
                     SettingsTone.neutral, nil)
         }
-        return (manager.stateLine, .orange, .orange)
+        return (p.stateLine, .orange, .orange)
     }
 
     private var serverName: String {

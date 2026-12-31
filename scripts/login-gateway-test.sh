@@ -8,7 +8,8 @@ if [ "$#" -eq 0 ]; then
 fi
 LIB=${1:-$ROOT/core/target/release/libalwaysconnect_core.a}
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 
 swiftc -D LOGIN_GATEWAY_PREPARATION_TEST -parse-as-library -module-name LoginGatewayHarness \
     "$ROOT/Sources/Shared/GatewayAddress.swift" "$ROOT/Sources/App/LoginGatewayPreparation.swift" \
@@ -174,3 +175,4 @@ with (
                     str(hangup.server_address[1]), str(reset.server_address[1]), str(refused_port)],
                    check=True, timeout=35)
 PY
+DONE=1

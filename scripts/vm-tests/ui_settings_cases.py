@@ -359,41 +359,44 @@ def _exit_rules(ui, read, site):
 
 def case_ui_06(guest, output):
     """Add and remove one entry in each list of Settings."""
+    from lifecycle_cases import _saved_guest_config
+
     host = _host()
     ui = SettingsUI(guest, output)
     evidence = {}
-    ui.prepare()
-    _type_as_is(guest)
-    _cli(guest, "drop-protection", "on")
+    with _saved_guest_config(guest):
+        ui.prepare()
+        _type_as_is(guest)
+        _cli(guest, "drop-protection", "on")
 
-    def proxies():
-        return [(re.sub(r"^\w+://", "", proxy.get("link", "")), proxy.get("rules", []))
-                for proxy in _saved(guest, "proxy", [])]
+        def proxies():
+            return [(re.sub(r"^\w+://", "", proxy.get("link", "")), proxy.get("rules", []))
+                    for proxy in _saved(guest, "proxy", [])]
 
-    def exit_rules():
-        return [{key: rule[key] for key in ("rules", "countries")} for rule in _saved(guest, "egress.rule", [])]
+        def exit_rules():
+            return [{key: rule[key] for key in ("rules", "countries")} for rule in _saved(guest, "egress.rule", [])]
 
-    def idle():
-        status = _status(guest)
-        return not status["egress"]["on"] and not status["egress"]["active"] and not status["split"]["proxy_running"]
+        def idle():
+            status = _status(guest)
+            return not status["egress"]["on"] and not status["egress"]["active"] and not status["split"]["proxy_running"]
 
-    direct = lambda: _saved(guest, "split.direct.rules", [])
-    _require(direct() == [] and proxies() == [] and exit_rules() == [] and idle(), "The guest had lists before the case")
-    try:
-        _direct_list(ui, direct, "full:vm-ui-direct.example")
-        evidence["direct"] = "added and removed"
-        _lan_switch(ui, lambda: _saved(guest, "general.auto_lan"))
-        evidence["lan"] = "off and on"
-        _proxy_list(ui, proxies, "full:vm-ui-proxy.example")
-        evidence["proxy"] = "added and removed"
-        _exit_rules(ui, exit_rules, "full:vm-ui-exit.example")
-        evidence["exit_protection"] = "added, removed, undone, removed"
-        host.await_condition(15, "The background service still ran a deleted rule", idle)
-    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+        direct = lambda: _saved(guest, "split.direct.rules", [])
+        _require(direct() == [] and proxies() == [] and exit_rules() == [] and idle(), "The guest had lists before the case")
+        try:
+            _direct_list(ui, direct, "full:vm-ui-direct.example")
+            evidence["direct"] = "added and removed"
+            _lan_switch(ui, lambda: _saved(guest, "general.auto_lan"))
+            evidence["lan"] = "off and on"
+            _proxy_list(ui, proxies, "full:vm-ui-proxy.example")
+            evidence["proxy"] = "added and removed"
+            _exit_rules(ui, exit_rules, "full:vm-ui-exit.example")
+            evidence["exit_protection"] = "added, removed, undone, removed"
+            host.await_condition(15, "The background service still ran a deleted rule", idle)
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            _ui_report(output, evidence)
+            raise
+        _require(direct() == [] and proxies() == [] and exit_rules() == [], "A deleted entry was still configured")
         _ui_report(output, evidence)
-        raise
-    _require(direct() == [] and proxies() == [] and exit_rules() == [], "A deleted entry was still configured")
-    _ui_report(output, evidence)
-    return {**evidence, "rules_left": 0, "service_idle": True}
+        return {**evidence, "rules_left": 0, "service_idle": True}
 
 

@@ -3,7 +3,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d /tmp/ac-egress-notice.XXXXXX)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 
 # The harness supplies the system types, including the response that macOS
 # normally builds after the user selects an action.
@@ -13,3 +14,4 @@ swiftc -parse-as-library "$WORK/Notifier.swift" \
     "$ROOT/core/scripts/EgressNotificationHarness.swift" \
     -o "$WORK/harness"
 "$WORK/harness"
+DONE=1

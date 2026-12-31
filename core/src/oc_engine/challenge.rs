@@ -44,7 +44,7 @@ const MAX_REPLY_BYTES: usize = 16 * 1024;
 
 #[derive(Default)]
 pub(super) struct State {
-    stdin: Option<ChildStdin>,
+    pub(super) stdin: Option<ChildStdin>,
     /// Accumulated `< ` body lines of the current HTTP reply.
     reply: String,
     /// The password inputs the login password goes into: the first one of a
@@ -308,31 +308,44 @@ fn decode_entities(text: &str) -> String {
 /// `password`.
 fn sent_fields(line: &str) -> Vec<(&str, std::ops::Range<usize>)> {
     let mut fields = Vec::new();
-    let (Some(start), Some(end)) = (line.find("<auth>"), line.rfind("</auth>")) else { return fields };
+    let Some(start) = line.find("<auth>") else { return fields };
+    let end = line.rfind("</auth>").unwrap_or(line.len());
+    if end < start + "<auth>".len() {
+        return fields;
+    }
     let mut at = start + "<auth>".len();
     while let Some(open) = line.get(at..end).and_then(|rest| rest.find('<')).map(|i| at + i) {
         let Some(close) = line[open..end].find('>').map(|i| open + i) else { break };
-        let name = &line[open + 1..close];
+        let inner = &line[open + 1..close];
         let value = close + 1;
-        let Some(stop) = line[value..end].find(&format!("</{name}>")).map(|i| value + i) else { at = value; continue };
-        fields.push((name, value..stop));
-        at = stop + name.len() + "</>".len();
+        if inner.is_empty() || inner.starts_with('/') || inner.ends_with('/') {
+            at = value;
+            continue;
+        }
+        let name = inner.split_whitespace().next().unwrap_or("");
+        if name.is_empty() {
+            at = value;
+            continue;
+        }
+        if let Some(stop) = line[value..end].find(&format!("</{name}>")).map(|i| value + i) {
+            fields.push((name, value..stop));
+            at = stop + name.len() + "</>".len();
+        } else {
+            // Unclosed field inside an outgoing <auth> block: mask through end of block.
+            fields.push((name, value..end));
+            break;
+        }
     }
     fields
 }
 
 /// A login request with every value but the user name masked: a code can
-/// travel in a field of any name.
+/// travel in a field of any name, case, or attribute set (review-a #4).
+#[cfg(test)]
 pub(super) fn mask_request(line: &str) -> String {
-    let mut out = line.to_string();
-    if line.starts_with("> ") {
-        for (name, value) in sent_fields(line).into_iter().rev() {
-            if name != "username" {
-                out.replace_range(value, "***");
-            }
-        }
-    }
-    out
+    let mut in_auth = false;
+    let mut in_secret_tag = None;
+    redact::scan_and_mask_xml(line, &mut in_auth, &mut in_secret_tag)
 }
 
 /// A one-line answer the gateway form can take.
@@ -363,7 +376,7 @@ impl Shared {
         c.challenge.ahead.clear();
         c.challenge.pending = None;
         c.challenge.deadline_ms = None;
-        Self::cancel(c, Timer::Challenge);
+        self.cancel(c, Timer::Challenge);
     }
 
     /// The password, or an answer, is on its way. The gateway may hold its
@@ -372,7 +385,7 @@ impl Shared {
         c.challenge.ahead.clear();
         c.challenge.prompt_check = false;
         c.challenge.deadline_ms = None;
-        Self::cancel(c, Timer::Challenge);
+        self.cancel(c, Timer::Challenge);
     }
 
     /// A reply begins (`Got HTTP response:`).
@@ -429,6 +442,10 @@ impl Shared {
                 }
                 // Signed in. Before that the next form may still have more.
                 Form::Plain if sent => self.close_login_input(c),
+                // The prompt for the login group can be read before its form,
+                // the two come through different pipes (§181.1). Its "[a|b]:"
+                // tells it from half a line.
+                Form::Plain if c.challenge.group_menu && c.err_buffer.ends_with(b"]:") => self.observe_prompt(c),
                 Form::Plain => {}
             }
         } else if c.challenge.reply.len() >= MAX_REPLY_BYTES {
@@ -469,7 +486,7 @@ impl Shared {
 
     fn challenge_asked(self: &Arc<Self>, c: &mut Core, question: String) {
         if c.driver.state == SessionStatus::AwaitingApproval {
-            Self::cancel(c, Timer::ApprovalTimeout);
+            self.cancel(c, Timer::ApprovalTimeout);
             c.driver.on_approval_timeout();
         }
         c.challenge.prompt_check = false;
@@ -530,7 +547,7 @@ impl Shared {
     /// decided the outcome (never retried: anti-lockout).
     pub(super) fn challenge_exit(&self, c: &mut Core) -> Option<&'static str> {
         let state = std::mem::take(&mut c.challenge);
-        Self::cancel(c, Timer::Challenge);
+        self.cancel(c, Timer::Challenge);
         if c.auth_error.is_some() {
             None // Something else ended it, and says so.
         } else if state.timed_out {

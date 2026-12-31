@@ -5,10 +5,12 @@
 # backup path; touches no real settings or files.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/test-jail.sh"
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 (cd "$ROOT/core" && cargo build --release --quiet)
-sed 's/group\.com\.alwaysconnect\.app/com.example.alwaysconnect.recoverytest/g' \
+sed "s|group\.com\.alwaysconnect\.app|$WORK/recoverytest|g" \
     "$ROOT/Sources/Shared/Models.swift" > "$WORK/Models.swift"
 SHARED=()
 for f in "$ROOT"/Sources/Shared/*.swift; do [ "$(basename "$f")" = Models.swift ] || SHARED+=("$f"); done
@@ -21,8 +23,9 @@ swiftc -O -parse-as-library \
     "$ROOT/Sources/App/ProfileStore.swift" \
     "$ROOT/Sources/App/DropHistory.swift" \
     "$ROOT/Sources/App/CiscoProfiles.swift" \
-    "$WORK/Models.swift" "${SHARED[@]}" \
+    "$WORK/Models.swift" ${SHARED[@]+"${SHARED[@]}"} \
     "$ROOT/core/scripts/SettingsRecoveryTest.swift" \
     "$ROOT/core/target/release/libalwaysconnect_core.a" \
     -o "$WORK/test" 2>&1 | grep -v "built for newer" || true
 "$WORK/test" "$WORK/settings-backup.json"
+DONE=1

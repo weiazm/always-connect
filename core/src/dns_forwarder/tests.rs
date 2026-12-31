@@ -590,6 +590,46 @@ fn vpn_dns_notice_distinguishes_missing_upstream_and_negative_answer() {
     assert!(forwarder.inner().recent_dns_notice().is_none());
 }
 
+/// Proxies running by themselves (§167): their ordinary names go to the local
+/// network's DNS, so the panel must not blame the VPN's, nor call a name that
+/// does not exist a failure. The VPN's own answers read as before.
+#[test]
+fn proxy_only_dns_notice_names_the_local_dns_and_skips_missing_names() {
+    fn notice(rcode: Option<u8>, vpn: bool) -> Option<String> {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut buf = [0; 512];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf) {
+                let Some(rcode) = rcode else { continue };
+                let mut response = empty_answer(&buf[..len]).unwrap();
+                response[3] |= rcode;
+                socket.send_to(&response, peer).unwrap();
+            }
+        });
+        let mut up = crate::proxy_only::upstreams(Some(loopback_interface()), vec!["127.0.0.1".into()]);
+        if vpn { up.physical_if = None; }
+        let forwarder = Forwarder::new("127.0.0.1:0".parse().unwrap(), port, Duration::from_millis(100), vec![], up, None);
+        let answer = forwarder.inner().resolve(&query("missing.example", TYPE_A, 902));
+        assert_eq!(answer.map(|a| a[3] & 15), rcode, "the program gets the server's own answer");
+        let notice = forwarder.inner().recent_dns_notice();
+        server.join().unwrap();
+        notice
+    }
+    let line = |reason: &str| Some(format!("最近一分钟，missing.example 查询失败：{reason}"));
+    assert_eq!(notice(Some(3), false), None, "a name that does not exist is no failure");
+    assert_eq!(notice(Some(2), false), line("本地 DNS 解析失败（SERVFAIL）"));
+    assert_eq!(notice(Some(5), false), line("本地 DNS 拒绝查询（REFUSED）"));
+    assert_eq!(notice(None, false), line("本地 DNS 未返回有效应答"));
+    assert_eq!(notice(Some(3), true), line("VPN DNS 返回域名不存在（NXDOMAIN）"));
+    assert_eq!(notice(Some(2), true), line("VPN DNS 解析失败（SERVFAIL）"));
+    let offline = Forwarder::new("127.0.0.1:0".parse().unwrap(), 53, Duration::from_millis(50), vec![],
+        crate::proxy_only::upstreams(None, vec![]), None);
+    assert!(offline.inner().resolve(&query("missing.example", TYPE_A, 903)).is_none());
+    assert_eq!(offline.inner().recent_dns_notice(), line("DNS 尚未就绪"), "no network yet: whose DNS is not known");
+}
+
 #[test]
 fn vpn_name_resolving_into_attached_lan_reports_overlap_notice_without_routing() {
     let (vpn_port, _) = fake_udp([10, 20, 30, 42], false);
@@ -1113,3 +1153,123 @@ fn free_port() -> u16 {
 }
 mod forwarding_tests;
 mod warm_tests;
+
+fn pool_forwarder() -> Forwarder {
+    Forwarder::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), 53, Duration::from_millis(10), Vec::new(),
+        Upstreams { tunnel: Vec::new(), local: Vec::new(), physical_if: None, tunnel_if: None }, None)
+}
+
+fn pool_counts(inner: &Inner) -> (usize, usize, usize) {
+    let state = inner.pool.state.lock().unwrap();
+    (state.workers, state.idle, inner.inflight.load(Ordering::Acquire))
+}
+
+fn await_pool(inner: &Inner, what: &str, wanted: (usize, usize, usize)) {
+    let limit = Instant::now() + Duration::from_secs(5); // well under WORKER_IDLE
+    while pool_counts(inner) != wanted {
+        assert!(Instant::now() < limit, "{what}: (workers, idle, inflight) is {:?}, wanted {wanted:?}", pool_counts(inner));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `count` workers busy at once; they go on when the sender is dropped.
+fn busy_workers(inner: &Arc<Inner>, count: usize, done: &Arc<AtomicUsize>) -> mpsc::Sender<()> {
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    for _ in 0..count {
+        let (gate, done) = (Arc::clone(&gate), Arc::clone(done));
+        inner.spawn(move |_| {
+            let _ = gate.lock().unwrap().recv();
+            done.fetch_add(1, Ordering::AcqRel);
+        });
+    }
+    release
+}
+
+/// §172: reconnecting or changing proxies again and again left 30 s worth of
+/// idle `ac-dns` threads behind each time.
+#[test]
+fn stopping_sends_idle_workers_home_at_once() {
+    let forwarder = pool_forwarder();
+    forwarder.start().unwrap();
+    let inner = Arc::clone(&forwarder.inner);
+    let done = Arc::new(AtomicUsize::new(0));
+    drop(busy_workers(&inner, 4, &done));
+    await_pool(&inner, "idle after the queries", (4, 4, 0));
+    forwarder.stop();
+    await_pool(&inner, "after the stop", (0, 0, 0));
+    assert_eq!(done.load(Ordering::Acquire), 4);
+}
+
+#[test]
+fn stopping_lets_running_and_queued_work_finish_first() {
+    let forwarder = pool_forwarder();
+    forwarder.start().unwrap();
+    let inner = Arc::clone(&forwarder.inner);
+    let done = Arc::new(AtomicUsize::new(0));
+    let release = busy_workers(&inner, 3, &done);
+    forwarder.stop();
+    assert_eq!(pool_counts(&inner), (3, 0, 3), "running work is left alone");
+    drop(release);
+    await_pool(&inner, "work finished after the stop", (0, 0, 0));
+    assert_eq!(done.load(Ordering::Acquire), 3);
+}
+
+#[test]
+fn workers_serve_on_after_an_immediate_restart() {
+    let forwarder = pool_forwarder();
+    let inner = Arc::clone(&forwarder.inner);
+    let done = Arc::new(AtomicUsize::new(0));
+    for round in 1..=20 {
+        forwarder.start().unwrap(); // stops the previous listener first
+        drop(busy_workers(&inner, 3, &done));
+        let limit = Instant::now() + Duration::from_secs(5);
+        while done.load(Ordering::Acquire) < 3 * round {
+            assert!(Instant::now() < limit, "round {round}: a query was lost");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (workers, idle, _) = pool_counts(&inner);
+        assert!(idle <= workers && workers <= 6, "round {round}: threads pile up ({workers} workers, {idle} idle)");
+    }
+    // Started: a worker stays for the next query.
+    drop(busy_workers(&inner, 1, &done));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(pool_counts(&inner).0 >= 1);
+    forwarder.stop();
+    await_pool(&inner, "after the last stop", (0, 0, 0));
+}
+
+#[test]
+fn dropping_the_forwarder_frees_it_without_the_idle_wait() {
+    let forwarder = pool_forwarder();
+    forwarder.start().unwrap();
+    let inner = Arc::downgrade(&forwarder.inner);
+    let done = Arc::new(AtomicUsize::new(0));
+    drop(busy_workers(&forwarder.inner, 2, &done));
+    await_pool(&forwarder.inner, "idle", (2, 2, 0));
+    drop(forwarder);
+    let limit = Instant::now() + Duration::from_secs(5);
+    while inner.upgrade().is_some() {
+        assert!(Instant::now() < limit, "idle workers keep the stopped forwarder in memory");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_worker_that_cannot_start_leaves_the_counts_right() {
+    let forwarder = pool_forwarder();
+    let inner = Arc::clone(&forwarder.inner);
+    let done = Arc::new(AtomicUsize::new(0));
+    crate::threads::fail_next("ac-dns", 1);
+    let count = Arc::clone(&done);
+    inner.spawn(move |_| { count.fetch_add(1, Ordering::AcqRel); });
+    assert_eq!(pool_counts(&inner), (0, 0, 0), "nobody could take the query: dropped, not counted");
+    let release = busy_workers(&inner, 1, &done);
+    crate::threads::fail_next("ac-dns", 1);
+    let count = Arc::clone(&done);
+    inner.spawn(move |_| { count.fetch_add(1, Ordering::AcqRel); });
+    forwarder.stop();
+    drop(release);
+    await_pool(&inner, "the running worker took the waiting query and left", (0, 0, 0));
+    assert_eq!(done.load(Ordering::Acquire), 2);
+}

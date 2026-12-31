@@ -19,10 +19,10 @@ enum PrivilegedBundle {
             + "with prompt \(appleScriptString(prompt)) with administrator privileges"
     }
 
-    static func recoverSource(arguments: [String], prompt: String) -> String? {
+    static func recoverSource(arguments: [String], prompt: String, preferInstalled: Bool = true) -> String? {
         guard let requirement = AppIdentity.leafRequirement else { return nil }
         let command = recoverBootstrap(bundle: Bundle.main.bundlePath, requirement: requirement,
-                                       arguments: arguments)
+                                       arguments: arguments, preferInstalled: preferInstalled)
         return "do shell script \(appleScriptString("/bin/bash -c " + shellQuoted(command))) "
             + "with prompt \(appleScriptString(prompt)) with administrator privileges"
     }
@@ -35,8 +35,10 @@ enum PrivilegedBundle {
                              arguments: arguments, helper: helper)
     }
 
-    static func recoverBootstrap(bundle: String, requirement: String, arguments: [String]) -> String {
-        RootBootstrap.recoverScript(bundle: bundle, requirement: requirement, arguments: arguments)
+    static func recoverBootstrap(bundle: String, requirement: String, arguments: [String],
+                                 preferInstalled: Bool = true) -> String {
+        RootBootstrap.recoverScript(bundle: bundle, requirement: requirement, arguments: arguments,
+                                    preferInstalled: preferInstalled)
     }
 
     static func run(resource: String, arguments: [String], helper: Bool = false, prompt: String,
@@ -48,12 +50,14 @@ enum PrivilegedBundle {
         AdminScript.run(source, completion: completion)
     }
 
-    static func runRecover(arguments: [String], prompt: String,
+    static func runRecover(arguments: [String], prompt: String, preferInstalled: Bool = true,
+                           timeout: TimeInterval? = nil,
+                           shouldAbortOnTimeout: (() -> Bool)? = nil,
                            completion: @escaping (AdminScript.Result) -> Void) {
-        guard let source = recoverSource(arguments: arguments, prompt: prompt) else {
+        guard let source = recoverSource(arguments: arguments, prompt: prompt, preferInstalled: preferInstalled) else {
             completion(AdminScript.Result(output: "", errorNumber: 1, errorMessage: unsignedMessage))
             return
         }
-        AdminScript.run(source, completion: completion)
+        AdminScript.run(source, timeout: timeout, shouldAbortOnTimeout: shouldAbortOnTimeout, completion: completion)
     }
 }

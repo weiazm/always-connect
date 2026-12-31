@@ -7,6 +7,9 @@ import Foundation
 final class ProxyOnlySession {
     private let handleLock = NSLock()
     private var handle: OpaquePointer?
+    private weak var queue: DispatchQueue?
+    private var networkRetry: DispatchWorkItem?
+    private var wakeMonitor: SystemWakeMonitor?
 
     /// The local network the session asks for every name it does not proxy:
     /// always the one the Mac itself uses. There is no login to keep here,
@@ -47,7 +50,7 @@ final class ProxyOnlySession {
     }
 
     /// nil and the reason when it cannot start.
-    static func start(rules: String, egressJSON: String? = nil) -> (ProxyOnlySession?, String?) {
+    static func start(rules: String, egressJSON: String? = nil, wakeQueue: DispatchQueue? = nil) -> (ProxyOnlySession?, String?) {
         installProbeIfNeeded()
         var error: UnsafeMutablePointer<CChar>?
         let session = ProxyOnlySession()
@@ -56,12 +59,49 @@ final class ProxyOnlySession {
                                                      BootSession.id ?? "", TestSeam.isActive, &error)
         guard let handle else { return (nil, NetworkGuard.take(error) ?? "只开代理没能启动") }
         session.handle = handle
+        session.queue = wakeQueue
+        if let wakeQueue, !TestSeam.isActive {
+            session.wakeMonitor = SystemWakeMonitor { [weak session] in
+                wakeQueue.async {
+                    session?.woke()
+                    session?.networkChanged()
+                }
+            }
+        }
         return (session, nil)
     }
 
     func update(rules: String) { if let handle { ac_proxy_only_update_rules(handle, rules) } }
-    func updateEgress(_ json: String?) { if let handle { ac_proxy_only_update_egress(handle, json) } }
-    func networkChanged() { if let handle { ac_proxy_only_update_network(handle, network()) } }
+    func updateEgress(_ json: String?) {
+        guard let handle else { return }
+        let waitMs = ac_proxy_only_update_egress(handle, json)
+        if waitMs > 0 { scheduleNetworkRetry(afterMs: waitMs) }
+    }
+    /// On `HelperSession.queue`: applies current network facts; when rapid
+    /// same-network DHCP IP changes hit cooldown or a transient resume failure
+    /// (DNS write / busy port) defers activation, schedules one cancellable
+    /// retry on the same serial queue (DESIGN §157.1, no background thread).
+    func networkChanged() {
+        networkRetry?.cancel()
+        networkRetry = nil
+        guard let handle else { return }
+        let waitMs = ac_proxy_only_update_network(handle, network())
+        guard waitMs > 0 else { return }
+        scheduleNetworkRetry(afterMs: waitMs)
+    }
+    private func scheduleNetworkRetry(afterMs waitMs: UInt32) {
+        networkRetry?.cancel()
+        networkRetry = nil
+        guard let queue else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.networkRetry = nil
+            self.networkChanged()
+        }
+        networkRetry = work
+        queue.asyncAfter(deadline: .now() + .milliseconds(Int(waitMs)), execute: work)
+    }
+    func woke() { if let handle { ac_proxy_only_woke(handle) } }
     var statusJSON: String {
         handleLock.lock()
         defer { handleLock.unlock() }
@@ -102,6 +142,10 @@ final class ProxyOnlySession {
     }
 
     func stop(handover: Bool = false) {
+        networkRetry?.cancel()
+        networkRetry = nil
+        wakeMonitor?.cancel()
+        wakeMonitor = nil
         handleLock.lock()
         let taken = handle
         handle = nil
@@ -140,9 +184,11 @@ private func ac_proxy_only_connections_job(_ handle: OpaquePointer) -> OpaquePoi
 @_silgen_name("ac_proxy_only_startup_retry_ms")
 private func ac_proxy_only_startup_retry_ms(_ reason: UnsafePointer<CChar>) -> UInt32
 @_silgen_name("ac_proxy_only_update_egress")
-private func ac_proxy_only_update_egress(_ handle: OpaquePointer, _ json: UnsafePointer<CChar>?)
+private func ac_proxy_only_update_egress(_ handle: OpaquePointer, _ json: UnsafePointer<CChar>?) -> UInt32
 @_silgen_name("ac_proxy_only_update_network")
-private func ac_proxy_only_update_network(_ handle: OpaquePointer, _ network: UnsafePointer<CChar>)
+private func ac_proxy_only_update_network(_ handle: OpaquePointer, _ network: UnsafePointer<CChar>) -> UInt32
+@_silgen_name("ac_proxy_only_woke")
+private func ac_proxy_only_woke(_ handle: OpaquePointer)
 @_silgen_name("ac_proxy_only_status")
 private func ac_proxy_only_status(_ handle: OpaquePointer) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_proxy_only_egress_status")

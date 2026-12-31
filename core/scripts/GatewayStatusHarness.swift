@@ -176,6 +176,21 @@ struct GatewayStatusHarness {
         check(c.certificateProtectionText.contains("断线保护已关闭"), "protection disabled")
         status(c, rejected: true)
 
+        // §175.4: no answer is not a no; the App asks again by itself, a bounded number of times.
+        for answersAt in [2, 99] {
+            let slow = HelperClient()
+            slow.observeRelayTrust(false, pin: pin, generation: 1)
+            slow.silent = true
+            slow.observeRelayTrust(true, pin: pin, generation: 1)
+            while !slow.later.isEmpty {
+                if slow.asked == answersAt { slow.silent = false }
+                slow.later.removeFirst()()
+                slow.service.recoveries.popLast()?.1(true)
+            }
+            check(slow.gatewayTrustFailed == (answersAt == 99) && slow.asked == min(answersAt, 6),
+                  "an unanswered recovery check is asked again (asked \(slow.asked) times)")
+        }
+
         // Logged in is not enough for the green lock (§134.5).
         let online = HelperClient()
         let button = NSButton()
@@ -194,6 +209,43 @@ struct GatewayStatusHarness {
         check(shows(.none, "未连接"), "an old verdict does not outlive the connection")
         online.proxyOnlyRunning = true
         check(shows(.alert, "代理开着，但上不了网"), "the proxies alone, and no site answers")
+        online.proxyOnlyRunning = false
+        online.networkVerdict = .unknown
+        online.detail = "本地网络恢复未确认，可点「恢复网络」"
+        check(shows(.alert, "本地网络恢复未确认")
+              && PanelStatusHeader(client: online, subtitle: "").look.color == .systemRed
+              && PanelStatusHeader(client: online, subtitle: "").look.headline == "本地网络恢复未确认",
+              "unconfirmed local network recovery never claims plain disconnected")
+        online.detail = ""
+        check(shows(.none, "未连接"), "confirmed recovery returns to plain disconnected")
+
+        // Round-2 R2-10A: new App paired with outdated (e.g. v0.7.33) Helper during a drop
+        // must fall back to getNetworkHeld instead of returning nil from egressRPC and
+        // leaving networkHeld == false while PF is actually blocking.
+        let outdated = HelperClient()
+        outdated.state = .reconnecting
+        outdated.networkHeld = false
+        HelperInstaller.installedHelperMatchesBundle = false
+        outdated.updateNetworkHeld(for: .reconnecting)
+        check(outdated.networkHoldReplies.count == 1, "outdated Helper reconnecting falls back to fetchNetworkHeld")
+        outdated.networkHoldReplies.last?(true)
+        check(outdated.networkHeld && reportedHolding(outdated),
+              "outdated Helper drop hold is truthfully reported in UI and CLI")
+        HelperInstaller.installedHelperMatchesBundle = true
+
+        // Round-2 R2-7A: pfConfirmed refreshes when held even while panel is closed,
+        // and resets to true once disconnected & no longer held.
+        let pfClient = HelperClient()
+        pfClient.state = .reconnecting
+        pfClient.pfConfirmed = true
+        pfClient.updateNetworkHeld(for: .reconnecting)
+        pfClient.service.holds.last?(true)
+        check(pfClient.pfConfirmedRefreshCount == 1, "held transition refreshes pfConfirmed even when panel is closed")
+        pfClient.pfConfirmed = false
+        pfClient.state = .disconnected
+        pfClient.updateNetworkHeld(for: .disconnected)
+        pfClient.networkHoldReplies.last?(false)
+        check(pfClient.pfConfirmed, "disconnected + unheld resets stale pfConfirmed=false back to true")
 
         print("PASS gateway certificate failure presentation, rendered header, menu image, tooltip, stale replies and verified recovery")
     }

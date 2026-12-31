@@ -29,7 +29,8 @@ DEPLOY=15.0
 ARCH=$(uname -m)
 SWIFTC=(swiftc -target "$ARCH-apple-macos$DEPLOY" -sdk "$(xcrun --show-sdk-path)" -O)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -50,7 +51,7 @@ export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build --remap-path-p
 # swiftc, minus the Homebrew-std "built for newer macOS" link noise.
 sw() {
     local log="$WORK/swiftc.log" rc=0
-    "${SWIFTC[@]}" "$@" >"$log" 2>&1 || rc=$?
+    ${SWIFTC[@]+"${SWIFTC[@]}"} "$@" >"$log" 2>&1 || rc=$?
     grep -v "was built for newer 'macOS' version" "$log" || true
     return $rc
 }
@@ -150,3 +151,4 @@ fi
 if [ "${1:-}" = "--tests" ]; then
     "$ROOT/scripts/local-checks.sh"
 fi
+DONE=1

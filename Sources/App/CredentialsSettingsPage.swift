@@ -281,7 +281,7 @@ struct CredentialForm: View {
                 PageHeader(symbol: "person.fill", color: SettingsTone.account,
                          title: name.isEmpty ? "还没有填账号" : name,
                          status: accountLine,
-                         dot: manager.hasCredentials ? .green : .orange,
+                         dot: passwordStored ? .green : .orange,
                          letter: name.first.map { String($0).uppercased() } ?? "?")
             } else {
                 Text("登录")
@@ -296,11 +296,14 @@ struct CredentialForm: View {
     private var accountLine: String {
         let servers = ProfileStore.loadProfile().servers
         let name = servers.first { $0.target == server }?.name ?? (server.isEmpty ? "还没选服务器" : server)
-        return name + " · " + (manager.hasCredentials ? "密码已存在钥匙串里" : "还没保存密码")
+        return name + " · " + (passwordStored ? "密码已存在钥匙串里" : "还没保存密码")
     }
 
+    /// For the user name in the field, not the one saved (§177).
+    private var passwordStored: Bool { ActionDispatcher.passwordStored(username: username, server: server) }
+
     private var passwordPrompt: String {
-        manager.hasCredentials ? "已保存，留空则不改" : "必填"
+        passwordStored ? "已保存，留空则不改" : "必填"
     }
 
     @discardableResult

@@ -16,6 +16,7 @@ const LIMIT: u64 = 1_000_000;
 static LOCK: Mutex<()> = Mutex::new(());
 
 pub fn path() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-stubs"))]
     if let Some(p) = std::env::var_os("ALWAYSCONNECT_RELAY_LOG") {
         return Some(PathBuf::from(p));
     }
@@ -77,5 +78,34 @@ mod tests {
         assert_eq!(stamp(0), "1970-01-01T00:00:00Z");
         assert_eq!(stamp(1_793_958_259), "2026-11-06T09:44:19Z");
         assert_eq!(stamp(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn rotates_above_one_megabyte_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ac-relay-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("relay.log");
+
+        // Pre-fill past LIMIT (1_000_000 bytes): next write rotates afresh with 0600 permissions.
+        std::fs::write(&log, vec![b'x'; (LIMIT + 128) as usize]).unwrap();
+        write_line(&log, "after-rotate");
+        let meta = std::fs::symlink_metadata(&log).unwrap();
+        assert!(meta.len() < 1024, "expected rotated file, got {} bytes", meta.len());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let content = std::fs::read_to_string(&log).unwrap();
+        assert!(content.contains("after-rotate"));
+        assert!(!content.contains("xxxx"));
+
+        // Symlink target must not be overwritten.
+        let target = dir.join("keep.txt");
+        std::fs::write(&target, "untouched").unwrap();
+        let link = dir.join("link.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_line(&link, "should-not-follow");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

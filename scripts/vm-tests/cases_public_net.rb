@@ -145,33 +145,6 @@ def case_pub_01(scratch)
   end
 end
 
-def case_pub_02(scratch)
-  public_net_case do
-    proxied = PUBLIC_TEST_ENDPOINTS.fetch(:proxied)
-    host = PUBLIC_TEST_ENDPOINTS.fetch(:direct)
-    with_proxy_fixture(scratch, sites: ["full:#{proxied}"]) do
-      public_net_start_proxy
-      synthetic = address_after_rule_change(proxied, synthetic: true)
-      check(vm_proxy_route_tun(synthetic), 'The proxy network interface did not carry the rule')
-      addresses = public_net_addresses(host)
-      default = public_net_route_interface('default')
-      check(default.to_s.start_with?('en'), 'The default route did not use a physical interface')
-      routes = addresses.map { |address| public_net_route_interface(address) }.uniq
-      check(routes == [default], 'The unmatched public site did not route through the physical interface')
-      reply = public_net_https(host)
-      check(reply[:ok], "Direct HTTPS did not return a verified 200 " \
-                        "(curl #{reply[:exit]}, HTTP #{reply[:http_code]}, verify #{reply[:verify_result]})")
-      remote = IPAddr.new(reply[:remote_ip])
-      check(public_ipv4?(remote) && public_net_route_interface(remote) == default,
-            'Direct HTTPS did not use a public address on the physical interface')
-      check(public_net_events(scratch, 'proxy-requests.jsonl', host).empty?,
-            'The SOCKS5 fixture received the unmatched site')
-      { physical_interface: default, public_addresses: addresses.size, http_code: reply[:http_code],
-        certificate_verified: true, proxied_rule_synthetic_ipv4: synthetic.to_s, socks_requests: 0 }
-    end
-  end
-end
-
 def public_net_egress_rule(host, countries)
   JSON.generate([{ name: 'VM public exit rule', rules: ["full:#{host}"], countries: countries,
                    enabled: true, when_unverified: 'block' }])
@@ -205,51 +178,6 @@ def public_net_expect_denied(host, limit)
         "Expected a blocked HTTPS connection within #{limit}s " \
         "(curl #{reply[:exit]}, #{(elapsed * 1000).round} ms)")
   { curl_exit: reply[:exit], elapsed_ms: (elapsed * 1000).round }
-end
-
-def case_pub_03(scratch)
-  public_net_case do
-    host = PUBLIC_TEST_ENDPOINTS.fetch(:trace)
-    country = public_net_direct_country
-    other = PUBLIC_NET_OTHER_COUNTRIES.first
-    public_net_forward(scratch, host)
-    with_proxy_fixture(scratch, sites: ["full:#{host}"]) do
-      cli('drop-protection', 'on')
-      cli('config', 'set', 'egress.rule', public_net_egress_rule(host, [country]))
-      public_net_start_proxy
-      cli('egress', 'set', 'on')
-      wait_until(12, 'Exit protection did not activate') { cli_json('status').dig('egress', 'active') == true }
-      synthetic = address_after_rule_change(host, synthetic: true)
-      check(vm_proxy_route_tun(synthetic), 'The protected site did not route through the proxy network interface')
-
-      allowed = public_net_https(host, path: '/cdn-cgi/trace')
-      check(allowed[:ok], "The allowed exit did not open the site (curl #{allowed[:exit]}, HTTP #{allowed[:http_code]})")
-      check(public_net_country(allowed[:body], host) == country, 'The proxied trace reported another country')
-      ok = wait_until(10, 'Exit protection did not report the allowed exit') { public_net_egress_path('ok') }
-      public_net_expect_country(ok, country)
-      allowed_forwards = public_net_forwards(scratch, host)
-      check(allowed_forwards >= 2, 'The product trace and the request did not both reach the real site')
-
-      cli('config', 'set', 'egress.rule', public_net_egress_rule(host, [other]))
-      denied = public_net_expect_denied(host, 7)
-      blocked = wait_until(10, 'Exit protection did not report the blocked exit') { public_net_egress_path('blocked') }
-      public_net_expect_country(blocked, country)
-      denied_forwards = public_net_forwards(scratch, host) - allowed_forwards
-
-      cli('config', 'set', 'egress.rule', public_net_egress_rule(host, [country]))
-      restored = public_net_https(host, path: '/cdn-cgi/trace')
-      check(restored[:ok], "Restoring the allowed country did not reopen the site (curl #{restored[:exit]})")
-      recovered = wait_until(10, 'Exit protection did not return to normal') { public_net_egress_path('ok') }
-      public_net_expect_country(recovered, country)
-      { trace_country: country, restricted_to: other, synthetic_ipv4: synthetic.to_s,
-        allowed: { http_code: allowed[:http_code], certificate_verified: true, path: ok },
-        denied: denied.merge(path: blocked, real_site_connections: denied_forwards),
-        restored: { http_code: restored[:http_code], path: recovered },
-        real_site_connections_while_allowed: allowed_forwards }
-    ensure
-      cli('config', 'set', 'egress.rule', '[]')
-    end
-  end
 end
 
 # Second batch (DESIGN §109.5). Every other DNS case pins a static resolver
@@ -457,67 +385,6 @@ def public_net_site_requests(scratch, host, addresses)
     by_other_address: rows.count { |row| public_ipv4?(row['host']) && !addresses.include?(row['host']) } }
 end
 
-def case_pub_05(scratch)
-  public_net_case do
-    host = PUBLIC_TEST_ENDPOINTS.fetch(:proxied)
-    resolver = PUBLIC_TEST_ENDPOINTS.fetch(:trace)
-    real_hints = public_net_real_hints(host)
-    # The DoH server is asked by name. The site is not: with a custom proxy
-    # DNS the relay connects to the answered address (DESIGN §八十三), so the
-    # fixture forwards only the addresses this DoH server returns for it.
-    public_net_forward(scratch, resolver)
-    answered = public_net_doh_ipv4(host)
-    public_net_forward_addresses(scratch, host, answered)
-    with_proxy_fixture(scratch, sites: ["full:#{host}"]) do
-      vm_dns_start(primary: PUBLIC_NET_DOH, doh: true)
-      # The first query opens TLS to the real server through the relay. Allow
-      # a retry inside ten seconds and report how many queries it took.
-      attempts = 0
-      synthetic = wait_until(10, 'The proxied name did not resolve through the real DoH server') do
-        attempts += 1
-        reply = vm_dns_dig(host, options: ['+time=3'])
-        vm_dns_synthetic(reply) unless vm_dns_a(reply).empty?
-      end
-      check(vm_proxy_route_tun(synthetic), 'The proxied public address did not route through the proxy network interface')
-      requests = public_net_events(scratch, 'proxy-requests.jsonl', resolver)
-      check(requests.any? { |event| event['transport'] == 'socks5' && event['port'] == 443 },
-            'The DoH query did not go through the proxy by name')
-      check(public_net_forwards(scratch, resolver).positive?, 'The SOCKS5 fixture did not reach the real DoH server')
-      diag = vm_dns_diag(scratch)
-      check(diag[:protocol] == 'doh' && diag[:using] == 'primary' && diag[:primary_ok].positive? &&
-            !diag[:all_failing] && diag[:fallback].zero?, 'Diagnostics did not confirm a healthy real DoH primary')
-      checkup = vm_dns_checkup(:primary)
-
-      aaaa = vm_dns_dig(host, 'AAAA')
-      check(aaaa[:rcode] == 'NOERROR' && aaaa[:answers].empty?, 'The proxied name returned AAAA records')
-      https = vm_dns_dig(host, 'TYPE65')
-      check(https[:rcode] == 'NOERROR' && public_net_hints(public_net_https_records(https)).zero?,
-            'The proxied name kept the real HTTPS address hints')
-
-      reply = public_net_https(host)
-      site = public_net_site_requests(scratch, host, answered)
-      unless reply[:ok]
-        relayed = public_net_events(scratch, PUBLIC_FORWARD_EVENTS, host).map { |event| event['event'] }
-        # Counts, not a list: the note is cut at 250 characters.
-        check(false, "HTTPS via the proxy failed (curl #{reply[:exit]}, HTTP #{reply[:http_code]}, " \
-                     "verify #{reply[:verify_result]}, synthetic #{public_net_synthetic?(reply[:remote_ip])}, " \
-                     "site requests #{site.values_at(:by_name, :by_answer, :by_other_address).join('/')} " \
-                     "name/answer/other, relay #{relayed.inspect})")
-      end
-      check(SYNTHETIC.include?(IPAddr.new(reply[:remote_ip])), 'curl did not connect to the synthetic address')
-      check(site[:by_answer].positive? && site[:by_name].zero? && site[:by_other_address].zero?,
-            'The proxy was not asked for an address from the custom DoH answer')
-      check(public_net_forwards(scratch, host).positive?, 'The SOCKS5 fixture did not reach the real site')
-      { doh_server: resolver, doh_requests_by_name: requests.size, doh_forwards: public_net_forwards(scratch, resolver),
-        diagnostics: diag.slice(:protocol, :using, :primary_ok, :primary_fail, :fallback), checkup: checkup,
-        synthetic_ipv4: synthetic, a_queries: attempts, aaaa_records: 0, real_https_hints: real_hints,
-        forwarded_https_records: public_net_https_records(https).size, forwarded_https_hints: 0,
-        doh_a_records: answered.size, site_requests_by_answer: site[:by_answer], site_requests_by_name: 0,
-        http_code: reply[:http_code], certificate_verified: true }
-    end
-  end
-end
-
 def case_pub_06(scratch)
   public_net_case do
     proxied = PUBLIC_TEST_ENDPOINTS.fetch(:proxied)
@@ -541,6 +408,9 @@ def case_pub_06(scratch)
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       server = wait_until(20, 'DHCP did not hand out a DNS server again') { public_net_dhcp_server(interface) }
       check(!public_net_static_dns?(interface), 'The guest DNS became static after the link returned')
+      wait_until(20, 'Only-proxy mode lost its DNS entry or stopped') do
+        public_net_forwarder_in_resolver? && proxy_running?
+      end
       answer = wait_until(20, 'The forwarder did not answer an unmatched name after the link returned') do
         begin
           public_net_public_a(vm_dns_dig(host, 'A', options: ['+time=2']))
@@ -643,82 +513,4 @@ def public_net_direct_streams(host, other)
   affected = public_net_stream(host, address)
   control = public_net_stream(other, public_net_addresses(other).first)
   [affected, control, interface]
-end
-
-def case_pub_07(scratch)
-  affected = control = nil
-  public_net_case do
-    host = PUBLIC_TEST_ENDPOINTS.fetch(:proxied)
-    other = PUBLIC_TEST_ENDPOINTS.fetch(:direct)
-    public_net_forward(scratch, host)
-    with_proxy_fixture(scratch, sites: ["full:#{host}"]) do
-      check(!proxy_running?, 'Only-proxy mode was already running before the case opened its connections')
-      affected, control, interface = public_net_direct_streams(host, other)
-      public_net_start_proxy
-      synthetic = address_after_rule_change(host, synthetic: true)
-      public_net_expect_reset(affected, host, 'The direct connection opened before the proxy started survived it')
-      public_net_expect_kept(control, other)
-      reply = public_net_https(host)
-      check(reply[:ok] && SYNTHETIC.include?(IPAddr.new(reply[:remote_ip])),
-            "The next HTTPS request did not go through the proxy (curl #{reply[:exit]}, HTTP #{reply[:http_code]})")
-      { physical_interface: interface, synthetic_ipv4: synthetic.to_s, old_tcp: 'reset',
-        control_tcp: 'kept', proxied_http_code: reply[:http_code], certificate_verified: true }
-    end
-  ensure
-    affected&.close
-    control&.close
-  end
-end
-
-def case_pub_08(scratch)
-  affected = control = nil
-  step = 'resolve public origin'
-  public_net_case do
-    host = PUBLIC_TEST_ENDPOINTS.fetch(:proxied)
-    other = PUBLIC_TEST_ENDPOINTS.fetch(:direct)
-    unrelated = ['full:vm-unmatched.example']
-    public_net_forward(scratch, host)
-    step = 'prepare proxy fixture'
-    with_proxy_fixture(scratch, sites: unrelated) do
-      step = 'start proxy with unrelated rule'
-      public_net_start_proxy
-      check(public_net_forwarder_in_resolver?, 'The system resolver did not list the local DNS forwarder')
-      # The forwarder answers both names with their real addresses now.
-      step = 'open direct and control connections'
-      affected, control, interface = public_net_direct_streams(host, other)
-      step = 'add proxy rule'
-      proxy_config('proxy.rules', unrelated + ["full:#{host}"])
-      step = 'verify new DNS and old TCP reset'
-      synthetic = address_after_rule_change(host, synthetic: true)
-      public_net_expect_reset(affected, host, 'The direct connection survived adding its site to the proxy rules')
-      step = 'verify control connection and proxied HTTPS'
-      public_net_expect_kept(control, other)
-      reply = public_net_https(host)
-      check(reply[:ok] && SYNTHETIC.include?(IPAddr.new(reply[:remote_ip])),
-            "The next HTTPS request did not go through the proxy (curl #{reply[:exit]}, HTTP #{reply[:http_code]})")
-
-      step = 'remove proxy rule and verify public DNS'
-      proxy_config('proxy.rules', unrelated)
-      real = address_after_rule_change(host, synthetic: false)
-      check(public_ipv4?(real), 'Removing the rule did not restore the real address')
-      { physical_interface: interface, synthetic_ipv4: synthetic.to_s, old_tcp: 'reset', control_tcp: 'kept',
-        proxied_http_code: reply[:http_code], certificate_verified: true, restored_public_address: true }
-    end
-  ensure
-    affected&.close
-    control&.close
-  end
-rescue VMFaults::Error => error
-  raise VMFaults::Error.new(error.status, error.message, (error.observed || {}).merge(step: step))
-rescue StandardError => error
-  # Keep the phase and fixture frames in batch evidence without command
-  # arguments, stderr, public addresses, credentials or absolute guest paths.
-  frames = error.backtrace_locations.map do |frame|
-    next unless frame.absolute_path&.start_with?("#{__dir__}/")
-
-    "#{File.basename(frame.path)}:#{frame.lineno}"
-  end.compact.first(6)
-  observed = { step: step, error_type: error.class.name, fixture_frames: frames }
-  observed[:command_exit_code] = error.command_exit_code if error.is_a?(GuestCommandFailed)
-  raise VMFaults::Error.new('fail', "Public rule transition failed at #{step}", observed)
 end

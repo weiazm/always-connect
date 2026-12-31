@@ -2,6 +2,7 @@
 use super::{decide, transition, Request, Rule, Runtime, Transition};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+mod login_continuation;
 mod proxy_startup;
 mod reachability;
 
@@ -108,7 +109,9 @@ impl Disconnect {
             "transport_lost" => {
                 self.invalidate();
                 if !event["resetting"].as_bool().unwrap_or(false)
-                    && (!event["invalidated"].as_bool().unwrap_or(true) || self.waiting)
+                    && (!event["invalidated"].as_bool().unwrap_or(true)
+                        || self.waiting
+                        || event["active"].as_bool().unwrap_or(false))
                 {
                     actions.push(json!({"kind":"recover_service", "active":self.waiting || event["active"].as_bool().unwrap_or(false)}));
                 }
@@ -534,6 +537,9 @@ impl LoginWatch {
 pub fn step(request: Value) -> Value {
     if request["kind"] == "proxy_startup" {
         return proxy_startup::step(&request);
+    }
+    if request["kind"] == "login_continuation" {
+        return login_continuation::step(&request);
     }
     let mut actions = Vec::new();
     let event = &request["event"];

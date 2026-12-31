@@ -44,7 +44,7 @@ CSTP_HEADERS = {
 SPLIT_EXCLUDES = ("192.168.0.0/255.255.0.0", "203.0.113.0/255.255.255.0")
 FRAME = struct.Struct("!4sHBB")
 MAGIC = b"STF\x01"
-DATA, DPD_REQ, DPD_RESP, DISCONNECT, KEEPALIVE = 0, 3, 4, 5, 7
+DATA, DPD_REQ, DPD_RESP, DISCONNECT, REKEY, KEEPALIVE = 0, 3, 4, 5, 6, 7
 
 
 def checksum(data):
@@ -133,10 +133,22 @@ def echo_answer(packet, gateway):
     return None
 
 
-def login_form(field):
+def proxied_destination(packet):
+    """The proxy's own address (198.19.128.0/17) a tunnelled packet is for, if any.
+
+    Such an address means something only on the Mac. In the tunnel it is a
+    connection that took the wrong road (DESIGN §178).
+    """
+    if len(packet) < 20 or packet[0] >> 4 != 4 or packet[16] != 198 or packet[17] != 19 or packet[18] < 128:
+        return None
+    return socket.inet_ntoa(packet[16:20])
+
+
+def login_form(field, message=None):
     kind = "password" if field == "password" else "text"
+    msg = f"<message>{message}</message>" if message else ""
     return f"""<config-auth client="vpn" type="auth-request">
-<version who="sg">0.1(1)</version><auth id="main"><form method="post" action="/auth">
+<version who="sg">0.1(1)</version><auth id="main">{msg}<form method="post" action="/auth">
 <input type="{kind}" name="{field}" label="{field.capitalize()}:" />
 </form></auth></config-auth>"""
 
@@ -231,7 +243,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif context == self.server.context_cookie and self.server.asked:
             self.second_answer(form.findtext(".//password") or "")
         elif context == self.server.context_cookie and form.findtext(".//password"):
-            self.server.record_login("password", form)
+            matched = self.server.record_login("password", form)
+            if self.server.flag("reject-password") or (self.server.flag("enforce-password") and matched is False):
+                self.server.record("login-rejected")
+                self.xml(login_form("password", "Login failed."), f"webvpncontext={self.server.context_cookie}")
+                return
             kind = self.server.second_factor()
             if kind == "beside":
                 self.second_answer(form.findtext(".//secondary_password") or "")
@@ -282,28 +298,69 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.cookie("webvpn") != self.server.cookie:
             self.send_error(401)
             return
-        if self.server.flag("reject-connect") or self.server.flag("drop-tunnel"):
+        if self.server.flag("reject-session"):
+            self.server.record("session-rejected")
             self.server.record("connect-rejected")
-            self.send_error(503)
+            self.send_error(401)
+            return
+        if self.server.flag("reject-connect") or self.server.flag("unavailable-connect") or self.server.flag("drop-tunnel"):
+            self.server.record("connect-rejected")
+            retry_after = self.server.retry_after_header()
+            if retry_after is not None:
+                self.send_response(503, "Service Unavailable")
+                self.send_header("Retry-After", retry_after)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_error(503)
             return
         self.send_response_only(200, "CONNECTED")
+        mtu_cap = self.server.mtu_cap()
+        session_timeout = self.server.session_timeout()
         for key, value in CSTP_HEADERS.items():
-            self.send_header(key, value)
+            if key == "X-CSTP-MTU" and mtu_cap is not None:
+                self.send_header(key, str(mtu_cap))
+            else:
+                self.send_header(key, value)
+        if session_timeout is not None:
+            self.send_header("X-CSTP-Session-Timeout", str(session_timeout))
+            self.send_header("X-CSTP-Idle-Timeout", str(session_timeout))
         for network in SPLIT_EXCLUDES if self.server.flag("split-exclude") else ():
             self.send_header("X-CSTP-Split-Exclude", network)
         self.end_headers()
         self.server.record("connected", client_certificate=bool(self.connection.getpeercert()))
         try:
-            self.tunnel()
+            self.tunnel(mtu_cap=mtu_cap, session_timeout=session_timeout)
         finally:
             self.server.record("disconnected")
 
-    def tunnel(self):
+    def tunnel(self, *, mtu_cap=None, session_timeout=None):
         self.connection.settimeout(0.1)
         pending = bytearray()
+        started = time.monotonic()
         https = (HTTPSPeer(self.server.https, self.server.https_request, checksum, ipv4)
                  if self.server.flag("serve-doh") or self.server.flag("serve-web") else None)
+        expire_at = (time.monotonic() + session_timeout) if session_timeout is not None else None
         while not self.server.flag("drop-tunnel"):
+            kick = self.server.kick_spec()
+            if kick is not None and time.monotonic() - started >= kick[0]:
+                reason = kick[1]
+                try:
+                    self.frame(DISCONNECT, bytes([0xb0]) + reason.encode("utf-8"))
+                except OSError:
+                    pass
+                self.server.record("server-kicked", has_reason=bool(reason))
+                return
+            if expire_at is not None and time.monotonic() >= expire_at:
+                # Gateway session time limit reached (DESIGN §148, TIME-03):
+                # invalidate the cookie and send a CSTP DISCONNECT frame (ocserv 0xb0 byte).
+                self.server.cookie = secrets.token_hex(16)
+                self.server.record("session-timeout", seconds=session_timeout)
+                try:
+                    self.frame(DISCONNECT, bytes([0xb0]) + b"Session timeout")
+                except OSError:
+                    pass
+                return
             try:
                 chunk = self.connection.recv(16384)
             except socket.timeout:
@@ -327,6 +384,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.server.record("signed-off")
                     return
                 if kind == DATA:
+                    stray = proxied_destination(payload)
+                    if stray:
+                        self.server.record("proxied-address-in-tunnel", destination=stray)
+                    if mtu_cap is not None and len(payload) > mtu_cap:
+                        self.server.record("mtu-dropped", size=len(payload), cap=mtu_cap)
+                        continue
                     response = echo_answer(payload, self.server)
                     if response:
                         self.frame(DATA, response)
@@ -335,6 +398,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             self.frame(DATA, reply)
                 elif kind == DPD_REQ:
                     self.frame(DPD_RESP, payload)
+                elif kind == REKEY:
+                    self.server.record("rekey")
+                    self.frame(REKEY, b"")
                 elif kind == KEEPALIVE:
                     self.frame(KEEPALIVE, payload)
         self.server.record("tunnel-dropped")
@@ -377,6 +443,9 @@ class Gateway(http.server.ThreadingHTTPServer):
         if address == ORIGIN_IP and url.path == "/":
             self.record("exit-business")
             return "200 OK", "text/plain", b"alwaysconnect-cstp-origin\n"
+        if address == ORIGIN_IP and url.path == "/large":
+            self.record("exit-large")
+            return "200 OK", "text/plain", b"alwaysconnect-cstp-large:" + (b"X" * 8192) + b"\n"
         if address == ORIGIN_IP and self.flag("serve-web"):
             self.record("web-request")
             return "204 No Content", "text/plain", b""
@@ -413,8 +482,48 @@ class Gateway(http.server.ThreadingHTTPServer):
         path = self.control_dir / "second-factor"
         return path.read_text(encoding="utf-8").strip() if path.is_file() else None
 
+    def _control_int(self, name, low, high):
+        path = self.control_dir / name
+        if not path.is_file():
+            return None
+        try:
+            value = int(path.read_text(encoding="utf-8").strip(), 10)
+        except (OSError, ValueError):
+            return None
+        return value if low <= value <= high else None
+
+    def mtu_cap(self):
+        return self._control_int("mtu-cap", 576, 1500)
+
+    def session_timeout(self):
+        return self._control_int("session-timeout", 1, 3600)
+
     def flag(self, name):
         return (self.control_dir / name).is_file()
+
+    def retry_after_header(self):
+        for name in ("reject-connect", "unavailable-connect"):
+            path = self.control_dir / name
+            if not path.is_file():
+                continue
+            raw = path.read_text(encoding="utf-8").strip()
+            if raw:
+                return raw
+        return None
+
+    def kick_spec(self):
+        path = self.control_dir / "kick-reason"
+        if not path.is_file():
+            return None
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if not lines:
+            return (0.1, "")
+        try:
+            delay = float(lines[0].strip())
+            reason = lines[1] if len(lines) > 1 else ""
+            return (max(0.0, delay), reason)
+        except ValueError:
+            return (0.1, lines[0])
 
     def record_login(self, field, form):
         """Whether a login used what expected-login.json asks for, never what it used."""
@@ -422,6 +531,8 @@ class Gateway(http.server.ThreadingHTTPServer):
         if expected.is_file():
             matches = form.findtext(f".//{field}") == json.loads(expected.read_text(encoding="utf-8"))[field]
             self.record("login-field", field=field, matches=matches)
+            return matches
+        return None
 
     def record(self, kind, **fields):
         line = json.dumps({"event": kind, **fields}) + "\n"
@@ -450,16 +561,22 @@ class Gateway(http.server.ThreadingHTTPServer):
                 reply = self.control_dir / f"{stem}.jsonl"
                 try:
                     tmp.write_text(payload, encoding="utf-8")
+                    # Remove the request marker before exposing the reply so the
+                    # guest never races with host cleanup on VirtioFS.
+                    try:
+                        Path(entry.path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
                     tmp.replace(reply)
                 except OSError:
                     try:
                         tmp.unlink(missing_ok=True)
                     except OSError:
                         pass
-                try:
-                    Path(entry.path).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    try:
+                        Path(entry.path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
             self._stop_snapshots.wait(0.01)
 
 

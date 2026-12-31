@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use crate::lock_order::{LockRank, OrderedMutex, OrderedRwLock};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -116,6 +117,50 @@ pub struct Upstreams {
     pub tunnel_if: Option<String>,
 }
 
+/// Whose servers the ordinary path asks, as the panel names them (§167).
+#[derive(Clone, Copy, PartialEq)]
+enum Asked { Vpn, Local, Unknown }
+
+impl Upstreams {
+    /// Proxies running by themselves: the "tunnel" is the local network, on
+    /// the same interface (proxy_only::upstreams).
+    fn asked(&self) -> Asked {
+        match (&self.tunnel_if, &self.physical_if) {
+            (None, None) => Asked::Unknown,
+            (tunnel, physical) if tunnel == physical => Asked::Local,
+            _ => Asked::Vpn,
+        }
+    }
+}
+
+impl Asked {
+    fn not_ready(self) -> &'static str {
+        match self {
+            Self::Vpn => "VPN DNS 尚未就绪",
+            Self::Local => "本地 DNS 尚未就绪",
+            Self::Unknown => "DNS 尚未就绪",
+        }
+    }
+
+    /// What to tell the user about a lookup's response code (None: no answer).
+    /// The local network's DNS is the public one: a name it does not know does
+    /// not exist, which is an answer. The VPN's may be missing a site that
+    /// does exist, so its word is still shown (§67.1).
+    fn failure(self, rcode: Option<u8>) -> Option<&'static str> {
+        let local = self == Self::Local;
+        Some(match rcode {
+            None if local => "本地 DNS 未返回有效应答",
+            None => "VPN DNS 未返回有效应答",
+            Some(2) if local => "本地 DNS 解析失败（SERVFAIL）",
+            Some(2) => "VPN DNS 解析失败（SERVFAIL）",
+            Some(5) if local => "本地 DNS 拒绝查询（REFUSED）",
+            Some(5) => "VPN DNS 拒绝查询（REFUSED）",
+            Some(3) if !local => "VPN DNS 返回域名不存在（NXDOMAIN）",
+            _ => return None,
+        })
+    }
+}
+
 /// Called with the list entry a direct name matched and its IPv4
 /// addresses before the answer is returned; must return only once they
 /// are routed direct.
@@ -151,7 +196,7 @@ struct Settings {
     attached_lans: Arc<Vec<(u32, u32)>>,
 }
 
-// Only the latest failed VPN A lookup is shown in the local panel.
+// Only the latest failed A lookup is shown in the local panel.
 struct DnsFailure {
     epoch: u64,
     observed: Instant,
@@ -170,27 +215,27 @@ struct LanOverlap {
 pub struct Inner {
     upstream_port: u16,
     timeout: Duration,
-    settings: RwLock<Settings>,
+    settings: OrderedRwLock<Settings>,
     on_answer: Option<AnswerHook>,
     recent_failure: Mutex<Option<DnsFailure>>,
     lan_overlap: Mutex<Option<LanOverlap>>,
     /// A query went unanswered since the system cache was last refreshed
     /// for a recovery, and when that refresh was asked for (§94.7).
-    recovery: Mutex<RecoveryFlush>,
+    recovery: OrderedMutex<RecoveryFlush>,
     preferred_server: [Mutex<Option<(u64, usize, Instant)>>; 2],
     // The last four names share one allocation, separated by NUL. Most
     // addresses still have exactly one name.
-    names: Mutex<HashMap<Ipv4Addr, String>>,
+    names: OrderedMutex<HashMap<Ipv4Addr, String>>,
     on_direct: Option<DirectHook>,
     protected_answer: RwLock<Option<ProtectedAnswerHook>>,
     /// Names that go through a proxy (§69): answered from its own range.
-    proxy: RwLock<Option<Arc<crate::split_proxy::Routing>>>,
+    proxy: OrderedRwLock<Option<Arc<crate::split_proxy::Routing>>>,
     inflight: AtomicUsize,
     /// [company DNS, direct/local DNS, proxy DNS] exchanges in progress.
     path_inflight: [AtomicUsize; 3],
     tunnel_https: crate::rule_dns::HttpsPool,
     pool: Pool,
-    warm: Mutex<warm::Warm>,
+    warm: OrderedMutex<warm::Warm>,
     unanswered: unanswered::Unanswered,
     self_probe: Arc<self_probe::ProbeGate>,
 }
@@ -220,6 +265,16 @@ struct PoolState {
     jobs: std::collections::VecDeque<Job>,
     idle: usize,
     workers: usize,
+    /// The forwarder stopped: a worker with nothing left to do leaves at once
+    /// instead of after WORKER_IDLE (§172).
+    stopped: bool,
+}
+
+impl Pool {
+    fn set_stopped(&self, stopped: bool) {
+        self.state.lock().unwrap().stopped = stopped;
+        if stopped { self.ready.notify_all(); }
+    }
 }
 
 impl Inner {
@@ -365,7 +420,7 @@ impl Inner {
             }
             self.self_probe.note_ordinary_query();
         }
-        let resolve = || self.resolve_in_session(query, Some(session));
+        let resolve = || self.once_routed(self.resolve_in_session(query, Some(session)), session);
         match question(query) {
             Some(q) if q.qtype == TYPE_A => self.unanswered.watch(&trim_dots(&q.name), resolve, |answer| {
                 if !answer_succeeded(answer.as_deref()) { return Outcome::Unanswered; }
@@ -374,6 +429,17 @@ impl Inner {
             }),
             _ => resolve(),
         }
+    }
+
+    /// Our address for a proxied name leaves only when the routes behind it
+    /// are in place (DESIGN §178). Nothing is locked while it waits.
+    fn once_routed(&self, answer: Option<Vec<u8>>, session: &std::sync::atomic::AtomicBool) -> Option<Vec<u8>> {
+        let ours = answer.as_deref().is_some_and(|answer| ipv4_answers(answer).into_iter().any(crate::split_proxy::is_fake));
+        if !ours { return answer; }
+        let proxy = self.proxy.read().unwrap().clone()?;
+        let routed = proxy.wait_until_routed() && session.load(Ordering::Acquire)
+            && self.proxy.read().unwrap().as_ref().is_some_and(|now| Arc::ptr_eq(now, &proxy));
+        answer.filter(|_| routed)
     }
 
     pub(crate) fn system_dns_bypassed(&self) -> bool {
@@ -546,7 +612,7 @@ impl Inner {
             // Never create an unbound VPN socket, including before connect,
             // after a drop, or while an interface change is being confirmed.
             if q.qtype == TYPE_A && ((custom.is_none() && up.tunnel.is_empty()) || tunnel_binding.is_none()) {
-                self.record_dns_failure(epoch, &q.name, "VPN DNS 尚未就绪");
+                self.record_dns_failure(epoch, &q.name, up.asked().not_ready());
                 if !skip_proxy { self.note_outcome(RecoveryPath::Tunnel, false); }
                 return None;
             }
@@ -600,14 +666,7 @@ impl Inner {
             return None;
         }
         if !uses_local_dns && q.qtype == TYPE_A {
-            let reason = match answer.as_ref().map(|a| a[3] & 0x0f) {
-                None => Some("VPN DNS 未返回有效应答"),
-                Some(3) => Some("VPN DNS 返回域名不存在（NXDOMAIN）"),
-                Some(2) => Some("VPN DNS 解析失败（SERVFAIL）"),
-                Some(5) => Some("VPN DNS 拒绝查询（REFUSED）"),
-                _ => None,
-            };
-            if let Some(reason) = reason { self.record_dns_failure(epoch, &q.name, reason); }
+            if let Some(reason) = up.asked().failure(answer.as_ref().map(|a| a[3] & 0x0f)) { self.record_dns_failure(epoch, &q.name, reason); }
         }
         if q.qtype == TYPE_A && !skip_proxy {
             self.note_outcome(path, answer_succeeded(answer.as_deref()));
@@ -709,10 +768,7 @@ impl Inner {
         state.workers += 1;
         drop(state);
         let inner = Arc::clone(self);
-        let started = std::thread::Builder::new()
-            .name("ac-dns".into())
-            .stack_size(WORKER_STACK)
-            .spawn(move || inner.work());
+        let started = crate::threads::start("ac-dns", WORKER_STACK, move || inner.work());
         if started.is_err() {
             let mut state = self.pool.state.lock().unwrap();
             state.workers -= 1;
@@ -736,6 +792,10 @@ impl Inner {
                 self.inflight.fetch_sub(1, Ordering::AcqRel);
                 state = self.pool.state.lock().unwrap();
                 continue;
+            }
+            if state.stopped {
+                state.workers -= 1;
+                return;
             }
             let now = Instant::now();
             let retire_at = *idle_deadline.get_or_insert(now + WORKER_IDLE);
@@ -790,7 +850,7 @@ impl Replies {
 pub struct Forwarder {
     inner: Arc<Inner>,
     listen: SocketAddrV4,
-    listening: Mutex<Option<Listening>>,
+    listening: OrderedMutex<Option<Listening>>,
 }
 
 /// How long a restart waits for its own port. A child started just before the
@@ -836,29 +896,29 @@ impl Forwarder {
             inner: Arc::new(Inner {
                 upstream_port,
                 timeout,
-                settings: RwLock::new(Settings { epoch,
+                settings: OrderedRwLock::new(LockRank::DnsForwarderSettings, Settings { epoch,
                     rules: Arc::new(SplitRules::new(&direct)), upstreams, enabled: true, physical_binding, tunnel_binding,
                     tunnel_domains: Arc::default(),
                     attached_lans: Arc::new(crate::direct_routes::attached_networks()) }),
                 on_answer,
                 recent_failure: Mutex::default(),
                 lan_overlap: Mutex::default(),
-                recovery: Mutex::default(),
+                recovery: OrderedMutex::new(LockRank::DnsForwarderRecovery, RecoveryFlush::default()),
                 preferred_server: Default::default(),
-                names: Mutex::new(HashMap::new()),
+                names: OrderedMutex::new(LockRank::DnsForwarderNames, HashMap::new()),
                 on_direct,
                 protected_answer: RwLock::new(None),
-                proxy: RwLock::new(None),
+                proxy: OrderedRwLock::new(LockRank::DnsForwarderProxy, None),
                 inflight: AtomicUsize::new(0),
                 path_inflight: Default::default(),
                 tunnel_https,
                 pool: Pool::default(),
-                warm: Mutex::default(),
+                warm: OrderedMutex::new(LockRank::DnsForwarderWarm, warm::Warm::default()),
                 unanswered: Default::default(),
                 self_probe: Arc::new(self_probe::ProbeGate::default()),
             }),
             listen,
-            listening: Mutex::new(None),
+            listening: OrderedMutex::new(LockRank::DnsForwarderListening, None),
         }
     }
 
@@ -1115,6 +1175,8 @@ impl Forwarder {
             udp: Mutex::new(Some(udp.try_clone()?)),
         });
         let send_gate = Arc::clone(&replies);
+        // Before the first query: the workers it starts are here to stay.
+        self.inner.pool.set_stopped(false);
         // One thread waits on both sockets and the stop pipe; a wake-up
         // drains every datagram and connection that is ready.
         let thread = std::thread::Builder::new().name("ac-dns".into()).stack_size(WORKER_STACK).spawn(move || {
@@ -1166,7 +1228,7 @@ impl Forwarder {
                     });
                 }
             }
-        })?;
+        }).inspect_err(|_| self.inner.pool.set_stopped(true))?;
         self.inner.settings.write().unwrap().enabled = true;
         *listening = Some(Listening {
             wake: write_end,
@@ -1195,6 +1257,7 @@ impl Forwarder {
             epoch
         };
         self.reset_epoch_dependents(epoch);
+        self.inner.pool.set_stopped(true);
         *self.inner.names.lock().unwrap() = HashMap::new();
         let Some(listening) = listening.take() else { return };
         unsafe { libc::write(listening.wake.as_raw_fd(), [1u8].as_ptr() as *const libc::c_void, 1) };

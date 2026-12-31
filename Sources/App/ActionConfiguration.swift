@@ -21,6 +21,7 @@ extension ActionDispatcher {
 
     static func setConfig(_ key: String, value: String, source: Source, finish: @escaping (Reply) -> Void) {
         var profile = ProfileStore.loadProfile()
+        let selected = profile.server
         var settings = ProfileStore.loadAppSettings()
         let oldSettings = settings
         let on = switchValue(value)
@@ -98,9 +99,10 @@ extension ActionDispatcher {
             settings.onDemandEnabled = config.enabled
             settings.onDemandRules = config.rules
         case "cisco.group":
-            guard value.rangeOfCharacter(from: .controlCharacters) == nil else { finish(invalid); return }
-            let changed = profile.group != value
-            profile.group = value
+            guard case .success(let cleanedGroup) = CredentialInput.sanitizeSingleLine(value, fieldLabel: "登录组"),
+                  cleanedGroup.rangeOfCharacter(from: .controlCharacters) == nil else { finish(invalid); return }
+            let changed = profile.group != cleanedGroup
+            profile.group = cleanedGroup
             guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
             if changed { HelperClient.shared.credentialsChanged() }
         case "cisco.server":
@@ -125,6 +127,7 @@ extension ActionDispatcher {
             }
             profile.servers = entries
             guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
+            if profile.server != selected { HelperClient.shared.loginSettingsSaved() }
         case "local.server_list" where source == .ui:
             guard let edit = decode(ServerListEdit.self, value) else { finish(invalid); return }
             profile.servers = edit.entries
@@ -133,6 +136,7 @@ extension ActionDispatcher {
                 profile.dismissedCisco.append(entry)
             }
             guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
+            if profile.server != selected { HelperClient.shared.loginSettingsSaved() }
         case "local.login_certificate" where source == .ui:
             if value == "null" { settings.clientCertificate = nil }
             else if let certificate = decode(String.self, value) { settings.clientCertificate = certificate }
@@ -170,12 +174,20 @@ extension ActionDispatcher {
             settings.directExceptions = rules.isEmpty ? nil : rules
         case "local.direct_sites" where source == .ui:
             guard let sites = decode([DirectSite].self, value) else { finish(invalid); return }
-            settings.directSites = sites
+            settings.directSites = sites.map {
+                DirectSite(name: ListRule.normalizeRuleText($0.name),
+                           domains: $0.domains.map(ListRule.normalizeRuleText))
+            }
             settings.directGroups = nil
             settings.directCustom = nil
         case "local.proxy_routes" where source == .ui:
             guard let routes = decode([ProxyRoute].self, value) else { finish(invalid); return }
-            settings.proxyRoutes = routes
+            settings.proxyRoutes = routes.map { route in
+                var route = route
+                route.sites = route.sites.map(ListRule.normalizeRuleText)
+                route.exceptions = route.exceptions?.map(ListRule.normalizeRuleText)
+                return route
+            }
         case "proxy.cisco", "proxy.rules", "proxy.exceptions", "proxy.fallback", "proxy.dns", "local.proxy_enabled", "local.proxy_order":
             guard editProxies(key, value: value, settings: &settings) else { finish(invalid); return }
         case "tunnel_dns", "tunnel_dns.dns", "tunnel_dns.rules":
@@ -473,11 +485,18 @@ extension ActionDispatcher {
         }
     }
 
+    static func egressSaveFailureMessage(retryHint: Bool = false) -> String {
+        if HelperInstaller.installedHelperOutdated {
+            return "后台服务还是旧版本，请先更新后台服务后再修改出口保护。"
+        }
+        return retryHint ? "出口保护没有改成，请在出口保护页重试。" : "出口保护没有改成。"
+    }
+
     static func saveEgress(_ config: EgressProtection, previous: EgressProtection?,
                            finish: @escaping (Reply) -> Void) {
         HelperClient.shared.saveEgress(config, replacing: previous) { ok in
             if ok { notifyPreferencesChanged() }
-            finish(ok ? .success() : .failure("failed", "出口保护没有改成。"))
+            finish(ok ? .success() : .failure("failed", egressSaveFailureMessage()))
         }
     }
 
@@ -502,32 +521,66 @@ extension ActionDispatcher {
         }
     }
 
+    /// Whether this account, as typed, has a password in the keychain: the
+    /// form may leave the field empty only then. Another user name is another
+    /// account (§177). Asks for the entry's presence only, never the person.
+    static func passwordStored(username: String, server: String) -> Bool {
+        if let preview = HelperClient.previewCredentials { return preview }
+        guard case .success(let user) = CredentialInput.sanitizeSingleLine(username, fieldLabel: "用户名"), !user.isEmpty else { return false }
+        if KeychainStore.exists(server: KeychainStore.accountKey, username: user) { return true }
+        // Older builds kept it per server.
+        guard case .success(let place) = CredentialInput.sanitizeSingleLine(server, fieldLabel: "服务器地址"), !place.isEmpty else { return false }
+        return KeychainStore.exists(server: place, username: user)
+    }
+
+    static func missingPassword(for username: String) -> String {
+        let saved = ProfileStore.loadUsername() ?? ""
+        return saved.isEmpty || saved == username ? "请填写密码" : "换了用户名，请同时填写密码"
+    }
+
     static func saveCredentialsFromUI(server: String, group: String, username: String, password: String) -> Reply {
         // The credential form owns the Keychain write. This entry is
         // called in-process and has no JSON or command-line representation.
-        let cleanServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanGroup = group.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanServer: String
+        switch CredentialInput.sanitizeSingleLine(server, fieldLabel: "服务器地址") {
+        case .success(let v): cleanServer = v
+        case .failure(let msg): return .failure("failed", msg)
+        }
+        let cleanGroup: String
+        switch CredentialInput.sanitizeSingleLine(group, fieldLabel: "登录组") {
+        case .success(let v): cleanGroup = v
+        case .failure(let msg): return .failure("failed", msg)
+        }
+        let cleanUser: String
+        switch CredentialInput.sanitizeSingleLine(username, fieldLabel: "用户名") {
+        case .success(let v): cleanUser = v
+        case .failure(let msg): return .failure("failed", msg)
+        }
+        let cleanPassword: String
+        switch CredentialInput.sanitizePassword(password) {
+        case .success(let v): cleanPassword = v
+        case .failure(let msg): return .failure("failed", msg)
+        }
         guard !cleanServer.isEmpty else {
             return .failure("failed", "请先添加并选择一台服务器")
         }
         guard !cleanUser.isEmpty else {
             return .failure("failed", "请填写用户名")
         }
-        if password.isEmpty && !HelperClient.shared.hasCredentials {
-            return .failure("failed", "请填写密码")
+        if cleanPassword.isEmpty && !passwordStored(username: cleanUser, server: cleanServer) {
+            return .failure("failed", missingPassword(for: cleanUser))
         }
         let oldProfile = ProfileStore.loadProfile()
         let oldUser = ProfileStore.loadUsername() ?? ""
         let profileChanged = oldProfile.server != cleanServer || oldProfile.group != cleanGroup || oldUser != cleanUser
-        if !profileChanged && password.isEmpty {
+        if !profileChanged && cleanPassword.isEmpty {
             return .success()
         }
         let saved: Bool
-        if password.isEmpty {
+        if cleanPassword.isEmpty {
             saved = true
         } else {
-            saved = KeychainStore.save(server: KeychainStore.accountKey, username: cleanUser, password: password)
+            saved = KeychainStore.save(server: KeychainStore.accountKey, username: cleanUser, password: cleanPassword)
         }
         guard saved else {
             NSLog("AlwaysConnect: action=credentials.save source=ui result=failed")
@@ -600,6 +653,9 @@ extension ActionDispatcher {
     }
 
     static func exportSnapshot(path: String) -> Reply {
+        guard !HelperClient.shared.resettingNetwork else {
+            return .failure("busy", "正在恢复网络，请等待恢复完成或取消系统密码框后再运行。")
+        }
         let snapshot = ActionSnapshot()
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
@@ -624,7 +680,7 @@ extension ActionDispatcher {
         let beforeSettings = ProfileStore.loadAppSettings()
         let beforeProfile = ProfileStore.loadProfile()
         // A snapshot from before §124 may still name the retired connection method.
-        var next = snapshot.settings.movedToOwnConnection()
+        var next = snapshot.settings.movedToOwnConnection().normalizingStoredRules()
         next.clientCertificate = beforeSettings.clientCertificate
         next.proxyRoutes = snapshot.settings.proxyRoutes?.map { route in
             var route = route
@@ -671,6 +727,7 @@ extension ActionDispatcher {
             finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。"))
             return
         }
+        client.willRollBack(to: nextProfile.server, onDemand: next.onDemandEnabled == true)
         applyChanges(from: beforeSettings, to: next)
         func complete(_ reply: Reply) {
             notifyPreferencesChanged()
@@ -685,7 +742,7 @@ extension ActionDispatcher {
         }
         if writeEgressNow { complete(.success()); return }
         client.restoreEgress(next.egressProtection, replacing: beforeEgress) { ok in
-            complete(ok ? .success() : .failure("failed", "出口保护没有改成。"))
+            complete(ok ? .success() : .failure("failed", egressSaveFailureMessage()))
         }
     }
 }

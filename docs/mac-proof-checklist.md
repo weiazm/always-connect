@@ -1,10 +1,19 @@
-# Mac 实测清单（本地 agent 用）
+# Mac 实测清单（历史记录与自动化替代对照）
 
-CI 证明不了的项都在这里。每一项跑完后，把实测结论写回 DESIGN.md
-对应章节（验证级别从"需 Mac 实测"改为实测结论），不要只口头汇报。
-前置条件：可信 Mac、公司网关账号（服务器 VPN-A、Group Staff）、能收登录确认的手机、
-家里 192.168 局域网。NE 透明代理另需 Apple Developer Program 权限与签名，
-普通 TUN PoC 只需管理员授权。
+> **状态说明（2026-12-30 起归档为历史记录 + 自动化对照表）**
+>
+> 维护者明确要求（2026-12-30）：「我们没有真机给你去测试用，这种依赖真机的地方，你自己想各种办法解决，mock也好还是模拟也好，你自己闭环掉」。
+>
+> 本清单中此前已勾选的 25 项作为真实 Mac 历史实测档案保留；此前全部未勾选/部分勾选条目（191 个具名项 + 109 个子项）已按 [spec/no-real-mac.md](../spec/no-real-mac.md) 逐条结掉（功能已删除/退役/非软件项）或闭环为自动化用例（`spec/vm-tests/cases.toml` 中 `method = "real"` 与 `method = "vm-approx"` 均已归零，精简 11 条与现有 `OWN-TUN-*` 等重复的用例后共 365 条自动用例），**不再等待维护者真机验证**：
+>
+> - **真实网关协议对照与行为档案**：`SIM-01`（Linux CI 真实 `ocserv` vs 模拟网关 14 项对照）、`SIM-02`（已实测网关档案 + 未知变体）、`OWN-05`、`relay-test.sh`；
+> - **来宾模拟隧道、睡眠冻结、硬断电、磁盘满、弱网与界面**：`OWN-TUN-01`～`30`（`OWN-TUN-16` 已吸收 `APR-03` 气泡不抢焦点断言）、`DROP-04`、`TRJ-03`、`DNS-20`、`EGR-14`、`HY-05`、`SPD-03`、`LAN-03`、`UPD-05`、`RCV-05`、`SLP-03`、`ADD-02`、`KEY-02`、`NTF-03`、`SEC-08`、`NQ-02`、`SYS-01`、`SYS-02`、`PERF-01`；
+> - **睡眠折叠 / Wi-Fi 替身 / 清理失败 / 托管协议**：`SIM-03`、`SIM-04`、`SIM-05`、`SIM-06`、`SGP-01`；
+> - **真实 macOS 15 / Intel / macOS 26 实装与卸载（替代 N1–N6 与 C-14）**：GitHub Actions `macos-15-e2e`（`HWR-01`）、`macos-15-intel-e2e`（`HWR-02`）、`macos-26-e2e`（`HWR-03`）。
+>
+> 下方原文保留所有历史清单编号与记录以供 `spec/vm-tests/cases.toml` `refs` 追溯，详细映射与剩余物理差别保证见 [spec/no-real-mac.md](../spec/no-real-mac.md) 与 DESIGN §149。
+
+---
 
 ## 0. 无开发者团队时的准备（DESIGN.md §20.11）
 
@@ -679,6 +688,9 @@ K 项模拟补测：通知中心替身验证通知类别、阻断与恢复文案
 - [ ] L92（DESIGN §一百二十一、§121.6）在真实 Mac 上（含从旧版升级与全新安装，以及可选 Intel Mac）对接真实多协议服务端，逐一实测 Trojan、Hysteria2、VLESS-Reality（含非空 `sid`）、AnyTLS、SS2022、TUIC、VMess-WS/WSS（含带查询参数路径）七种托管协议的连通与出口 IP（跨语言 9 入口回环、凭据故障隔离、主备切换、安装回滚与测试服务端暂存已由 `SGP-02`–`SGP-05` 与 `TRJ-02` 覆盖）；确认多节点共享 1 个以 `nobody` 且无附属组运行的 `alwaysconnect-proxy` 进程、升级后旧 `/Library/Application Support/AlwaysConnect-hysteria-client` / `/Library/PrivilegedHelperTools/AlwaysConnect-hysteria` / `/Library/Application Support/AlwaysConnect-hysteria` 已清除，并记录未启用、仅原生 SOCKS5、单托管节点、多托管节点共享及关闭后的 `footprint`、CPU、每秒唤醒。
 - [ ] L93（DESIGN §一百二十二）分流代理里 Hysteria2 排第一、规则相同的 Trojan 排第二，都不设「连不上时改用」；到一个挡 UDP 的网络（或只放行 TCP 的手机热点）：命中规则的网站自动改经 Trojan 打开，面板 Hysteria2 那一行写「改用「后面的代理」」，网络恢复约一分钟后切回 Hysteria2。只被 Hysteria2 命中的网站照常打不开、不改走别的路。另在设置里拖动代理行调整顺序：落点有细线，放下后顺序立即保存、面板与 `alwaysconnect split status` 随之变化，`⋯` 菜单的排到前面 / 后面照常可用；并复核常驻开销（`footprint`、CPU、每秒唤醒）无回退。
 - [ ] L94（DESIGN §一百二十九）连着 Cisco 时，按优先级依次配置 Hysteria2（1）、开启「直连不通时经 Cisco 连接」的 VLESS-Reality（2）与 SS2022（3）：在本地直连丢包或不可达的网络上，打开命中规则的网站时自动按「1 直连 → 2 直连 → 2 经 Cisco → 3 直连 → 3 经 Cisco」顺序切通，面板与设置显示「经 Cisco」，自定义 DoH 连续超时两次后立即切跳；本地直连恢复且冷却到期后由真实流量触发非阻塞回探自动切回高优先级，回探期间不卡顿。核对设置页优先级序号、备用关闭提醒、明文协议经 Cisco 提示与保存时双路径试测；复核常驻开销（`footprint`、CPU、每秒唤醒）无回退。
+- [ ] L95（DESIGN §一百六十四）点桌面关掉面板后马上点菜单栏图标，面板打开；点图标关面板，以及按住图标约一秒再松手，面板都不闪回。接两块显示器，在两块屏幕的菜单栏上各做一遍。
+- [ ] L96（DESIGN §一百六十五）设置里开着「导入配置」预览时，从 Finder 或聚焦搜索再次打开 App，焦点留在弹窗上，第一次点击有效；设置窗口被别的程序挡住时再次打开 App，窗口回到最前，控件不是灰色。
+- [ ] L97（DESIGN §一百六十六）在真实网关上用错密码登录被拒、恢复直连后，`alwaysconnect status --json` 的 `last_error` 与面板上的暂停说明相同；更新密码或手动连接后变回 `null`。
 
 ## N. Intel Mac（DESIGN §七十九，全部需 Intel 真机实测）
 

@@ -493,7 +493,19 @@ fn a_wrong_cloudflare_entry_is_bypassed_by_one_verified_for_the_name() {
     assert_eq!(ctl.steer("x.a.example", &[wrong]), Some(vec![right]),
                "a network change, wake-up or reconnect keeps the observed exits (§113)");
     ctl.update(EgressConfig { prefetch: Some(1), ..config });
-    assert_eq!(ctl.steer("x.a.example", &[wrong]), Some(vec![right]),
+    // `steer` uses `try_lock` so DNS never blocks; right after `update` wakes
+    // the refresh worker, wait briefly for the worker to release `state`.
+    let steer_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let steered = loop {
+        if let Some(ips) = ctl.steer("x.a.example", &[wrong]) {
+            break Some(ips);
+        }
+        if std::time::Instant::now() >= steer_deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(steered, Some(vec![right]),
                "each tunnel launch sends the configuration again: the observed exits stay");
 }
 
@@ -1016,4 +1028,200 @@ fn reconcile_proxies_discards_stale_inflight_proxy_probe_via_path_epoch() {
     relay.reconcile_proxies(&active, &[0]);
     release_tx.send(()).unwrap();
     assert_eq!(handle.join().unwrap(), Some(RelayVerdict::Block));
+}
+
+#[test]
+fn relay_check_connection_handles_empty_host_invalid_host_missing_opener_and_coalescing() {
+    let mut config = cfg();
+    config.groups[0].sites.push("198.51.100.0/24".into());
+    config.groups[0].unverified = Unverified::Block;
+
+    let remote = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote_addr = remote.local_addr().unwrap();
+    std::thread::spawn(move || for _ in remote.incoming() {});
+    let opener: RelayOpener = Arc::new(move |_path, _host, peer_ip| {
+        Ok((std::net::TcpStream::connect(remote_addr).map_err(|e| e.to_string())?, Vec::new(), peer_ip))
+    });
+
+    let probes = Arc::new(Mutex::new(0usize));
+    let probes_h = probes.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let hook: ProbeHook = Arc::new(move |req, peer| {
+        *probes_h.lock().unwrap() += 1;
+        let _ = started_tx.send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+        *peer = req.connect_ip;
+        Some(b"HTTP/1.1 200 OK\r\n\r\nip=198.51.100.9\nloc=ZZ\n".to_vec())
+    });
+
+    let ctl = Controller::in_process(config, hook).unwrap();
+    let relay = ctl.relay_gate();
+    let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9));
+
+    // 1. Empty host matching IP rule fails closed under Unverified::Block.
+    assert_eq!(relay.check_connection("", &[ip], EgressPath::Proxy(0), None), Some(RelayVerdict::Block));
+
+    // 2. Invalid hostname matching IP rule fails closed immediately.
+    assert_eq!(relay.check_connection("bad host!", &[ip], EgressPath::Proxy(0), None), Some(RelayVerdict::Block));
+
+    // 3. Valid host with no relay opener installed fails closed immediately.
+    assert_eq!(relay.check_connection("a.example", &[ip], EgressPath::Proxy(0), None), Some(RelayVerdict::Block));
+
+    // 4. Two concurrent connections to the same host+path coalesce onto one probe.
+    relay.set_relay_opener(Some(opener));
+    let r1 = relay.clone();
+    let r2 = relay.clone();
+    let h1 = std::thread::spawn(move || r1.check_connection("a.example", &[ip], EgressPath::Proxy(0), None));
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let h2 = std::thread::spawn(move || r2.check_connection("a.example", &[ip], EgressPath::Proxy(0), None));
+    std::thread::sleep(Duration::from_millis(50));
+    release_tx.send(()).unwrap();
+    assert_eq!(h1.join().unwrap(), Some(RelayVerdict::Allow));
+    assert_eq!(h2.join().unwrap(), Some(RelayVerdict::Allow));
+    assert_eq!(*probes.lock().unwrap(), 1, "concurrent relay checks for same target must coalesce");
+}
+
+#[test]
+fn round3_egress_config_path_and_valid_rule_mutants_killed() {
+    // 1. EgressPath::parse round-trip and rejections.
+    assert_eq!(EgressPath::parse("cisco"), Some(EgressPath::Cisco));
+    assert_eq!(EgressPath::parse("local"), Some(EgressPath::Local));
+    assert_eq!(EgressPath::parse("proxy:0"), Some(EgressPath::Proxy(0)));
+    assert_eq!(EgressPath::parse("proxy:7"), Some(EgressPath::Proxy(7)));
+    assert_eq!(EgressPath::parse("proxy:bad"), None);
+    assert_eq!(EgressPath::parse("other"), None);
+    assert_eq!(EgressPath::parse(""), None);
+
+    // 2. EgressConfig helper methods: prefetch_limit, half_life, steering, active, protected_sites, enabled_group.
+    let base = EgressConfig {
+        enabled: true,
+        prefetch: None,
+        half_life: Some(15),
+        steer: Some(false),
+        local_policy: None,
+        groups: vec![Group {
+            id: 1,
+            name: "R1".into(),
+            enabled: true,
+            sites: vec!["a.example".into()],
+            expect: vec!["ZZ".into()],
+            ..Group::default()
+        }],
+    };
+    assert_eq!(base.prefetch_limit(), DEFAULT_PREFETCH as usize);
+    assert_eq!(base.half_life(), Duration::from_secs(15 * 60));
+    assert!(!base.steering());
+    assert!(base.active());
+    assert!(base.enabled_group(1).is_some());
+    assert!(base.valid());
+
+    let mut disabled = base.clone();
+    disabled.enabled = false;
+    assert!(!disabled.active());
+    assert!(disabled.enabled_group(1).is_none());
+    assert!(disabled.site_groups().is_empty());
+
+    let mut empty_sites = base.clone();
+    empty_sites.groups[0].sites.clear();
+    assert!(!empty_sites.active());
+    assert!(empty_sites.valid(), "enabled group with empty sites is valid without expect");
+
+    // 3. EgressConfig::valid rejection boundaries.
+    let mut dup_id = base.clone();
+    dup_id.groups.push(dup_id.groups[0].clone());
+    assert!(!dup_id.valid(), "duplicate group IDs must fail validation");
+
+    let mut bad_prefetch = base.clone();
+    bad_prefetch.prefetch = Some(MAX_PREFETCH + 1);
+    assert!(!bad_prefetch.valid());
+
+    let mut zero_hl = base.clone();
+    zero_hl.half_life = Some(0);
+    assert!(!zero_hl.valid());
+
+    let mut high_hl = base.clone();
+    high_hl.half_life = Some(MAX_HALF_LIFE_MIN + 1);
+    assert!(!high_hl.valid());
+
+    let mut bad_expect = base.clone();
+    bad_expect.groups[0].expect = vec!["zz".into()];
+    assert!(!bad_expect.valid());
+
+    let mut empty_expect = base.clone();
+    empty_expect.groups[0].expect.clear();
+    assert!(!empty_expect.valid(), "enabled group with sites must require non-empty expect");
+
+    let mut bad_exc = base.clone();
+    bad_exc.groups[0].exceptions = Some(Arc::new(vec!["bad:rule".into()]));
+    assert!(!bad_exc.valid());
+
+    let mut bad_matches = base.clone();
+    bad_matches.groups[0].matches = Some(Arc::new(vec!["geoip:cn".into()]));
+    assert!(!bad_matches.valid(), "expanded matches must reject unexpanded geoip:cn");
+
+    let mut bad_exc_matches = base.clone();
+    bad_exc_matches.groups[0].exception_matches = Some(Arc::new(vec!["geosite:cn".into()]));
+    assert!(!bad_exc_matches.valid(), "expanded exception_matches must reject geosite:");
+
+    let mut group_with_dns = base.clone();
+    group_with_dns.groups[0].dns = Some(crate::rule_dns::Config {
+        primary: "1.1.1.1".into(),
+        backup: None,
+        doh: false,
+        fallback: None,
+    });
+    assert!(group_with_dns.protected_sites().dns_for_name("a.example").is_some());
+    let mut disabled_dns = group_with_dns.clone();
+    disabled_dns.enabled = false;
+    assert!(disabled_dns.protected_sites().dns_for_name("a.example").is_none());
+
+    // Group::site_group literal_entries skips geosite:/geoip: and wraps bare CIDRs.
+    let g_lit = Group {
+        id: 2,
+        name: "Lit".into(),
+        enabled: true,
+        sites: vec!["geosite:cn".into(), "geoip:cn".into(), "198.51.100.0/24".into(), "a.example".into()],
+        expect: vec!["ZZ".into()],
+        ..Group::default()
+    };
+    let sg = g_lit.site_group();
+    assert_eq!(sg.sites, vec!["ipcidr:198.51.100.0/24", "a.example"]);
+
+    // 4. valid_rule exhaustive matrix (both expanded=false and expanded=true).
+    assert!(!valid_rule("", false));
+    assert!(!valid_rule("   ", false));
+    assert!(!valid_rule("a.example\x07", false));
+    let exact_300 = format!("keyword:{}", "a".repeat(300 - 8));
+    assert_eq!(exact_300.len(), 300);
+    assert!(valid_rule(&exact_300, false), "length == 300 must be accepted");
+    assert!(!valid_rule(&format!("{exact_300}a"), false), "length == 301 must be rejected");
+    assert!(valid_rule("full:a.example", false));
+    assert!(valid_rule("domain:a.example", true));
+    assert!(!valid_rule("full:bad host", false));
+    assert!(valid_rule("keyword:abc", false));
+    assert!(!valid_rule("keyword:", false));
+    assert!(!valid_rule("keyword:中文", false));
+    assert!(valid_rule("regexp:^a\\.example$", false));
+    assert!(!valid_rule("regexp:", false));
+    assert!(!valid_rule("regexp:[unclosed", false));
+    assert!(valid_rule("ipcidr:198.51.100.0/24", true));
+    assert!(!valid_rule("ipcidr:198.51.100.0/24", false));
+    assert!(!valid_rule("ipcidr:not-a-cidr", true));
+    assert!(valid_rule("geoip:cn", false));
+    assert!(!valid_rule("geoip:cn", true));
+    assert!(!valid_rule("geoip:us", false));
+    assert!(valid_rule("geosite:cn", false));
+    assert!(valid_rule("geosite:cn@!ads", false));
+    assert!(valid_rule("geosite:cn@ads", false));
+    assert!(!valid_rule("geosite:cn", true));
+    assert!(!valid_rule("geosite:", false));
+    assert!(!valid_rule("geosite:cn@", false));
+    assert!(!valid_rule("geosite:cn@bad$attr", false));
+    assert!(!valid_rule("unknown:foo", false));
+    assert!(valid_rule("a.example", false));
+    assert!(valid_rule("198.51.100.0/24", false));
+    assert!(!valid_rule("198.51.100.0/24", true));
+    assert!(!valid_rule("localhost", false));
 }

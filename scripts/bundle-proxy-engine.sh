@@ -59,10 +59,21 @@ fi
 CACHE_DIR=${PROXY_ENGINE_CACHE_DIR:-"$ROOT/.local-build/sing-box-cache"}
 mkdir -p "$CACHE_DIR"
 TARBALL="$CACHE_DIR/sing-box-${UPSTREAM_VERSION}.tar.gz"
+TMP_DL=""
+WORK=""
+DONE=0
+cleanup_bundle() {
+    local rc=$?
+    set +e
+    [ -n "$TMP_DL" ] && rm -f "$TMP_DL" 2>/dev/null || true
+    [ -n "$WORK" ] && rm -rf "$WORK" 2>/dev/null || true
+    [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1
+    exit "$rc"
+}
+trap cleanup_bundle EXIT
 
 if [ ! -f "$TARBALL" ] || [ "$(sha256_of "$TARBALL")" != "$UPSTREAM_SHA256" ]; then
     TMP_DL=$(mktemp "$CACHE_DIR/.download.XXXXXX")
-    trap 'rm -f "$TMP_DL"' EXIT
     echo "downloading sing-box ${UPSTREAM_TAG} source..."
     curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 20 -o "$TMP_DL" "$UPSTREAM_URL"
     GOT=$(sha256_of "$TMP_DL")
@@ -71,7 +82,7 @@ if [ ! -f "$TARBALL" ] || [ "$(sha256_of "$TARBALL")" != "$UPSTREAM_SHA256" ]; t
         exit 1
     fi
     mv -f "$TMP_DL" "$TARBALL"
-    trap - EXIT
+    TMP_DL=""
 fi
 
 PATCH_HASH=$(
@@ -92,7 +103,6 @@ fi
 
 if [ "$NEED_BUILD" = 1 ]; then
     WORK=$(mktemp -d)
-    trap 'rm -rf "$WORK"' EXIT
     tar -xzf "$TARBALL" -C "$WORK"
     SRCDIR="$WORK/sing-box-${UPSTREAM_VERSION}"
     for p in "$ROOT/third_party/sing-box/patches/"*.patch; do
@@ -193,7 +203,7 @@ PY
         chmod 755 "$PROXY_ENGINE_BUILD_TEST_SERVER"
     fi
     rm -rf "$WORK"
-    trap - EXIT
+    WORK=""
 fi
 
 rm -rf "$OUT"
@@ -251,3 +261,4 @@ To rebuild from the corresponding source archive (works completely offline):
 EOF
 
 echo "bundled proxy-engine ${UPSTREAM_TAG} (${TARGET_OS}/${GOARCH}) into $OUT ($(du -sh "$OUT" | cut -f1))"
+DONE=1

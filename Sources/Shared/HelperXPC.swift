@@ -242,6 +242,8 @@ enum ServiceUpdateRight {
 }
 
 enum ProtectedLoginNotice {
+    /// Written by the App (§175.5).
+    static let serviceGone = "后台服务没有恢复运行，已停止重连。网络可能仍被拦截，可点「恢复网络」"
     static let preparationTimedOut = "查找 Cisco 服务器超时。网络已拦截，请恢复直连后重试。"
     static let preparationUnavailable = "网络已拦截。无法确认可用于查找网关的直连网络，请恢复直连后重试。"
     static let noTrustedAddress = "网络已拦截。暂无可信网关地址，请恢复直连后准备网关地址"
@@ -251,4 +253,6 @@ enum ProtectedLoginNotice {
     static let waitingForPhysicalNetwork = "网络已拦截，等待物理网络就绪后自动连接"
     static let serviceSlowRetrying = "等待后台服务确认断线保护，稍后自动重试"
     static let serviceDidNotAnswer = "后台服务未能确认断线保护，已暂停登录。可在面板重试"
+    static let previousSessionStopping = "正在断开上一次连接…"
+    static let previousSessionDidNotStop = "上一次连接尚未断开，已停止登录。请稍后重试，或点「恢复网络」。"
 }

@@ -1,83 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// Where the last protected login went, kept in memory for ten minutes once
-/// the gateway got as far as the second step (§132).
-struct ReachedGateway {
-    typealias Place = (server: String, address: String, landing: String?)
-    private static let lifetime: TimeInterval = 600
-    private var offered: Place?
-    private var confirmed: (place: Place, at: Date)?
-
-    mutating func offer(_ address: String?, server: String, landing: String?) {
-        offered = address.map { (server, $0, landing) }
-    }
-
-    mutating func confirm(now: Date = Date()) {
-        if let offered { confirmed = (offered, now) }
-    }
-
-    func recent(for server: String, now: Date = Date()) -> Place? {
-        guard let confirmed, confirmed.place.server == server,
-              (0..<Self.lifetime).contains(now.timeIntervalSince(confirmed.at)) else { return nil }
-        return confirmed.place
-    }
-}
-
 extension HelperClient {
-    /// Panel / Settings server switch (DESIGN.md §21.13, §120): select it,
-    /// and when a session is up or being set up, finish disconnecting first
-    /// then start a manual connection so an uncached server prepares its
-    /// trusted gateway address while direct.
-    func switchServer(to target: String) {
-        var profile = ProfileStore.loadProfile()
-        guard profile.server != target else { return }
-        profile.server = target
-        ProfileStore.saveProfile(profile)
-        sessions.invalidate(.serverChanged)
-        let retryWasPending = protectedLoginRetryPending
-        cancelProtectedLoginRetry()
-        resetGatewayPreparation()
-        if !loginIntentActive { prepareGatewayWhileDirect() }
-        if (pendingProtectedStart != nil || retryWasPending) && loginIntentActive && state == .disconnected {
-            pendingProtectedStart = nil
-            loginProtectionNotice = "服务器已切换，本次登录已取消。请先恢复直连。"
-            return
-        }
-        guard state != .disconnected || networkHeld else { return }
-        restartSession(at: target)
-    }
-
-    /// 「重新连接」 while Cisco is up and no site answers (§134.5).
-    func reconnect() {
-        guard state != .disconnected else { return }
-        sessions.invalidate(.serverChanged)
-        cancelProtectedLoginRetry()
-        restartSession(at: ProfileStore.loadProfile().server)
-    }
-
-    private func restartSession(at target: String) {
-        let reconnect = { [weak self] in
-            guard let self, !self.endingApp, !self.resettingNetwork,
-                  self.onDemand.permitsConnection(),
-                  ProfileStore.loadProfile().server == target else { return }
-            _ = self.connectWithStoredCredentials(manual: true)
-        }
-        disconnect { [weak self] _ in
-            guard let self, !self.endingApp, !self.resettingNetwork,
-                  self.onDemand.permitsConnection(),
-                  ProfileStore.loadProfile().server == target else { return }
-            if self.state == .disconnected && !self.networkHeld {
-                reconnect()
-            } else {
-                self.whenOwnEngineStopped(timeout: 6) { [weak self] in
-                    self?.refreshStatus()
-                    reconnect()
-                }
-            }
-        }
-    }
-
     func watchLogin(_ kind: String, _ extra: [String: Any] = [:]) {
         guard !AppRole.isSettings else { return }
         // A fresh start that never got its hold must not mark the user's next login as one.
@@ -88,23 +12,27 @@ extension HelperClient {
             guard let self else { return }
             switch action["kind"] as? String {
             case "arm":
-                let token = action["token"] ?? 0
+                let token = action["token"] as? UInt64 ?? 0
                 let seconds = action["seconds"] as? Double ?? 15
                 DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
                     guard let self else { return }
+                    let current = self.loginWatch.state["token"] as? UInt64 == token
                     self.watchLogin("due", ["token": token, "waiting": self.loginAwaitsEngine])
+                    if current { self.continueLogin(after: .late) }  // It may just have stopped watching.
                 }
             case "retry":
                 RelayLog.write("login: the engine did not start, starting the login again (\(action["attempt"] ?? 1))")
                 // The hold stays: a fresh start, never a direct-network gap.
                 loginWatchRetrying = true
                 pendingProtectedStart = nil
-                _ = startStoredConnection()
+                if !startStoredConnection(allowLookup: loginAllowsLookup) { stopLogin(loginStepFailure) }
             case "give_up":
-                RelayLog.write("login: the engine did not start after fresh starts, stopped")
                 loginWatchRetrying = false
+                if continueLogin(after: .failed, facts: loginFacts(retryable: true)) { return }
+                RelayLog.write("login: the engine did not start after fresh starts, stopped")
                 loginProtectionNotice = "没能开始登录" + (loginStepFailure.map { "：" + $0 } ?? "：后台服务没有启动 Cisco")
                     + "。网络仍处拦截，可点「断开 Cisco，恢复直连网络」，或关掉开关再打开重试"
+                stopLogin(nil)
             default: break
             }
         }
@@ -117,16 +45,30 @@ extension HelperClient {
 
     /// A login with the network closed for it, still waiting for the engine.
     private var loginAwaitsEngine: Bool {
-        state == .disconnected && loginIntentActive && networkHeld && pendingProtectedStart == nil
-            && !endingApp && !resettingNetwork && !gatewayTrustFailed
+        (state == .disconnected || sessionLostWithService || engineCutOff) && loginIntentActive && !loginSettled && networkHeld && pendingProtectedStart == nil
+            && !protectedLoginRetryPending && !endingApp && !resettingNetwork && !gatewayTrustFailed
     }
 
-    private func loginStepFailed(_ reason: String, kind: Observability.Detail) {
+    func loginStepFailed(_ reason: String, kind: Observability.Detail) {
         preparingEngine = false
         loginStepFailure = reason
         RelayLog.write("login: step failed: " + reason)
         Observability.record(.loginPreparationFailed, kind)
-        watchLogin("failed")
+        // Retried later, stopped with this reason, or left to the login watch,
+        // which starts a first login afresh twice (§69.18).
+        let facts = loginFacts(retryable: kind != .credentialUnavailable)
+        if !continueLogin(after: .failed, facts: facts, failure: reason), !loginSettled { watchLogin("failed") }
+    }
+
+    /// Protection is off and the session was up before: keep trying (§173).
+    func retryLoginLater() {
+        guard let username = ProfileStore.loadUsername(),
+              let delay = protectedLoginRetry.wait(for: .service, start: .automatic) else { stopLogin(loginStepFailure); return }
+        watchLogin("stopped")
+        let session = sessions.start()
+        loginSession = session
+        scheduleProtectedLoginRetry(after: delay, session: session, server: ProfileStore.loadProfile().server,
+                                    username: username, start: .automatic, allowLookup: false, requireDropProtection: false)
     }
 
     /// F-09: apply saved password, Group, username or certificate changes to
@@ -134,7 +76,7 @@ extension HelperClient {
     /// nothing actually changed does nothing (zero reconnect).
     func applyCredentialsToRunningSession(certificateChanged: Bool) {
         guard !AppRole.isSettings, !endingApp, !resettingNetwork,
-              state != .disconnected, onDemand.permitsConnection() else { return }
+              state != .disconnected, loginIntentActive, !sessionLostWithService, onDemand.permitsConnection() else { return }
         let profile = ProfileStore.loadProfile()
         guard hasCredentials, let username = ProfileStore.loadUsername() else { return }
         let resolvedServer = CiscoProfiles.resolve(profile.server)
@@ -162,10 +104,19 @@ extension HelperClient {
             let passwordDigest = password.map(Self.credentialDigest)
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.endingApp, !self.resettingNetwork,
-                      self.state != .disconnected, self.onDemand.permitsConnection(),
+                      self.state != .disconnected, self.loginIntentActive, self.onDemand.permitsConnection(),
                       ProfileStore.loadProfile().server == targetProfileServer else { return }
+                // The relay may have gone while the password was read.
+                guard self.sessionTakesCredentials else { self.continueLogin(after: .accountSaved); return }
                 guard let password, let passwordDigest else {
                     self.lastError = "未能读取钥匙串中的登录密码，保留当前连接"
+                    self.keychainRefused = true
+                    return
+                }
+                // Another server saved along with it: its gateway, relay and login
+                // firewall are others, too. That is a switch.
+                if let connected = self.activeConnectionProfileServer, connected != targetProfileServer {
+                    self.restartSession(at: targetProfileServer)
                     return
                 }
                 let nextCredentials = AppliedCredentials(
@@ -174,19 +125,14 @@ extension HelperClient {
                     username: username,
                     passwordDigest: passwordDigest)
                 let credentialsDiffer = self.activeConnectionCredentials != nextCredentials
-                let needsNewRelay: Bool
-                if certificateChanged {
-                    if choice == "none" {
-                        needsNewRelay = self.relay != nil
-                    } else {
-                        needsNewRelay = self.relay == nil || chosenDigest != currentRelayDigest
-                    }
-                } else {
-                    needsNewRelay = (choice == "none" && self.relay != nil)
-                }
+                // Without a relay only when none is wanted: otherwise one is looked for first.
+                let needsNewRelay = choice == "none" ? self.relay != nil
+                    : self.relay == nil || (certificateChanged && chosenDigest != currentRelayDigest)
                 guard credentialsDiffer || needsNewRelay else { return }
                 let session = self.sessions.start()
+                self.loginSession = session
                 if needsNewRelay {
+                    self.preparingEngine = true
                     var peers: [String]?
                     if let endpoint = self.relay?.gatewayEndpoint, let ip = endpoint.split(separator: ":").first {
                         peers = [String(ip)]
@@ -214,63 +160,40 @@ extension HelperClient {
 
     private func connect(server: String, group: String, username: String, password: String, session: UInt64,
                          onAccepted: (() -> Void)? = nil, onRefused: (() -> Void)? = nil) {
-        guard onDemand.permitsConnection() else { return }
-        guard sessions.isCurrent(session) else { return }
+        // Behind the restore dialog nothing new is started: the restore would not end it.
+        guard onDemand.permitsConnection(), !resettingNetwork, sessions.isCurrent(session) else { lateLogin(session); return }
         activeConnectionCredentials = AppliedCredentials(
             server: server, group: group, username: username,
             passwordDigest: Self.credentialDigest(password))
         autoStopNotice = nil
+        let before = engineRelay, used = relay
+        engineRelay = used
+        engineRequest = .asked(session)
         // Longer than a busy service ever took: giving up on a login that did
         // start would begin a second one, and ask on the phone again.
-        ask(within: 12, {
+        ask(within: 12, late: { [weak self] in self?.readStateAgain() }, {
             $0.connect(server: server, group: group, username: username, password: password, withReply: $1)
         }) { [weak self] accepted in
-            guard self?.sessions.isCurrent(session) == true else { return }
-            if accepted == true { onAccepted?(); return }
+            if self?.engineRequest == .asked(session) { self?.engineRequest = .none }  // Its own, whatever began since.
+            // Refused: still the one before, unless another connect came after. No answer: it may still take it.
+            if accepted == false, let self, self.engineRelay === used { self.engineRelay = before }
+            guard self?.sessions.isCurrent(session) == true else { self?.lateLogin(session); return }
+            if accepted == true {
+                // The next state is its engine's; one already shown needs no waiting for.
+                if self?.state == .disconnected || self?.sessionLostWithService == true { self?.engineRequest = .taken }
+                else { self?.preparingEngine = false }
+                onAccepted?()
+                return
+            }
             self?.lastError = "后台服务没有接受连接请求"
             if accepted == nil { self?.lastError = "后台服务没有回应连接请求" }
             onRefused?()
         }
     }
 
-    /// 断线保护 for the own connection (DESIGN.md §26.19): sent before
-    /// every own connection and on every change. Only to a service
-    /// with this App's code: an unknown method drops the whole XPC
-    /// connection (§26.14).
-    func pushDropProtection(completion: (() -> Void)? = nil) {
-        let on = ProfileStore.loadAppSettings().isDropProtectionOn
-        guard !HelperInstaller.installedHelperOutdated else {
-            helperIgnoresDropSetting = !on
-            completion?()
-            return
-        }
-        ask({ $0.setDropProtection(on, withReply: $1) }) { answer in
-            self.helperIgnoresDropSetting = answer == nil && !on
-            completion?()
-        }
-    }
-
-    /// The switch changed: the reminder and the status line follow it.
-    private func refreshAfterDropSetting() {
-        refreshHeld()
-        updateHoldReminder()
-        objectWillChange.send()
-    }
-
-    func updateHoldReminder() {
-        let paused = (state == .reconnecting || state == .disconnected) && networkHeld
-        if !paused {
-            holdReminder?.invalidate()
-            holdReminder = nil
-        } else if holdReminder == nil {
-            holdReminder = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in
-                Notifier.shared.remindHeld()
-            }
-        }
-    }
-
     func disconnectByUser() {
         cancelProtectedLoginRetry()
+        dropLoginIntent()  // Also while an on-demand disconnect still runs.
         sessions.invalidate(.manualStop)
         onDemand.userStop()
     }
@@ -279,16 +202,26 @@ extension HelperClient {
     /// when it did not answer. Then the panel offers the forced restore (F9)
     /// and whatever waited for the disconnect goes on.
     func disconnect(
+        cancelsRestart: Bool = true,
+        keepsLogin: Bool = false,
         completion: ((Bool) -> Void)? = nil,
         onLocalStopped: (() -> Void)? = nil,
         isCurrent: @escaping () -> Bool = { true }
     ) {
+        if cancelsRestart { restartSessionGeneration &+= 1; sessionRestarting = false }
+        let managed = onLocalStopped != nil
         let keepRelayForLogout = showsConnected
         cancelProtectedLoginRetry()
         watchLogin("stopped")
         pendingProtectedStart = nil
         preparingEngine = false
-        loginIntentActive = false
+        // An on-demand rule or another start ends the session, not the wish.
+        if managed || keepsLogin {
+            loginSettled = false
+            forgetLoginProgress()
+        } else {
+            dropLoginIntent()
+        }
         resetGatewayPreparation()
         gatewayTrustFailed = false
         rejectedLoginHeld = false
@@ -297,10 +230,9 @@ extension HelperClient {
         sessions.invalidate(.disconnect)
         dropTracker.noteUserStop()
         let relay = takeRelay()
-        let managed = onLocalStopped != nil
         if !managed {
             awaitingRestartRecovery = false
-            stopUnconfirmed = true
+            stopAsked = keepsLogin ? nil : serviceMark
         }
         activeConnectionServer = nil
         activeConnectionProfileServer = nil
@@ -311,11 +243,14 @@ extension HelperClient {
         } else {
             relay?.stop()
         }
-        ask(within: Self.servicePatience, { proxy, done in proxy.disconnect { done(true) } }) { [weak self] (answer: Bool?) in
+        ask(within: Self.servicePatience, late: { [weak self] in
+            self?.stopAsked = nil
+            self?.readStateAgain()
+        }, { proxy, done in proxy.disconnect { done(true) } }) { [weak self] (answer: Bool?) in
             guard isCurrent() else { return }
             if !managed {
                 self?.helperUnresponsive = answer == nil
-                if answer != nil { self?.stopUnconfirmed = false }
+                if answer != nil { self?.stopAsked = nil }
             }
             // The service has begun to stop: the usual grace from now.
             if answer != nil, !managed, let relay, self?.retiringRelay === relay { self?.retire(relay) }
@@ -344,7 +279,7 @@ extension HelperClient {
 
     /// Detaches the current relay (and cancels one being prepared); the
     /// caller stops it once the Helper has let go of the tunnel.
-    private func takeRelay(clearTrustNotice: Bool = true) -> CertificateRelay? {
+    func takeRelay(clearTrustNotice: Bool = true) -> CertificateRelay? {
         relayGeneration += 1
         relayIncident = 0
         revalidatedRelayPin = nil
@@ -355,27 +290,6 @@ extension HelperClient {
         let current = relay
         relay = nil
         return current
-    }
-
-    /// The panel or the General page flipped drop protection: apply it
-    /// to the live session at once by telling the background service
-    /// (§26.19).
-    func dropProtectionChanged() {
-        if AppRole.isSettings { SettingsLink.shared.send("dropProtectionChanged"); return }
-        resetGatewayPreparation()
-        updateEgressMonitoring()
-        if !ProfileStore.loadAppSettings().isDropProtectionOn {
-            if pendingProtectedStart != nil || protectedLoginRetryPending { disconnect() }
-            rejectedLoginHeld = false
-            loginProtectionNotice = nil
-            if state == .disconnected { loginIntentActive = false }
-        } else if state != .connected, loginIntentActive || state != .disconnected {
-            // A previously unprotected login cannot keep running on an unverified path.
-            // Applying the login barrier precedes the engine's next authentication.
-            _ = connectWithStoredCredentials()
-            return
-        }
-        pushDropProtection { [weak self] in self?.refreshAfterDropSetting() }
     }
 
     /// Quit = VPN off and the plain direct network (DESIGN.md §21.5):
@@ -391,6 +305,8 @@ extension HelperClient {
     func shutdownForQuit(completion: @escaping (Bool) -> Void) {
         let wasHolding = networkHeld || rejectedLoginHeld || (switchIsOn && protectsDrops)
         endingApp = true
+        dropLoginIntent()
+        cancelServiceSync()
         cancelProtectedLoginRetry()
         watchLogin("stopped")
         // Quit = nothing of ours keeps running, the proxies included (§69.20).
@@ -408,6 +324,7 @@ extension HelperClient {
             completion(released)
         }
         pfWarning = nil
+        pfConfirmed = true
         oldStateNotice = nil
         let relay = takeRelay()
         ask(within: Self.servicePatience, { proxy, done in proxy.disconnect { done(true) } }) { (answer: Bool?) in
@@ -438,7 +355,7 @@ extension HelperClient {
     /// has exited, after logging out through the relay), or after
     /// `timeout`. The pushed "disconnected" state comes at the START of
     /// the stop, so it cannot be the signal.
-    private func whenOwnEngineStopped(timeout: TimeInterval, _ done: @escaping () -> Void) {
+    func whenOwnEngineStopped(timeout: TimeInterval, _ done: @escaping () -> Void) {
         let deadline = Date().addingTimeInterval(timeout)
         func poll() {
             guard Date() < deadline else { done(); return }
@@ -463,7 +380,7 @@ extension HelperClient {
             SettingsLink.shared.send("connect")
             return true
         }
-        if manual { cancelProtectedLoginRetry() }
+        if manual { cancelProtectedLoginRetry(); keychainRefused = false }
         onDemand.requestConnection(manual: manual) { [weak self] in
             _ = self?.startStoredConnection(allowLookup: manual, start: manual ? .manual : .automatic)
         }
@@ -475,32 +392,53 @@ extension HelperClient {
                                retry: Bool = false) -> Bool {
         // Include service checks and leave time inside the three-second budget to load PF.
         let deadline = DispatchTime.now() + .milliseconds(2500)
-        guard !endingApp, !resettingNetwork else { return false }
+        guard !endingApp else { return false }
+        if resettingNetwork, !AppRole.isSettings {
+            // Asked for behind the restore dialog: closing it goes on (§175).
+            if !retry { noteLoginRequest(allowLookup: allowLookup, start: start) }
+            return false
+        }
         if AppRole.isSettings {
             guard hasCredentials else { return false }
             SettingsLink.shared.send("connect")
             return true
         }
         if protectedLoginRetryPending { return true }
-        if !protectsDrops && loginPreparationForConnection != nil && preparingEngine { return true }
-        if let pending = pendingProtectedStart, loginIntentActive, sessions.isCurrent(pending) {
-            return true
-        }
-        if !retry { cancelProtectedLoginRetry() }
         let profile = ProfileStore.loadProfile()
         guard hasCredentials, let username = ProfileStore.loadUsername() else { return false }
+        let preparationKey = "\(profile.server)\0\(username)\0\(protectsDrops ? 1 : 0)"
+        if !retry && !loginWatchRetrying && loginIntentActive && enginePreparationCurrent
+            && activePreparationKey == preparationKey { return true }
+        if let pending = pendingProtectedStart, loginIntentActive, sessions.isCurrent(pending),
+           activePreparationKey == nil || activePreparationKey == preparationKey { return true }
+        if !retry { cancelProtectedLoginRetry() }
+        if keychainRefused, start == .automatic, !enginePreparationCurrent {
+            noteLoginRequest(allowLookup: allowLookup, start: start)
+            continueLogin(after: .late)  // Says so; nothing is held for it.
+            return true
+        }
+        activePreparationKey = preparationKey
         clearOwnLoginError()
-        let allowPreparation = allowLookup && (!loginIntentActive || retry) && state == .disconnected && !networkHeld && !gatewayTrustFailed
+        let allowPreparation = allowLookup && state == .disconnected && !networkHeld && !gatewayTrustFailed
         splitWarning = nil
-        loginIntentActive = true
-        stopUnconfirmed = false
+        noteLoginRequest(allowLookup: allowLookup, start: start)
+        stopAsked = nil
         let session = sessions.start()
+        loginSession = session
         let server = CiscoProfiles.resolve(profile.server)
         let target = GatewayAddress(server)
         startObservationAttempt(gateway: target?.host)
         guard protectsDrops else {
+            loginStartUnfinished = false
             resetGatewayPreparation()
             loginProtectionNotice = nil
+            if start == .automatic, PhysicalNetwork.current() == nil, !gatewayTrustFailed,
+               let delay = protectedLoginRetry.wait(forNetwork: true, start: start) {
+                detail = "等待网络恢复"
+                scheduleProtectedLoginRetry(after: delay, session: session, server: profile.server, username: username,
+                                            start: start, allowLookup: allowLookup, requireDropProtection: false, recheckNow: true)
+                return true
+            }
             if let target, state == .disconnected, !networkHeld,
                ProfileStore.loadAppSettings().clientCertificate != "none",
                let url = URLComponents(string: server.contains("://") ? server : "https://" + server),
@@ -513,14 +451,20 @@ extension HelperClient {
         }
         guard HelperInstaller.installedHelperMatchesBundle else {
             resetGatewayPreparation()
-            loginProtectionNotice = "请更新后台服务。网络拦截尚未确认，已停止登录。"
+            loginSettled = true
+            if state == .connected && !networkHeld { return false }
+            if networkHeld || state != .disconnected {
+                loginProtectionNotice = "后台服务版本过旧，无法恢复连接。网络仍处拦截，请先更新后台服务，或恢复直连。"
+            } else {
+                loginProtectionNotice = "请更新后台服务。网络拦截尚未确认，已停止登录。"
+            }
             return false
         }
         // The service uses the current static networks when it installs
         // the login firewall, before the relay and engine are ready.
         pushDirectDomains()
         pendingProtectedStart = session
-        loginProtectionNotice = "正在确认登录前的网络保护"
+        if !(retry && loginProtectionNotice == ProtectedLoginNotice.previousSessionStopping) { loginProtectionNotice = "正在确认登录前的网络保护" }
         let status = target.map { loginPreparation.status(for: $0) }
         var candidate = ""
         var landingServer: String?
@@ -543,28 +487,41 @@ extension HelperClient {
         func current() -> Bool {
             pendingProtectedStart == session && loginIntentActive && !endingApp && !resettingNetwork
                 && sessions.isCurrent(session) && protectsDrops
-                && ProfileStore.loadProfile().server == profile.server
+                && ProfileStore.loadProfile().server == profile.server && ProfileStore.loadUsername() == username
         }
+        var submitted = false
         func protected(_ result: (Bool, [String], String)?, failure: LoginGatewayReadiness?) {
-            guard current() else { return }
+            if pendingProtectedStart == session {
+                loginAnswerDue = false
+                // For a login replaced meanwhile, too: what the service closed stays closed.
+                if result?.0 == true || (submitted && result != nil) { networkHeld = true }
+            }
+            guard current() else { refreshHeld(); lateLogin(session); return }
             pendingProtectedStart = nil
+            loginStartUnfinished = false
             resetGatewayPreparation()
-            let servicePending = result == nil || result?.2 == ProtectedLoginNotice.requestExpired
-            let networkPending = result?.2 == ProtectedLoginNotice.physicalNetworkUnavailable
-            if networkPending { networkHeld = true }
-            if (servicePending || networkPending) && !gatewayTrustFailed && failure != .certificateRejected,
-               let delay = protectedLoginRetry.wait(forNetwork: networkPending, start: start) {
-                loginProtectionNotice = networkPending ? ProtectedLoginNotice.waitingForPhysicalNetwork
-                    : ProtectedLoginNotice.serviceSlowRetrying
+            let pendingReason = ProtectedLoginRetryMachine.pendingReason(for: result)
+            if pendingReason == .physicalNetwork { networkHeld = true }
+            if let reason = pendingReason, !gatewayTrustFailed && failure != .certificateRejected,
+               let delay = protectedLoginRetry.wait(for: reason, start: start) {
+                loginProtectionNotice = ProtectedLoginRetryMachine.waitingNotice(for: reason)
                 refreshHeld()
                 scheduleProtectedLoginRetry(after: delay, session: session, server: profile.server, username: username,
-                                            start: start, allowLookup: allowLookup)
+                                            start: start, allowLookup: allowLookup, recheckNow: !retry)
                 return
             }
-            cancelProtectedLoginRetry()
-            guard !servicePending, let (ok, peers, notice) = result else {
+            // The pauses keep growing until the engine is back.
+            if retry { protectedLoginRetryTimer?.cancel(); protectedLoginRetryTimer = nil } else { cancelProtectedLoginRetry() }
+            if let reason = pendingReason, reason == .service || reason == .previousStop {
+                loginProtectionNotice = ProtectedLoginRetryMachine.exhaustedNotice(for: reason)
+                refreshHeld()
+                stopLogin(nil)
+                return
+            }
+            guard let (ok, peers, notice) = result else {
                 loginProtectionNotice = ProtectedLoginNotice.serviceDidNotAnswer
                 refreshHeld()
+                stopLogin(nil)
                 return
             }
             guard ok else {
@@ -588,6 +545,7 @@ extension HelperClient {
                     }
                 }
                 refreshHeld()
+                stopLogin(nil)
                 return
             }
             networkHeld = true
@@ -604,22 +562,30 @@ extension HelperClient {
 
         typealias Opening = (ticket: UInt64, ok: Bool, peers: [String], notice: String)
         let requestServer = landingServer ?? server
-        egressRPC({ proxy, done in
+        loginAnswerDue = true
+        egressRPC(late: { [weak self] in self?.readStateAgain() }, { proxy, done in
             proxy.requestProtectedLogin(requestServer, candidate: candidate, rejected: rejected,
                                         allowPreparation: allowPreparation, deadline: deadline.uptimeNanoseconds) {
                 done((ticket: $0, ok: $1, peers: $2, notice: $3))
             }
         }) { [weak self] (opening: Opening?) in
-            guard let self, current() else { return }
+            guard let self else { return }
+            if self.pendingProtectedStart == session {  // Not after a disconnect.
+                self.loginAnswerDue = false
+                self.loginStartUnfinished = opening.map { $0.ticket != 0 } ?? false
+                self.loginLookupEnds = deadline
+                if opening?.ok == true { self.networkHeld = true }  // Also for a login replaced meanwhile.
+            }
+            guard current() else { self.lateLogin(session); return }
             guard let opening else { protected(nil, failure: nil); return }
             guard opening.ticket != 0 else {
                 protected((opening.ok, opening.peers, opening.notice), failure: rejected ? .certificateRejected : nil)
                 return
             }
-            var submitted = false
             func finish(_ readiness: LoginGatewayReadiness) {
-                guard current(), !submitted else { return }
+                guard !submitted else { return }
                 submitted = true
+                guard current() else { self.lateLogin(session); return }
                 let prep = self.loginPreparation.takeLandingForIntent(target)
                 let failedTrust = prep.certificateRejected || readiness == .certificateRejected
                 if failedTrust { self.showGatewayRejection() }
@@ -634,7 +600,9 @@ extension HelperClient {
                 else if !withinBudget { failure = .timedOut }
                 else { failure = readiness }
                 self.loginProtectionNotice = "正在确认登录前的网络拦截"
-                self.egressRPC({ proxy, done in
+                self.loginStartUnfinished = false
+                self.loginAnswerDue = true
+                self.egressRPC(late: { [weak self] in self?.readStateAgain() }, { proxy, done in
                     proxy.finishProtectedLogin(opening.ticket, candidate: peer) { done(($0, $1, $2)) }
                 }) { protected($0, failure: failure) }
             }
@@ -666,15 +634,18 @@ extension HelperClient {
             return true
         }
         fetchNetworkHeld { [weak self] held in
-            guard let self, current() else { return }
+            guard let self else { return }
+            guard current() else { self.continueLogin(after: .late); return }
             guard held == false else {
                 self.resetGatewayPreparation()
                 if held == true { self.networkHeld = true }
                 self.lastError = "未确认网络已恢复直连，请检查后台服务后重试。"
+                self.stopLogin(self.lastError)
                 return
             }
             let finish = { [weak self] in
-                guard let self, current() else { return }
+                guard let self else { return }
+                guard current() else { self.continueLogin(after: .late); return }
                 let result = self.loginPreparation.takeLandingForIntent(target)
                 self.loginPreparationForConnection = nil
                 if result.certificateRejected || (result.redirected && (result.address == nil || result.server == nil)) {
@@ -698,10 +669,12 @@ extension HelperClient {
     }
 
     func cancelProtectedLoginRetry() {
-        protectedLoginRetryTimer?.cancel()
-        protectedLoginRetryTimer = nil
-        wakeProtectedLoginForNetwork = nil
+        let wasPending = protectedLoginRetry.pending
+        protectedLoginRetryTimer?.cancel(); protectedLoginRetryTimer = nil
+        wakeProtectedLoginForNetwork = nil; wakeProtectedLoginForPreviousStop = nil
         protectedLoginRetry.reset()
+        if wasPending && detail == "等待网络恢复" && (state == .disconnected || state == .reconnecting) { detail = "" }
+        if wasPending { scheduleDeferredHelperUpdateCheck() }
     }
 
     func protectedLoginPathChanged() {
@@ -709,38 +682,47 @@ extension HelperClient {
         wakeProtectedLoginForNetwork()
     }
 
-    private func scheduleProtectedLoginRetry(after delay: TimeInterval, session: UInt64, server: String, username: String,
-                                             start: ProtectedLoginStart, allowLookup: Bool) {
+    func protectedLoginPreviousStopFinished() { wakeProtectedLoginForPreviousStop?() }
+
+    func scheduleProtectedLoginRetry(after delay: TimeInterval, session: UInt64, server: String, username: String,
+                                             start: ProtectedLoginStart, allowLookup: Bool,
+                                             requireDropProtection: Bool = true, recheckNow: Bool = false) {
         let fire = { [weak self] in
             guard let self else { return }
-            self.protectedLoginRetryTimer?.cancel()
-            self.protectedLoginRetryTimer = nil
-            self.wakeProtectedLoginForNetwork = nil
-            guard self.loginIntentActive, self.state == .disconnected, self.pendingProtectedStart == nil,
-                  self.sessions.isCurrent(session), !self.endingApp, !self.resettingNetwork,
-                  self.protectsDrops, !self.gatewayTrustFailed, self.onDemand.permitsConnection(),
-                  ProfileStore.loadProfile().server == server, ProfileStore.loadUsername() == username else {
-                self.cancelProtectedLoginRetry()
-                return
+            self.protectedLoginRetryTimer?.cancel(); self.protectedLoginRetryTimer = nil
+            self.wakeProtectedLoginForNetwork = nil; self.wakeProtectedLoginForPreviousStop = nil
+            guard self.loginIntentActive, (self.state == .disconnected || self.state == .reconnecting || self.engineCutOff),
+                  !self.preparingEngine, self.pendingProtectedStart == nil, self.sessions.isCurrent(session),
+                  !self.endingApp, !self.resettingNetwork, (!requireDropProtection || self.protectsDrops),
+                  !self.gatewayTrustFailed, self.onDemand.permitsConnection() else {
+                self.cancelProtectedLoginRetry(); self.continueLogin(after: .late); return
+            }
+            guard ProfileStore.loadProfile().server == server, ProfileStore.loadUsername() == username else {
+                // Another account or server was saved while this one waited: log in with that (§173).
+                self.cancelProtectedLoginRetry(); self.continueLogin(after: .late); return
             }
             let ready = !self.protectedLoginRetry.waitingForNetwork || PhysicalNetwork.current() != nil
             switch self.protectedLoginRetry.timerFired(physicalReady: ready) {
             case .ignore: break
-            case .retry: _ = self.startStoredConnection(allowLookup: allowLookup, start: start, retry: true)
-            case .wait(let delay):
-                self.scheduleProtectedLoginRetry(after: delay, session: session, server: server, username: username,
-                                                 start: start, allowLookup: allowLookup)
+            case .retry: if !self.startStoredConnection(allowLookup: allowLookup, start: start, retry: true) { self.stopLogin(nil) }
+            case .wait(let next):
+                self.scheduleProtectedLoginRetry(after: next, session: session, server: server, username: username,
+                                                 start: start, allowLookup: allowLookup, requireDropProtection: requireDropProtection)
             }
         }
-        let timer = DispatchWorkItem(block: fire)
-        protectedLoginRetryTimer = timer
+        let timer = DispatchWorkItem(block: fire); protectedLoginRetryTimer = timer
         if protectedLoginRetry.waitingForNetwork { wakeProtectedLoginForNetwork = fire }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timer)
+        if protectedLoginRetry.waitingForPreviousStop { wakeProtectedLoginForPreviousStop = fire }
+        let wait = ProtectedLoginRetryMachine.effectiveDelay(
+            after: delay, waitingForNetwork: protectedLoginRetry.waitingForNetwork,
+            physicalReady: protectedLoginRetry.waitingForNetwork && PhysicalNetwork.current() != nil,
+            recheckNow: recheckNow, requireDropProtection: requireDropProtection)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: timer)
     }
 
     private func continueStoredConnection(_ profile: Profile, username: String, server: String,
                                           addresses: [String]?, session: UInt64) -> Bool {
-        guard sessions.isCurrent(session), onDemand.permitsConnection() else { return false }
+        guard sessions.isCurrent(session), onDemand.permitsConnection() else { lateLogin(session); return true }
         preparingEngine = true
         let target = profile.server
         watchLogin("keychain_started")
@@ -749,10 +731,12 @@ extension HelperClient {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let password = self?.storedPassword(server: target, username: username)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.sessions.isCurrent(session), self.onDemand.permitsConnection() else { return }
+                guard let self else { return }
                 self.watchLogin("keychain_finished")
+                guard self.sessions.isCurrent(session), self.onDemand.permitsConnection() else { self.lateLogin(session); return }
                 guard let password else {
-                    self.preparingEngine = false
+                    self.lastError = "未能读取钥匙串中的登录密码"
+                    self.keychainRefused = true
                     self.loginStepFailed("未能读取钥匙串中的登录密码", kind: .credentialUnavailable)
                     return
                 }
@@ -775,7 +759,8 @@ extension HelperClient {
         // Keychain stays keyed by the entry name the user typed; only
         // the Helper gets the resolved address (DESIGN.md §20.6).
         prepareRelay(server: server, authorisedAddresses: addresses) { [weak self] failure in
-            guard let self, self.sessions.isCurrent(session) else { return }
+            guard let self else { return }
+            guard self.sessions.isCurrent(session) else { self.lateLogin(session); return }
             if let failure {
                 switch failure {
                 case .certificateUnavailable(let message):
@@ -789,6 +774,7 @@ extension HelperClient {
                     if self.networkHeld {
                         self.loginProtectionNotice = message + "。网络仍处拦截，可点「断开 Cisco，恢复直连网络」"
                     }
+                    self.stopLogin(self.networkHeld ? nil : message)
                     return
                 case .retryable(let error):
                     self.lastError = error
@@ -798,6 +784,7 @@ extension HelperClient {
                 }
             }
             RelayLog.write("login: relay ready")
+            let prepared = self.relay
             Observability.record(.relayReady)
             self.watchLogin("progress")
             // The split's list and 断线保护 go first; XPC keeps the
@@ -808,7 +795,7 @@ extension HelperClient {
             // takes it over at once and must pass the LAN (§30.1).
             self.updateAllowNetworks(ProfileStore.loadAppSettings().effectiveAllowNetworks) { _ in }
             let begin = {
-                guard self.sessions.isCurrent(session) else { return }
+                guard self.sessions.isCurrent(session), self.relay === prepared else { self.lateLogin(session); return }
                 RelayLog.write("login: asking the service to start the engine")
                 self.watchLogin("progress")
                 self.connect(server: server, group: profile.group,
@@ -966,6 +953,12 @@ extension HelperClient {
                                 self.setAwaitingCertificatePermission(waiting, serverPin: prepared.serverPin)
                             }
                         }
+                        relay.onClientCertificateExpired = { [weak self] message in
+                            DispatchQueue.main.async {
+                                guard let self, generation == self.relayGeneration else { return }
+                                self.lastError = CertificateRelay.applyClientCertificateExpiredNotice(currentLastError: self.lastError, activeNotice: &self.activeExpiredCertificateNotice, incoming: message)
+                            }
+                        }
                         DispatchQueue.main.async {
                             guard generation == self.relayGeneration else { return }
                             self.sendPrepareRelay(gatewayIp: prepared.gatewayIp,
@@ -1030,7 +1023,7 @@ extension HelperClient {
         }
     }
 
-    func confirmRelayRecovery() {
+    func confirmRelayRecovery(attempt: Int = 0) {
         let incident = relayIncident
         guard state == .connected, gatewayTrustFailed,
               let pin = revalidatedRelayPin, pendingRecovery != incident else { return }
@@ -1039,6 +1032,15 @@ extension HelperClient {
         egressRPC({ $0.hasVerifiedRelayTunnel(pin, incident: incident, withReply: $1) }) { verified in
             guard generation == self.relayGeneration, incident == self.relayIncident else { return }
             self.pendingRecovery = nil
+            if verified == nil, attempt < 5 {
+                // No answer is not a no: the icon kept its certificate error
+                // until the panel was opened (§175.4).
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                    guard let self, generation == self.relayGeneration, incident == self.relayIncident else { return }
+                    self.confirmRelayRecovery(attempt: attempt + 1)
+                }
+                return
+            }
             guard verified == true, self.state == .connected, self.revalidatedRelayPin == pin else { return }
             self.gatewayTrustFailed = false  // Checks the network again.
             self.rejectedLoginHeld = false
@@ -1065,7 +1067,7 @@ extension HelperClient {
     /// drop it from the service's cache and switch to another known address if
     /// one exists. The handover keeps the network closed and the cookie (§30.1).
     private func gatewayUnreachable(_ silent: String, host: String, generation: Int) {
-        guard generation == relayGeneration, switchIsOn else { return }
+        guard generation == relayGeneration, switchIsOn, !loginSettled, !resettingNetwork else { return }  // Said again when the dialog closes.
         let resolvedServer = CiscoProfiles.resolve(ProfileStore.loadProfile().server)
         GatewayMemory.forget(host, address: silent)
         egressRPC({ $0.forgetLoginGatewayAddress(resolvedServer, address: silent, withReply: $1) }) { _ in }
@@ -1074,6 +1076,8 @@ extension HelperClient {
         RelayLog.write("gateway address unreachable three times in a row: switching to another address of the gateway")
         gatewayToAvoid = silent
         GatewayMemory.save(host, last: others[0], addresses: others)
+        // Given up on, so it is not there any more: the engine needs the next one.
+        takeRelay(clearTrustNotice: false)?.stop()
         _ = connectWithStoredCredentials()
     }
 
@@ -1098,9 +1102,15 @@ extension HelperClient {
     func resumeOwnSessionIfOrphaned(stateCode: Int) {
         guard stateCode != State.disconnected.rawValue,
               relay == nil, retiringRelay == nil,
-              ProfileStore.loadAppSettings().clientCertificate != "none",
-              sessions.claimOrphaned()
+              ProfileStore.loadAppSettings().clientCertificate != "none"
         else { return }
+        if protectsDrops && !HelperInstaller.installedHelperMatchesBundle {
+            if stateCode != State.connected.rawValue {
+                loginProtectionNotice = "后台服务版本过旧，无法恢复连接。网络仍处拦截，请先更新后台服务，或恢复直连。"
+            }
+            return
+        }
+        guard sessions.claimOrphaned() else { return }
         _ = connectWithStoredCredentials()
     }
 
@@ -1109,7 +1119,8 @@ extension HelperClient {
     }
 
     private var mayPrepareLoginGateway: Bool {
-        protectsDrops && !AppRole.isSettings && !endingApp && !resettingNetwork && !loginIntentActive
+        protectsDrops && !AppRole.isSettings && !endingApp && !resettingNetwork
+            && (!loginIntentActive || !onDemand.permitsConnection())
             && state == .disconnected && !networkHeld && !gatewayTrustFailed && loginProtectionNotice == nil
     }
 
@@ -1273,38 +1284,76 @@ extension HelperClient {
         }
     }
 
+    /// Asks the service every seven seconds, six times, and at once when it
+    /// makes itself heard; `restartRecoveryPending` is true exactly as long.
     func scheduleRestartRecovery(wasActive: Bool, attempt: Int = 0) {
         if attempt == 0 {
             restartRecoveryGeneration += 1
+            restartRecoveryPending = true
             awaitingRestartRecovery = wasActive
         }
         let generation = restartRecoveryGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, generation == self.restartRecoveryGeneration, !self.resettingNetwork else { return }
-            if attempt > 0, !self.awaitingRestartRecovery { return }
-            self.recoverAfterInterruption(wasActive: wasActive)
+            self.recoverAfterInterruption()
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-                guard let self, generation == self.restartRecoveryGeneration,
-                      self.awaitingRestartRecovery else { return }
+                guard let self, generation == self.restartRecoveryGeneration, !self.resettingNetwork else { return }
                 if attempt < 5 {
                     self.scheduleRestartRecovery(wasActive: wasActive, attempt: attempt + 1)
                 } else {
-                    // Never answered: stop waiting; the panel shows the
-                    // service as not running and the restore button.
-                    self.awaitingRestartRecovery = false
+                    self.giveUpOnService()
                 }
             }
         }
     }
 
-    private func recoverAfterInterruption(wasActive: Bool) {
-        ask({ proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (status: (Int, String)?) in
+    /// Nobody waits for the service any more: its timers end, too.
+    func endRestartRecovery() {
+        awaitingRestartRecovery = false
+        restartRecoveryPending = false
+        restartRecoveryGeneration += 1
+    }
+
+    /// Never answered. The session went with it, so 已连接 or 正在重连 would be
+    /// wrong; the restore button stays (`helperAvailable` is false).
+    func giveUpOnService() {
+        endRestartRecovery()
+        if loginSettled && state == .disconnected { return }  // Over before, for the reason it shows.
+        sessionLostWithService = state != .disconnected
+        stopLogin(loginIntentActive ? ProtectedLoginNotice.serviceGone : nil)
+    }
+
+    /// Any sign of life from the service.
+    func serviceAnswered() {
+        guard !AppRole.isSettings, !resettingNetwork else { return }
+        // Turned off while it was away: a hold of the old one goes, too (§175).
+        if dropProtectionUntold { pushDropProtection { [weak self] in self?.refreshHeld() } }
+        if restartRecoveryPending {
+            recoverAfterInterruption()
+        } else if loginSettled, loginProtectionNotice == ProtectedLoginNotice.serviceGone {
+            // What the login was given up for is over.
+            loginSettled = false
+            loginProtectionNotice = nil
+            scheduleRestartRecovery(wasActive: loginIntentActive)
+        }
+    }
+
+    private func recoverAfterInterruption() {
+        guard !restartRecoveryAsking else { return }
+        restartRecoveryAsking = true
+        let generation = restartRecoveryGeneration
+        askDetailed({ proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (outcome: AskOutcome<(Int, String)>) in
+            guard let self else { return }
+            self.restartRecoveryAsking = false
+            if case .transportError = outcome { self.resetConnection() }
             // Silent: the caller asks again (scheduleRestartRecovery).
-            guard let self, let (stateCode, detail) = status else { return }
-            guard !self.resettingNetwork else { return }
+            guard case .value(let (stateCode, detail)) = outcome else { return }
+            guard !self.resettingNetwork, generation == self.restartRecoveryGeneration else { return }
+            let awaited = self.awaitingRestartRecovery
+            self.restartRecoveryPending = false
+            self.restartRecoveryGeneration += 1  // Answered: the timers end here.
             self.onDemand.serviceRecovered { [weak self] in
                 guard let self else { return }
-                let awaited = self.awaitingRestartRecovery
                 self.awaitingRestartRecovery = false
                 self.markHelperReachable()
                 // A restarted service starts empty: what should run
@@ -1316,7 +1365,7 @@ extension HelperClient {
                     // instead of connecting for them.
                     self.applyState(stateCode: stateCode, detail: detail)
                     self.disconnect()
-                } else if wasActive, awaited, stateCode == State.disconnected.rawValue {
+                } else if awaited, self.loginIntentActive, stateCode == State.disconnected.rawValue {
                     // The service restarted under a live session (an
                     // update, a crash): a drop being recovered, not
                     // the end of one. Applied as "disconnected" it
@@ -1326,20 +1375,14 @@ extension HelperClient {
                     self.applyState(
                         stateCode: State.reconnecting.rawValue,
                         detail: "后台服务重启了，正在重新连接…")
+                    self.sessionLostWithService = true
                     _ = self.connectWithStoredCredentials()
+                    self.continueLogin(after: .recovered)
                 } else {
                     self.applyState(stateCode: stateCode, detail: detail)
+                    self.continueLogin(after: .recovered)
                 }
             }
         }
     }
 }
-
-@_silgen_name("ac_gateway_system_bootstrap")
-private func ac_gateway_system_bootstrap(_ held: Int32) -> Bool
-@_silgen_name("ac_gateway_literal")
-private func ac_gateway_literal(_ host: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("ac_cisco_release_session")
-private func ac_cisco_release_session() -> UInt32
-
-@_silgen_name("ac_login_direct_route") private func ac_login_direct_route() -> Bool

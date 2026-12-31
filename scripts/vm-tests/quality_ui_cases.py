@@ -10,8 +10,9 @@ from uuid import uuid4
 
 from console import png
 from lifecycle_cases import (
-    HELPER, _app_pid, _await_file, _guest_result, _host, _job_pid,
-    _observe_detached_case, _open_panel, _panel_state, _require, _seed_hold_account,
+    HELPER, _app_pid, _await_file, _dismiss_blocking_prompts, _guest_result, _host, _job_pid,
+    _observe_detached_case, _open_panel, _panel_state, _require,
+    _saved_guest_config, _seed_hold_account,
 )
 from protection_cases import _panel_caption
 from service_cases import _status
@@ -21,9 +22,14 @@ def _normalize(text):
     return re.sub(r"\s+", "", text).replace("...", "…").translate(str.maketrans("•・", "··"))
 
 
-def _has_local_network_prompt(rows):
-    text = _normalize("".join(row["text"] for row in rows)).casefold()
-    return "alwaysconnect" in text and ("devicesonlocalnetworks" in text or "本地网络" in text)
+def _has_blocking_prompt(rows):
+    if not isinstance(rows, list):
+        return False
+    text = _normalize("".join(row["text"] for row in rows if isinstance(row, dict) and "text" in row)).casefold()
+    if "alwaysconnect" not in text:
+        return False
+    return ("devicesonlocalnetworks" in text or "本地网络" in text
+            or ("wantstoaccess" in text and "com.alwaysconnect.app" in text and "keychain" in text))
 
 
 class GuestUI:
@@ -70,7 +76,7 @@ class GuestUI:
 
     def panel_rows(self):
         rows = self.rows_in("menu-panel")
-        if not rows and self.guest.approve_local_network_prompt():
+        if not rows and _dismiss_blocking_prompts(self.guest):
             _open_panel(self.guest)
             rows = self.rows_in("menu-panel")
         return rows
@@ -85,12 +91,18 @@ class GuestUI:
 
     def expect(self, description, predicate, *, seconds=9, read=None):
         read = read or self.rows
+        checked_screen_prompt = False
 
         def check():
+            nonlocal checked_screen_prompt
             rows = read()
             result = predicate(rows)
-            if not result and _has_local_network_prompt(rows) and self.guest.approve_local_network_prompt():
+            if not result and _has_blocking_prompt(rows) and _dismiss_blocking_prompts(self.guest):
                 result = predicate(read())
+            elif not result and not checked_screen_prompt:
+                checked_screen_prompt = True
+                if callable(getattr(type(self.guest), "dismiss_blocking_prompts", None)) and self.guest.dismiss_blocking_prompts():
+                    result = predicate(read())
             return result
 
         return _host().await_condition(seconds, description, check)
@@ -115,7 +127,7 @@ class GuestUI:
         self.point(row["x"], row["y"])
 
     def click_steady(self, label, *, region):
-        """Click a panel row once two reads in a row find it in the same place."""
+        """Click a panel button once two reads in a row find it in the same place."""
         last = None
 
         def settled(rows):
@@ -129,6 +141,52 @@ class GuestUI:
         row = self.expect(f"The panel row {label} did not settle", settled, read=lambda: self.labels(label, region))
         self.point(row["x"], row["y"])
 
+    PANEL_ROWS = (0.58, 0.06, 0.37, 0.70)
+
+    def _row(self, rows, label):
+        return min((row for row in rows if _normalize(row["text"]) == _normalize(label)),
+                   key=lambda row: row["y"], default=None)
+
+    def _frame(self, label):
+        """One screenshot, and where it shows a panel row."""
+        with self.screen() as screen:
+            image = screen.screenshot()
+            return image, self._row(screen.text(str(_host().OCR), label, region=self.PANEL_ROWS, image=image), label)
+
+    def click_panel_row(self, label):
+        """Click a panel row once two reads in a row find it in the same place, and
+        require that the panel closes for it. Settings may be open already, so its
+        window proves nothing. Never clicks again: a click that did nothing is the
+        finding, and row-click-*.png with row-click.json show why."""
+        frames = {}
+
+        def settled(_):
+            image, row = self._frame(label)
+            last = frames.get("before")
+            frames["before"] = (image, row)
+            return row if row and last and last[1] and abs(row["y"] - last[1]["y"]) < 0.003 else None
+
+        row = self.expect(f"The panel row {label} did not settle", settled, read=list)
+        aimed = time.monotonic()
+        self.point(row["x"], row["y"])
+        clicked = time.monotonic()
+        for name in ("after", "later"):
+            frames[name] = self._frame(label)
+        try:
+            _host().await_condition(3, "The panel stayed open", lambda: self.window("menu-panel") is None)
+            return
+        except RuntimeError:
+            pass
+        frames["end"] = self._frame(label)
+        seen = {name: found and round(found["y"], 4) for name, (_, found) in frames.items()}
+        if directory := getattr(self.guest, "evidence_dir", None):
+            for name, (image, _) in frames.items():
+                (directory / f"row-click-{name}.png").write_bytes(image)
+            (directory / "row-click.json").write_text(json.dumps(
+                {"label": label, "aimed": [row["x"], row["y"]], "click_took_s": round(clicked - aimed, 3), "row_y": seen},
+                ensure_ascii=False, indent=2) + "\n")
+        raise RuntimeError(f"The click on the panel row {label} did nothing: aimed at y={row['y']:.4f}, the row was at {seen}")
+
     def keys(self, macro):
         with self.screen() as screen:
             screen.macro(macro)
@@ -137,8 +195,7 @@ class GuestUI:
         if reopen:
             self.panel()
             if via_panel_row:
-                label = via_panel_row if isinstance(via_panel_row, str) else page
-                self.click_steady(label, region=(0.58, 0.06, 0.37, 0.70))
+                self.click_panel_row(via_panel_row if isinstance(via_panel_row, str) else page)
             else:
                 footer = self.expect("The menu panel toolbar was not visible",
                                      lambda rows: max(rows, key=lambda row: row["y"], default=None),
@@ -148,16 +205,6 @@ class GuestUI:
                 label = self.labels("设置", region) or self.labels("没置", region)
                 self.point(label[0]["x"] if label else x - 0.15, y)
 
-        def panel_row():
-            # The speed card grows once it has measured, which moves the rows
-            # between reading and clicking them. Look again if nothing opened.
-            for _ in range(2):
-                with suppress(RuntimeError):
-                    return _host().await_condition(4, "The panel row did not open Settings", settings_window)
-                with suppress(RuntimeError):
-                    self.click_steady(label, region=(0.58, 0.06, 0.37, 0.70))
-            return settings_window()
-
         def settings_window():
             try:
                 x, y, width, height = self.bounds("settings-window")
@@ -165,8 +212,7 @@ class GuestUI:
             except (ValueError, subprocess.SubprocessError):
                 return None
 
-        opened = panel_row() if reopen and via_panel_row else None
-        self.settings_bounds = opened or _host().await_condition(
+        self.settings_bounds = _host().await_condition(
             12, "The App did not show its Settings window", settings_window)
         x, y, width, height = self.settings_bounds
         if not via_panel_row:
@@ -184,7 +230,25 @@ class GuestUI:
                     screen.click(round((x + width / 2) * screen.width + offset), round(y * screen.height + 52))
         heading = {"连接": "打开 App 时自动连接", "分流": "同一网站命中多处时", "出口保护": "添加保护"}.get(page)
         if heading:
-            self.text(heading, read=lambda: self.rows(region=self.settings_bounds))
+            read_settings = lambda: self.rows(region=self.settings_bounds)
+            expected = _normalize(heading)
+            has_heading = lambda rows: expected in "".join(_normalize(r["text"]) for r in rows)
+            found = False
+            with suppress(RuntimeError):
+                found = bool(self.expect(f"The guest did not show {heading}", has_heading,
+                                         seconds=2.5, read=read_settings))
+            if not found:
+                # A previous case on the same clone may leave the Settings page
+                # scrolled down; scroll back toward the top and verify the heading.
+                for _ in range(10):
+                    with self.screen() as screen:
+                        screen.scroll_down(round(screen.width * (x + width * 0.95)),
+                                           round(screen.height * (y + height * 0.50)), -8)
+                    if has_heading(read_settings()):
+                        found = True
+                        break
+            if not found:
+                self.text(heading, read=read_settings)
         return self.settings_bounds
 
     def close_settings(self):
@@ -196,19 +260,18 @@ class GuestUI:
         _host().await_condition(6, "Settings did not close", lambda: self.window("settings-window") is None)
 
     def panel(self):
-        """Open the panel. macOS can ask about the local network right then,
-        above all after the App restarted, and the question closes the panel."""
+        """Open the panel. macOS can ask about the local network or keychain right then,
+        above all after the App restarted, and the dialog can close or cover the panel."""
         try:
             read = _open_panel(self.guest)
         except RuntimeError:
-            if not self.guest.approve_local_network_prompt():
+            if not _dismiss_blocking_prompts(self.guest):
                 raise
             read = _open_panel(self.guest)
 
         def rows():
             seen = read()
-            if "devicesonlocalnetworks" in _normalize("".join(row["text"] for row in seen)).casefold() \
-                    and self.guest.approve_local_network_prompt():
+            if _has_blocking_prompt(seen) and _dismiss_blocking_prompts(self.guest):
                 _open_panel(self.guest)
                 seen = read()
             return seen
@@ -216,14 +279,16 @@ class GuestUI:
         return rows
 
     def answer_network_prompt(self, seconds=8):
-        """Answer the local network prompt before a case clicks anything.
+        """Answer any blocking system prompt (Local Network or login Keychain)
+        before a case clicks anything.
 
         On macOS 27 the App first asks when the open panel measures the
         network with a proxy on, so the image cannot be baked past it.
         """
         self.panel()
         with suppress(RuntimeError):
-            _host().await_condition(seconds, "No local network prompt", self.guest.approve_local_network_prompt)
+            _host().await_condition(seconds, "No blocking system prompt",
+                                    lambda: _dismiss_blocking_prompts(self.guest))
 
     def scroll_to(self, label):
         x, y, width, height = self.settings_bounds
@@ -289,16 +354,17 @@ def _ui_report(output, evidence):
 
 @contextmanager
 def _observe_ui(guest, output, ui, *, prepared=False):
-    if not prepared:
-        ui.prepare()
-    with _observe_detached_case(guest, output, output.name):
-        try:
-            yield
-        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
-            with suppress(RuntimeError, OSError, ValueError, subprocess.SubprocessError):
-                with ui.screen() as screen:
-                    (output / "quality-ui.png").write_bytes(screen.screenshot())
-            raise
+    with _saved_guest_config(guest):
+        if not prepared:
+            ui.prepare()
+        with _observe_detached_case(guest, output, output.name):
+            try:
+                yield
+            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                with suppress(RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                    with ui.screen() as screen:
+                        (output / "quality-ui.png").write_bytes(screen.screenshot())
+                raise
 
 
 def _neighboring_caption(rows, title, captions):
@@ -359,59 +425,8 @@ def _synchronized_change(guest, ui, *, action, panel_title, panel_caption, setti
     return elapsed
 
 
-def case_cli_11(guest, output):
-    ui = GuestUI(guest)
-    ui.prepare()
-    host = _host()
-    host.trust_fixture_certificate(guest)
-    with host.own_tunnel_fixture(guest, output, "CLI-11"), _observe_ui(guest, output, ui, prepared=True):
-        _phase(guest, output, "fixture")
-        ui.answer_network_prompt()
-        changes = {}
-        ui.settings("分流")
-        ui.click("分流代理", region=ui.settings_bounds)
-        changes["proxy"] = _synchronized_change(
-            guest, ui, action=("split", "proxy", "off"), panel_title="分流代理", panel_caption="关",
-            settings_caption="分流代理已在菜单栏面板上关闭",
-            # Exit protection still uses the shared service session after
-            # the proxy rules have been paused (DESIGN §71).
-            state=lambda status: status["split"]["proxy"] is False and status["split"]["proxy_running"] and
-            status["egress"]["on"] and status["egress"]["active"], output=output)
-        ui.settings("出口保护", reopen=False)
-        changes["egress"] = _synchronized_change(
-            guest, ui, action=("egress", "set", "off"), panel_title="出口保护", panel_caption="已暂停",
-            settings_caption="已全部暂停",
-            state=lambda status: status["egress"]["on"] is False and not status["egress"]["active"] and
-            not status["split"]["proxy_running"], output=output)
-        _ack(output, "fixture")
-        _phase(guest, output, "connected", seconds=100)
-        ui.settings("连接", reopen=False)
-        ui.scroll_to("Cisco 断开时暂停上网")
-        changes["drop"] = _synchronized_change(
-            guest, ui, action=("drop-protection", "off"), panel_title="断线保护",
-            panel_caption="关·掉线走本地网络", settings_caption="Cisco 断开后直接用本地网络上网",
-            state=lambda status: status["drop_protection"] == {"on": False, "holding": False}, output=output)
-        _ack(output, "connected")
-        fixture = _phase(guest, output, "sharing", seconds=50)
-        ui.settings("出口保护", reopen=False)
-        ui.text("还没开始用")
-        changes["import"] = _synchronized_change(
-            guest, ui, action=("config", "import", fixture["share"]), panel_title="出口保护",
-            panel_caption="已暂停", settings_caption="已全部暂停",
-            state=lambda status: not status["egress"]["on"] and not status["egress"]["active"] and
-            _egress_share_names(guest) == [fixture["rule_name"]], output=output)
-        changes["rollback"] = _synchronized_change(
-            guest, ui, action=("config", "import", fixture["rollback"], "--snapshot"),
-            panel_title="出口保护", panel_caption="未设置", settings_caption="还没开始用",
-            state=lambda status: status["drop_protection"]["on"] and not status["egress"]["on"] and
-            _egress_share_names(guest) == [], output=output)
-        _ui_report(output, changes)
-        _ack(output, "sharing")
-        return {**_guest_result(output, 40), "seconds_to_converge": changes}
-
-
 def case_drop_13(guest, output):
-    _seed_hold_account(guest)
+    from lifecycle_cases import _seeded_hold_account
     host = _host()
     ui = GuestUI(guest)
 
@@ -424,13 +439,14 @@ def case_drop_13(guest, output):
         return {"cli_holding": holding, "blocking_rules": blocks, "pf_enabled": pf_enabled}
 
     def caption(holding):
+        ui.panel()
         caption = ui.expect("The panel did not report the verified packet filter hold",
-                            lambda rows: _panel_caption(rows, holding), read=ui.panel())
+                            lambda rows: _panel_caption(rows, holding), read=ui.panel_rows)
         ui.expect("The panel said the same thing twice",
                   lambda rows: rows and _repeated_sentence(rows) is None, seconds=6, read=ui.panel_rows)
         return caption
 
-    with _observe_ui(guest, output, ui):
+    with _seeded_hold_account(guest), _observe_ui(guest, output, ui):
         _phase(guest, output, "held")
         evidence = {"before_crash": verify("before the crash")}
         evidence["before_crash"]["panel"] = caption(True)
@@ -568,10 +584,13 @@ def case_egr_17(guest, output):
         _phase(guest, output, "exception")
         ui.scroll_to("vm-egress-other.example")
         ui.click_scrolled("加入例外…")
-        # macOS 27 wraps this title, and Vision reads the page behind between
-        # the two lines. The name and the button identify the dialog.
-        ui.text("跳过 vm-egress-other.example")
+        # Vision OCR occasionally misreads the bold CJK+ASCII title prefix "跳过"
+        # as Latin ("tid vm-egress-other.example f"). Verify the dialog-only body
+        # copy, the dialog-only secondary button, and the target hostname so the
+        # check still fails if the confirmation dialog never opens.
+        ui.text("将这个域名加入当前规则")
         ui.text("继续拦着")
+        ui.text("vm-egress-other.example")
         ui.click("加入例外", bottom=True)
         _ack(output, "exception")
         _phase(guest, output, "persisted")
@@ -671,134 +690,24 @@ def _scroll_to_speeds(ui):
         screen.move(round(screen.width * 0.25), round(screen.height * 0.5))
 
 
-def case_trf_02(guest, output):
-    ui = GuestUI(guest)
-    with _observe_ui(guest, output, ui):
-        _phase(guest, output, "idle-before")
-        ui.answer_network_prompt()
-        ui.panel()
-
-        def first_reading():
-            rates = _read_speed(ui)
-            if rates is None:
-                _scroll_to_speeds(ui)
-            return rates
-
-        idle = ui.expect("The panel did not report an idle proxy", lambda rates: (
-            rates if rates and rates["代理"] == 0 else None), seconds=25, read=first_reading)
-        _ack(output, "idle-before")
-        samples = []
-
-        def downloading():
-            return ui.expect("The panel did not report a proxied download", lambda rates: (
-                rates if rates and rates["代理"] > 0 else None), seconds=12, read=lambda: _read_speed(ui))
-
-        # The first reading can cover only part of an interval.
-        downloading()
-        time.sleep(3)
-        for _ in range(3):
-            sample = downloading()
-            samples.append(sample)
-            time.sleep(3)
-        actual = _phase(guest, output, "idle-after")
-        after = ui.expect("The proxy speed did not return to zero", lambda rates: (
-            rates if rates and rates["代理"] == 0 else None), seconds=12, read=lambda: _read_speed(ui))
-        expected = actual["bytes_per_second"]
-        evidence = {"idle": idle, "active": samples, "idle_after": after, **actual}
-        _ui_report(output, evidence)
-        _require(all(expected / 3 <= row["代理"] <= expected * 3 and row["直连"] < expected / 10
-                     for row in samples), "The panel attributed the measured download to the wrong rate or path")
-        _ack(output, "idle-after")
-        return {**_guest_result(output, 10), "speed": evidence}
-
-
 def case_svc_08(guest, output):
     """The split page names what is really missing after a service install."""
-    ui = GuestUI(guest)
-    ui.prepare()
-    component = "/Library/PrivilegedHelperTools/AlwaysConnect-openconnect"
-    guest.root("/bin/test", "-x", f"{component}/bin/openconnect")
-    _require(_status(guest)["helper"]["installed"], "The background service was not installed")
-    ui.settings("分流")
-    read_page = lambda: ui.rows(region=ui.settings_bounds)
-    # No login certificate in this guest: that is the one thing to report.
-    ui.text("钥匙串里没有找到公司发的证书", read=read_page)
-    _require(not any(word in _normalize(row["text"]) for row in read_page() for word in ("还没装上", "还没安装")),
-             "Settings reported the installed background service as missing")
-    evidence = {"component_mode": guest.root("/usr/bin/stat", "-f", "%Lp", component).stdout.strip(),
-                "reported": "certificate"}
-    _ui_report(output, evidence)
-    return evidence
-
-
-def case_od_03(guest, output):
-    ui = GuestUI(guest)
-    ui.prepare()
-    examples = (
-        ("VM WiFi", {"ssids": ["fixture-wifi"]}, "fixture-wifi", "disconnect", True),
-        ("VM DNS", {"domains": ["corp.test"]}, "corp.test", "disconnect", True),
-        ("VM Plain", {"probe": {"kind": "url", "target": "http://fixture.example/"}}, "http://fixture.example/", "ignore", False),
-        ("VM TLS", {"probe": {"kind": "url", "target": "https://fixture.example/"}}, "https://fixture.example/", "disconnect", False),
-    )
-    # Supply exact inputs through the public configuration API. The native
-    # Settings rules display must classify each condition independently.
-    rules = [{"id": str(uuid4()), "name": name, "network": "any", "action": action,
-              "ssids": [], "domains": [], "servers": [], **fields}
-             for name, fields, _, action, _ in examples]
-    configuration = {"enabled": False, "rules": rules}
-    _cli(guest, "config", "set", "local.on_demand", json.dumps(configuration))
-    _require(_read(guest, "config", "get", "local.on_demand")["value"] == configuration,
-             "The guest did not store the on-demand fixtures")
-    ui.settings("连接", via_panel_row="断线保护")
-    evidence = {"phase": "settings rule list", "displayed_conditions": {}}
-    for name, _, value, _, weak in examples:
-        title = ui.scroll_to(name)
-        x, y = title["x"], title["y"]
-        settings = ui.settings_bounds
-        # The warning sits on the title line. The saved condition is below
-        # it, so a neighboring rule's warning cannot satisfy this check.
-        width = min(settings[0] + settings[2] - x + 0.08, 0.55)
-        read_title = lambda: ui.rows(region=(x - 0.08, y - 0.011, width, 0.022))
-        read_summary = lambda: ui.rows(region=(x - 0.08, y + 0.007, width, 0.022))
-        ui.text(value, read=read_summary)
-        ui.expect(f"Settings warning differed for {name}",
-                  lambda rows: any(_normalize(name) in _normalize(r["text"]) for r in rows) and
-                  any("可被伪造" in _normalize(r["text"]) for r in rows) == weak, read=read_title)
-        evidence["displayed_conditions"][name] = {"condition_visible": True, "spoofable": weak}
+    with _saved_guest_config(guest):
+        ui = GuestUI(guest)
+        ui.prepare()
+        component = "/Library/PrivilegedHelperTools/AlwaysConnect-openconnect"
+        guest.root("/bin/test", "-x", f"{component}/bin/openconnect")
+        _require(_status(guest)["helper"]["installed"], "The background service was not installed")
+        ui.settings("分流")
+        read_page = lambda: ui.rows(region=ui.settings_bounds)
+        # No login certificate in this guest: that is the one thing to report.
+        ui.text("钥匙串里没有找到公司发的证书", read=read_page)
+        _require(not any(word in _normalize(row["text"]) for row in read_page() for word in ("还没装上", "还没安装")),
+                 "Settings reported the installed background service as missing")
+        evidence = {"component_mode": guest.root("/usr/bin/stat", "-f", "%Lp", component).stdout.strip(),
+                    "reported": "certificate"}
         _ui_report(output, evidence)
-
-    evidence["phase"] = "HTTPS probe editor"
-    _ui_report(output, evidence)
-    ui.click_scrolled("添加规则")
-    ui.select("探针", "不使用", "URL 返回 200")
-    ui.scroll_to("https://intranet.example.com")
-    ui.scroll_to("仅经物理网卡")
-    ui.click_scrolled("取消")
-    evidence["https_selectable"] = True
-
-    # Edit the saved HTTP example using the pencil on its row.
-    evidence["phase"] = "HTTP rule editor"
-    _ui_report(output, evidence)
-    title = ui.scroll_to("VM Plain")
-    left, _, width, _ = ui.settings_bounds
-    with ui.screen() as screen:
-        _require((screen.width, screen.height) == (2048, 1536), "The rule editor needs the Retina test console")
-        row_y = round((title["y"] + 0.007) * screen.height)
-        target = _rule_editor_point(screen.frame_pixels(), screen.width, screen.height, row_y,
-                                    round((left + width * 0.5) * screen.width),
-                                    round((left + width) * screen.width))
-        screen.click(*target)
-    ui.scroll_to("规则名称")
-    ui.scroll_to("http://fixture.example")
-    ui.select("命中后", "忽略", "断开")
-    ui.scroll_to("条件可被伪造")
-    ui.click_scrolled("保存")
-    ui.scroll_to("断开规则不能使用")
-    _require(_read(guest, "config", "get", "local.on_demand")["value"] == configuration,
-             "The plaintext probe changed the saved disconnect policy")
-    evidence.update(phase="verified", http_disconnect_rejected=True)
-    _ui_report(output, evidence)
-    return evidence
+        return evidence
 
 
 def _rule_editor_point(pixels, width, height, row_y, left, right):

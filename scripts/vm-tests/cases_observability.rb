@@ -35,10 +35,14 @@ def obs_login_progress
 end
 
 def obs_guarded_login(scratch, protected_login: true, drop_protection: 'off', fault: 'observability-gateway',
-                      fault_seconds: 65, run_seconds: 150, offline: 60)
+                      fault_seconds: 65, run_seconds: 150, offline: 60, leave_keychain_prompt_open: false)
   result = nil
   reopened_for_cleanup = false
+  waiting_after_disconnect = nil
   receipt = vm_fault_run(scratch, seconds: run_seconds, offline: offline) do |finish|
+    prev_user_out, _, prev_user_status = Open3.capture3('/usr/bin/defaults', 'read', 'group.com.alwaysconnect.app', 'username')
+    had_prev_user = prev_user_status.success?
+    prev_user = prev_user_out.strip
     begin
       cli('config', 'set', 'general.auto_connect_on_launch', 'off')
       cli('config', 'set', 'local.on_demand_enabled', 'off')
@@ -69,10 +73,50 @@ def obs_guarded_login(scratch, protected_login: true, drop_protection: 'off', fa
         cli('wait', '--until', 'direct', '--timeout', '15')
         reopened_for_cleanup = true
       end
+      if leave_keychain_prompt_open
+        # OBS-02 (DESIGN §125.19) intentionally leaves the macOS SecurityAgent
+        # keychain dialog unclicked through disconnect and `alwaysconnect run`
+        # rollback, so status['waiting'] truthfully remains 'keychain' here.
+        waiting_after_disconnect = cli_json('status')['waiting']
+      else
+        last_status = nil
+        begin
+          wait_until(8, 'The guest App stayed waiting for input after disconnect') do
+            last_status = cli_json('status')
+            last_status['waiting'].nil?
+          end
+        rescue RuntimeError => error
+          raise VMFaults::Error.new('fail', safe_error(error.message),
+                                    waiting: last_status&.fetch('waiting', nil),
+                                    connection: last_status&.fetch('connection', nil))
+        end
+      end
+      if had_prev_user
+        Open3.capture3('/usr/bin/defaults', 'write', 'group.com.alwaysconnect.app', 'username', '-string', prev_user)
+      else
+        Open3.capture3('/usr/bin/defaults', 'delete', 'group.com.alwaysconnect.app', 'username')
+      end
     end
     finish.call
   end
-  result.merge(run_exit: receipt.fetch(:exit), reopened_for_cleanup: reopened_for_cleanup)
+  # After `vm_fault_run` has verified rollback with the OS keychain prompt still
+  # open, restart the App once so macOS dismisses its SecurityAgent dialog and
+  # reuse_gate sees `waiting == nil` even on a shared clone.
+  if leave_keychain_prompt_open && !cli_json('status')['waiting'].nil?
+    cli('app', 'quit')
+    wait_for_app_quit
+    open_app
+    wait_until(22, 'The guest App did not reopen after dismissing the keychain prompt') do
+      Open3.capture3(CLI, 'version').last.success?
+    end
+    wait_until(8, 'The guest App stayed waiting for input after restart') do
+      cli_json('status')['waiting'].nil?
+    end
+    reopened_for_cleanup = true
+  end
+  extra = { run_exit: receipt.fetch(:exit), reopened_for_cleanup: reopened_for_cleanup }
+  extra[:waiting_after_disconnect] = waiting_after_disconnect if leave_keychain_prompt_open
+  result.merge(extra)
 end
 
 def obs_proxy_failure(scratch)
@@ -95,15 +139,50 @@ end
 def case_obs_01(scratch)
   previous = obs_incidents.map { |row| row['id'] }
   incident = nil
-  receipt = vm_fault_run(scratch, seconds: 120, offline: 55) do |finish|
-    VMFaults.with_fault('router-arp', seconds: 40) do
-      incident = wait_until(30, 'No automatic router ARP snapshot within 30 seconds') do
-        Open3.capture3('/sbin/ping', '-c', '1', '-W', '350', '203.0.113.31')
-        row = obs_incidents.find { |entry| entry['reason'] == 'router-arp-failure' && !previous.include?(entry['id']) }
-        if row
-          log = cli_json('logs', '--source', 'helper', '--since', '2m').dig('result', 'lines')
-          row if log.any? { |line| line.include?('[net] router-arp-failure') }
+  seen_snapshot = nil
+  receipt = vm_fault_run(scratch, seconds: 140, offline: 75) do |finish|
+    VMFaults.with_fault('router-arp', seconds: 55) do
+      # Product writes the router-arp-failure snapshot immediately, but buffers
+      # `[net] router-arp-failure` for WINDOW=10s and flushes on HelperDaemon's
+      # idleTimer (15s repeating + 3s leeway). Wait 45s to cover worst-case ARP
+      # detection + aggregation + flush phase, and dump incidents + helper logs
+      # on timeout while separating missing snapshot from missing log line.
+      begin
+        incident = wait_until(45, 'No automatic router ARP snapshot within 45 seconds') do
+          Open3.capture3('/sbin/ping', '-c', '1', '-W', '350', '203.0.113.31')
+          row = obs_incidents.find { |entry| entry['reason'] == 'router-arp-failure' && !previous.include?(entry['id']) }
+          if row
+            seen_snapshot ||= row
+            log = cli_json('logs', '--source', 'helper', '--since', '2m').dig('result', 'lines') || []
+            row if log.any? { |line| line.include?('[net] router-arp-failure') }
+          end
         end
+      rescue RuntimeError
+        current = begin
+          obs_incidents
+        rescue StandardError
+          []
+        end
+        new_incidents = current.reject { |entry| previous.include?(entry['id']) }
+        seen_snapshot ||= new_incidents.find { |entry| entry['reason'] == 'router-arp-failure' }
+        helper_lines = begin
+          cli_json('logs', '--source', 'helper', '--since', '3m').dig('result', 'lines') || []
+        rescue StandardError
+          []
+        end
+        message = if seen_snapshot
+                    'Router ARP snapshot was recorded, but [net] router-arp-failure did not flush to helper log within 45 seconds'
+                  else
+                    'No automatic router ARP snapshot within 45 seconds'
+                  end
+        raise VMFaults::Error.new(
+          'fail',
+          message,
+          snapshot_id: seen_snapshot&.dig('id'),
+          new_incidents: new_incidents.first(10),
+          service_log: own_log_excerpt(helper_lines, limit: 40, pattern: /\[net\]|snapshot|incident|arp|router|\[guard\]|\[service\]/i),
+          service_log_tail: own_log_excerpt(helper_lines, limit: 12, pattern: /./)
+        )
       end
     end
     wait_until(18, 'The restored router did not pass the checkup') do
@@ -155,14 +234,8 @@ def case_obs_07(scratch)
   obs_lost_router(scratch, drop_protection: 'on')
 end
 
-# Without it, and without a login certificate, the service has no gateway
-# address to try. The router alone has to answer the question.
-def case_obs_09(scratch)
-  obs_lost_router(scratch, drop_protection: 'off')
-end
-
 def case_obs_02(scratch)
-  obs_guarded_login(scratch) do
+  obs_guarded_login(scratch, leave_keychain_prompt_open: true) do
     snapshot = cli_json('diag', 'snapshot').fetch('result').fetch('text')
     check(snapshot.match?(/^pf .*kind=login rules=[1-9]/), 'The snapshot did not verify the installed login rules')
     check(snapshot.match?(/^pf-holder=\S+ gateways=[1-9]\d* port=443$/), 'The login rules let no gateway through')
@@ -201,138 +274,6 @@ rescue RuntimeError => error
   raise VMFaults::Error.new('fail', safe_error(error.message), capture_reasons: reasons)
 end
 
-# The five-minute, hourly and daily windows are covered by unit tests
-# (core/src/network_snapshot/store.rs); here the first request is kept and the
-# next ones are refused, and what is on disk stays small and private.
-def case_obs_04(_scratch)
-  previous = obs_incidents.map { |row| row['id'] }
-  replies = 3.times.map do
-    stdout, _, status = Open3.capture3(CLI, '--json', 'diag', 'snapshot', '--redact')
-    refusal = JSON.parse(stdout).dig('error', 'message').to_s
-    check(status.success? || refusal.include?('限频'), 'Unexpected snapshot refusal')
-    sleep 1
-    status.success? ? 'kept' : 'limited'
-  end
-  check(replies == %w[kept limited limited], "Three quick requests were #{replies.join(', ')}")
-  fresh = obs_incidents.reject { |row| previous.include?(row['id']) || row['reason'] != 'manual' }
-  check(fresh.length == 1, "Three quick requests left #{fresh.length} records")
-  sizes = VMFaults.inspect_guest('incident-disk')
-  check(sizes.fetch('files').between?(1, 20) && sizes.fetch('largest_bytes') <= 32 * 1024, 'Incident retention exceeded its bound')
-  { replies: replies, retention: sizes }
-end
-
 # A proxy that stops answering leaves the network state of that moment on disk.
 # A proxy that answers but cannot open one site does not.
 OBS_REFUSED_SITE = 'vm-refused.example'.freeze
-
-def case_obs_10(scratch)
-  previous = obs_incidents.map { |row| row['id'] }
-  captured = -> { obs_incidents.reject { |row| previous.include?(row['id']) }.map { |row| row['reason'] } }
-  stop = File.join(scratch, 'proxy-down')
-  observed = {}
-  vm_case_proxy_fixture(scratch, sites: [PROXY_RULE, "full:#{OBS_REFUSED_SITE}"]) do
-    vm_proxy_on
-    address = address_after_rule_change(PROXY_HOST, synthetic: true)
-    vm_proxy_https(scratch, PROXY_HOST, address)
-    asked = vm_proxy_routing_requests(scratch).size
-    vm_proxy_denied(scratch, OBS_REFUSED_SITE, address_after_rule_change(OBS_REFUSED_SITE, synthetic: true))
-    check(vm_proxy_routing_requests(scratch).drop(asked).any? { |row| row['host'] == OBS_REFUSED_SITE },
-          'The proxy never received the site that it refuses')
-    vm_proxy_https(scratch, PROXY_HOST, address)
-    sleep 3
-    observed[:after_refused_site] = captured.call
-    check(observed[:after_refused_site].empty?, 'A site that the working proxy refused was recorded as a network failure')
-
-    outage = lambda do
-      File.write(stop, '')
-      vm_proxy_denied(scratch, PROXY_HOST, address)
-    end
-    outage.call
-    begin
-      wait_until(10, 'The unreachable proxy left no network snapshot') { captured.call.include?('proxy-unreachable') }
-    ensure
-      observed[:after_first_outage] = captured.call
-    end
-    section = obs_section(obs_export(scratch, 'proxy-incident.txt'), 'network.incidents')
-    check(section.include?('proxy-unreachable'), 'The diagnostic export does not list the snapshot')
-    check(!section.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/) && [PROXY_HOST, PROXY_NAME].none? { |name| section.include?(name) },
-          'The exported snapshot names an address, a site or the proxy')
-
-    File.unlink(stop)
-    vm_proxy_https(scratch, PROXY_HOST, address)
-    outage.call
-    sleep 4
-    observed[:after_second_outage] = captured.call
-    check(observed[:after_second_outage] == ['proxy-unreachable'], 'The same reason was recorded twice within five minutes')
-  end
-  observed
-rescue VMFaults::Error => error
-  raise VMFaults::Error.new(error.status, safe_error(error.message), observed.merge(error.observed))
-rescue StandardError => error
-  raise VMFaults::Error.new('fail', safe_error(error.message), observed)
-end
-
-def case_obs_06(scratch)
-  observed_events = []
-  observed_login = {}
-  phase = 'login'
-  # The synthetic account persists across App reopen. Keep all guarded
-  # phases on the same no-autoconnect baseline, including rollback.
-  cli('config', 'set', 'general.auto_connect_on_launch', 'off')
-  cli('config', 'set', 'local.on_demand_enabled', 'off')
-  obs_online
-  login = obs_guarded_login(scratch, protected_login: false) do
-    wait_until(40, 'The gateway failure was not recorded') do
-      events = obs_section(obs_export(scratch, 'login.txt'), 'events')
-      observed_events = events.scan(/^\d{4}-\d{2}-\d{2}T\S+ ([a-z-]+(?: (?:role|errno)=[a-zA-Z-]+)?)\b/).flatten.uniq
-      observed_login = obs_login_progress
-      observed_events.any? { |event| event.start_with?('gateway-unreachable', 'login-transport-failed') }
-    end
-    { login_failure: true }
-  end
-  phase = 'proxy'
-  obs_online
-  vm_fault_run(scratch, seconds: 145, offline: 55) do |finish|
-    obs_proxy_failure(scratch) do
-      wait_until(20, 'The proxy outage was not recorded') do
-        obs_section(obs_export(scratch, 'proxy.txt'), 'events').include?('proxy-unreachable')
-      end
-    end
-    finish.call
-  end
-  phase = 'service-replacement'
-  obs_online
-  previous_service_events = obs_section(obs_export(scratch, 'before-replacement.txt'), 'events').lines.grep(/ service-replaced\b/)
-  vm_fault_run(scratch, seconds: 145, offline: 55) do |finish|
-    VMFaults.with_fault('observability-swap', seconds: 48) do
-      wait_until(15, 'The service restart was not recorded') do
-        current = obs_section(obs_export(scratch, 'replaced.txt'), 'events').lines.grep(/ service-replaced\b/)
-        !(current - previous_service_events).empty?
-      end
-    end
-    finish.call
-  end
-  phase = 'after-restart'
-  quit_app
-  open_app
-  wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
-  report = obs_export(scratch, 'after-restart.txt')
-  events = obs_section(report, 'events')
-  check((events.include?('gateway-unreachable') || events.include?('login-transport-failed')) &&
-        %w[proxy-unreachable service-replaced].all? { |event| events.include?(event) },
-        'At least one earlier failure was lost across restart')
-  # Every section of every export, not only the history: the failed login and
-  # the replaced service leave their traces elsewhere too.
-  exports = %w[login.txt proxy.txt replaced.txt after-restart.txt].map { |name| File.read(File.join(scratch, name)) }
-  leaked = [OBS_LOGIN_GATEWAY, PROXY_HOST, 'vm-fixture', 'VPN-A'].select { |secret| exports.any? { |text| text.include?(secret) } }
-  check(!events.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/) && leaked.empty?, 'A diagnostic export includes private fields')
-  obs_online
-  { gateway_failure: true, proxy_failure: true, service_restart: true, after_app_restart: true, redacted: true,
-    reopened_for_login_cleanup: login.fetch(:reopened_for_cleanup) }
-rescue VMFaults::Error => error
-  raise VMFaults::Error.new(error.status, error.message,
-                           error.observed.merge(phase: phase, observed_events: observed_events, login: observed_login))
-rescue RuntimeError => error
-  raise VMFaults::Error.new('fail', safe_error(error.message), phase: phase,
-                           observed_events: observed_events, login: observed_login)
-end

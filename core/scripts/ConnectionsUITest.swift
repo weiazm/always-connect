@@ -232,6 +232,9 @@ struct ConnectionsUITest {
         checkTextTrim()
         checkActionDispatch()
         checkPanelWords(HelperClient.shared)
+        checkPanelReopen(HelperClient.shared)
+        checkSettingsFocus()
+        checkPanelRows(HelperClient.shared)
         checkPanelLayout()
         NetworkCardTest.run()
         UpdatePreviewRender.runChecks()
@@ -626,6 +629,696 @@ struct ConnectionsUITest {
                   "the scrolling part keeps the panel's margins (\(area.sides))")
         }
         print("PASS the panel stays on a small screen with its switches and toolbar in place")
+
+        // §152.3: when the pointer rests over the bottom toolbar, async growth
+        // (network card advice+note, update banner, error text) keeps the panel
+        // window height locked so buttons never shift under the cursor; extra
+        // content stays in the ScrollView and resizes once the pointer leaves.
+        let originalSettings = ProfileStore.loadAppSettings()
+        defer {
+            ProfileStore.saveAppSettings(originalSettings, updatingEgress: true)
+            client.applyRemoteSnapshot(#"{"state":0}"#)
+        }
+        var cleanSettings = originalSettings
+        cleanSettings.proxyRoutes = []
+        ProfileStore.saveAppSettings(cleanSettings, updatingEgress: true)
+        client.applyRemoteSnapshot(#"{"state":4}"#)
+
+        let seg = { (level: String, name: String, text: String) in NetVerdict.Seg(level: level, name: name, text: text, help: "") }
+        let baseTotals = PanelSpeed.Totals(ready: true, total: [1, 1], vpn: [1, 1], direct: [0, 0], proxy: [0, 0])
+        let okVerdict = NetVerdict(
+            level: "ok", root: nil, headline: "网络良好", advice: nil, action: nil, note: nil,
+            local: seg("ok", "有线", "5 ms"), exit: seg("ok", "直连", "6 ms"),
+            tunnel: seg("ok", "Cisco", "20 ms"), proxy: nil)
+        let longestVerdict = NetVerdict(
+            level: "down", root: "exit", headline: "外网不通",
+            advice: "Wi-Fi 正常，但出不去外网，不是 VPN 的问题。换个网络（比如手机热点）试试；只有这里不通的话，找网络管理员。",
+            action: NetVerdict.Action(kind: "wifi", title: "换个网络"),
+            note: "刚才 www.baidu.com 查询失败：VPN DNS 返回域名不存在 (NXDOMAIN)",
+            local: seg("ok", "Wi-Fi", "5 ms"), exit: seg("down", "直连", "不通"),
+            tunnel: seg("unreached", "Cisco", "到不了"), proxy: nil)
+        let sampleUpdate = UpdateChecker.Available(
+            version: "0.7.37", tag: "v0.7.37",
+            url: URL(string: "https://example.com/releases/v0.7.37")!,
+            prerelease: false,
+            panelItems: ["网络断线后更快恢复连接", "修复切换代理时偶发卡顿"])
+
+        func makePanelHost(_ preview: PanelPreview) -> PanelHostingView<PanelView> {
+            let h = PanelHostingView(rootView: PanelView(
+                manager: client, profile: Profile(), onStart: {}, onStop: {}, preview: preview))
+            h.sizingOptions = .intrinsicContentSize
+            h.layoutSubtreeIfNeeded()
+            return h
+        }
+        func measureScroll(_ h: NSView, at height: CGFloat) -> (visible: CGFloat, content: CGFloat, below: CGFloat) {
+            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: height),
+                               styleMask: [.borderless], backing: .buffered, defer: false)
+            win.isReleasedWhenClosed = false
+            win.contentView = h
+            defer { win.close() }
+            h.frame = NSRect(x: 0, y: 0, width: 340, height: height)
+            h.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            h.layoutSubtreeIfNeeded()
+            func find(_ view: NSView) -> NSScrollView? { (view as? NSScrollView) ?? view.subviews.lazy.compactMap(find).first }
+            guard let scroll = find(h) else { fail("panel missing ScrollView") }
+            let area = scroll.convert(scroll.bounds, to: h)
+            let top = h.isFlipped ? area.minY : h.bounds.height - area.maxY
+            return (area.height, scroll.documentView?.frame.height ?? 0, height - top - area.height)
+        }
+
+        let pendingHost = makePanelHost(PanelPreview(speed: baseTotals, quality: nil))
+        let okHost = makePanelHost(PanelPreview(speed: baseTotals, quality: okVerdict))
+        let pendingSize = pendingHost.fittingSize
+        let okSize = okHost.fittingSize
+        check(abs(pendingSize.height - 502.0) <= 1.0 && abs(okSize.height - pendingSize.height) <= 0.5,
+              "normal connected panel must keep pre-change 502 pt height (pending=\(pendingSize.height) ok=\(okSize.height))")
+
+        let normalFrame = PanelController.frame(size: pendingSize, under: icon, in: screen)
+        let baselineBelow = measureScroll(pendingHost, at: normalFrame.height).below
+        let baselineToolbarY = normalFrame.minY + baselineBelow
+        let band = PanelController.toolbarFrame(in: normalFrame)
+        check(band.minY == normalFrame.minY && band.height == PanelController.toolbarBandHeight,
+              "toolbar hit band covers the bottom of the panel (\(band))")
+
+        let triggers: [(String, () -> PanelPreview)] = [
+            ("longest network card", { client.applyRemoteSnapshot(#"{"state":4}"#); return PanelPreview(speed: baseTotals, quality: longestVerdict) }),
+            ("update banner", { client.applyRemoteSnapshot(#"{"state":4}"#); return PanelPreview(speed: baseTotals, quality: okVerdict, update: sampleUpdate) }),
+            ("error notice", { client.applyRemoteSnapshot(#"{"state":4,"lastError":"网关连接失败，请检查网络或重新连接"}"#); return PanelPreview(speed: baseTotals, quality: okVerdict) }),
+        ]
+        for (label, buildPreview) in triggers {
+            let preview = buildPreview()
+            let grownHost = makePanelHost(preview)
+            let grownSize = grownHost.fittingSize
+            check(grownSize.height > normalFrame.height + 15,
+                  "\(label) should want a taller panel (normal=\(normalFrame.height) grown=\(grownSize.height))")
+            // While pointer rests on bottom toolbar: window frame stays locked.
+            check(PanelController.nextFrame(size: grownSize, current: normalFrame, placed: true,
+                                            under: icon, in: screen, pointerOverToolbar: true) == nil,
+                  "\(label): panel frame must stay locked while pointer is over toolbar")
+            let locked = measureScroll(grownHost, at: normalFrame.height)
+            let lockedToolbarY = normalFrame.minY + locked.below
+            check(abs(lockedToolbarY - baselineToolbarY) <= 0.5,
+                  "\(label): toolbar Y shifted while locked (before=\(baselineToolbarY) after=\(lockedToolbarY))")
+            check(locked.content > locked.visible + 10,
+                  "\(label): overflow must stay in ScrollView while locked (\(locked))")
+            // Once pointer leaves toolbar: window expands to fit full content.
+            guard let expanded = PanelController.nextFrame(size: grownSize, current: normalFrame, placed: true,
+                                                           under: icon, in: screen, pointerOverToolbar: false) else {
+                fail("\(label): panel did not restore height after pointer left toolbar")
+            }
+            check(abs(expanded.height - grownSize.height) <= 1.0 && abs(expanded.maxY - normalFrame.maxY) <= 0.5,
+                  "\(label): restored frame mismatch (got=\(expanded) expectedH=\(grownSize.height))")
+            let restored = measureScroll(grownHost, at: expanded.height)
+            check(abs(restored.content - restored.visible) <= 1.5,
+                  "\(label): restored panel should fit without scrolling (\(restored))")
+        }
+        client.applyRemoteSnapshot(#"{"state":4}"#)
+
+        // Review fixes (§152.3):
+        // (1) Clicking 退出 or 恢复网络 while the pointer rests on the toolbar keeps
+        // the toolbar Y stationary, shows the full confirmation text and both
+        // buttons above the divider inside the locked panel, and never places a
+        // confirmation button under the pointer.
+        // (2) updateTrackingAreas() transitioning pointerInToolbar true -> false
+        // without mouseExited must still flush the deferred resize.
+        do {
+            var rects: [String: CGRect] = [:]
+            var actions: [String: () -> Void] = [:]
+            let livePreview = PanelPreview(
+                speed: baseTotals, quality: okVerdict,
+                onLayout: { id, rect in rects[id] = rect },
+                onActions: { actions = $0 })
+            let liveHost = PanelHostingView(rootView: PanelView(
+                manager: client, profile: Profile(), onStart: {}, onStop: {},
+                preview: livePreview)
+                .background(Color(nsColor: .windowBackgroundColor)))
+            liveHost.sizingOptions = .intrinsicContentSize
+            let liveWin = NSWindow(contentRect: normalFrame, styleMask: [.borderless], backing: .buffered, defer: false)
+            liveWin.isReleasedWhenClosed = false
+            liveWin.appearance = NSAppearance(named: .aqua)
+            liveWin.contentView = liveHost
+            defer { liveWin.close() }
+            liveHost.frame = NSRect(origin: .zero, size: normalFrame.size)
+            func settleLive() {
+                liveHost.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+                liveHost.layoutSubtreeIfNeeded()
+            }
+            settleLive()
+
+            let panelBounds = CGRect(origin: .zero, size: normalFrame.size)
+            guard let toolbarBefore = rects["toolbar"],
+                  let quitToolBefore = rects["tool.退出"],
+                  let resetToolBefore = rects["tool.恢复网络"],
+                  let tapQuit = actions["退出"],
+                  let tapReset = actions["恢复网络"],
+                  let cancelQuit = actions["取消退出"] else {
+                fail("live panel did not publish toolbar layout/actions (rects=\(Array(rects.keys)))")
+            }
+            // SwiftUI "panel" space is top-down; NSWindow mouseLocationOutsideOfEventStream is bottom-up.
+            let quitPointerPanel = CGPoint(x: quitToolBefore.midX, y: quitToolBefore.midY)
+            let resetPointerPanel = CGPoint(x: resetToolBefore.midX, y: resetToolBefore.midY)
+            var currentMouseWindow: NSPoint? = NSPoint(x: quitPointerPanel.x, y: normalFrame.height - quitPointerPanel.y)
+            liveHost.mouseLocationOverride = { currentMouseWindow }
+            var hoverExitCount = 0
+            var deferredResizedFrame: NSRect?
+            var deferred = false
+            liveHost.onToolbarHoverExit = {
+                hoverExitCount += 1
+                if deferred {
+                    deferred = false
+                    deferredResizedFrame = PanelController.nextFrame(
+                        size: liveHost.fittingSize, current: liveWin.frame, placed: true,
+                        under: icon, in: screen, pointerOverToolbar: false)
+                }
+            }
+            liveHost.updateTrackingAreas()
+            check(liveHost.pointerInToolbar && hoverExitCount == 0,
+                  "pointer on 退出 button must mark pointerInToolbar=true (pt=\(String(describing: currentMouseWindow)))")
+
+            // Click 退出 while hovered on toolbar -> window stays locked at normalFrame.
+            tapQuit()
+            settleLive()
+            check(PanelController.nextFrame(size: liveHost.fittingSize, current: liveWin.frame, placed: true,
+                                            under: icon, in: screen, pointerOverToolbar: liveHost.pointerInToolbar) == nil,
+                  "clicking 退出 while hovering toolbar must keep panel frame locked")
+            deferred = true
+            guard let toolbarAfterQuit = rects["toolbar"],
+                  let quitToolAfter = rects["tool.退出"],
+                  let resetToolAfterQuit = rects["tool.恢复网络"],
+                  let quitTextRect = rects["quit.text"],
+                  let confirmQuitRect = rects["quit.断开并退出"],
+                  let cancelQuitRect = rects["quit.取消"] else {
+                fail("quit confirmation row missing rects after clicking 退出 (rects=\(Array(rects.keys)))")
+            }
+            check(abs(toolbarAfterQuit.minY - toolbarBefore.minY) <= 0.5
+                  && abs(quitToolAfter.minY - quitToolBefore.minY) <= 0.5
+                  && abs(resetToolAfterQuit.minY - resetToolBefore.minY) <= 0.5,
+                  "clicking 退出 moved toolbar Y (before=\(toolbarBefore.minY) after=\(toolbarAfterQuit.minY))")
+            for (desc, rect) in [("quit text", quitTextRect), ("断开并退出", confirmQuitRect), ("取消", cancelQuitRect)] {
+                check(rect.width > 10 && rect.height > 10 && panelBounds.insetBy(dx: -1, dy: -1).contains(rect),
+                      "\(desc) must be fully visible inside locked panel (\(rect) vs \(panelBounds))")
+                check(rect.maxY <= toolbarAfterQuit.minY + 0.5,
+                      "\(desc) must sit above the bottom toolbar (\(rect) vs toolbar \(toolbarAfterQuit))")
+            }
+            check(!confirmQuitRect.contains(quitPointerPanel) && !cancelQuitRect.contains(quitPointerPanel),
+                  "quit confirmation buttons must not appear under pointer (\(quitPointerPanel))")
+            if let outDir = ProcessInfo.processInfo.environment["AC_UI07_RENDER_DIR"], !outDir.isEmpty {
+                try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+                liveHost.displayIfNeeded()
+                if let rep = liveHost.bitmapImageRepForCachingDisplay(in: liveHost.bounds) {
+                    liveHost.cacheDisplay(in: liveHost.bounds, to: rep)
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(to: URL(fileURLWithPath: outDir).appendingPathComponent("quit-confirm.png"))
+                    }
+                }
+            }
+
+            // Dismiss quit confirm, move pointer to 恢复网络 on toolbar, click 恢复网络 -> same invariants.
+            cancelQuit()
+            settleLive()
+            currentMouseWindow = NSPoint(x: resetPointerPanel.x, y: normalFrame.height - resetPointerPanel.y)
+            liveHost.updateTrackingAreas()
+            check(liveHost.pointerInToolbar && hoverExitCount == 0,
+                  "moving across toolbar to 恢复网络 keeps pointerInToolbar=true")
+            tapReset()
+            settleLive()
+            guard let toolbarAfterReset = rects["toolbar"],
+                  let resetToolAfter = rects["tool.恢复网络"],
+                  let quitToolAfterReset = rects["tool.退出"],
+                  let resetTextRect = rects["reset.text"],
+                  let confirmResetRect = rects["reset.恢复网络"],
+                  let cancelResetRect = rects["reset.取消"] else {
+                fail("reset confirmation row missing rects after clicking 恢复网络 (rects=\(Array(rects.keys)))")
+            }
+            check(abs(toolbarAfterReset.minY - toolbarBefore.minY) <= 0.5
+                  && abs(resetToolAfter.minY - resetToolBefore.minY) <= 0.5
+                  && abs(quitToolAfterReset.minY - quitToolBefore.minY) <= 0.5,
+                  "clicking 恢复网络 moved toolbar Y (before=\(toolbarBefore.minY) after=\(toolbarAfterReset.minY))")
+            for (desc, rect) in [("reset text", resetTextRect), ("confirm 恢复网络", confirmResetRect), ("取消", cancelResetRect)] {
+                check(rect.width > 10 && rect.height > 10 && panelBounds.insetBy(dx: -1, dy: -1).contains(rect),
+                      "\(desc) must be fully visible inside locked panel (\(rect) vs \(panelBounds))")
+                check(rect.maxY <= toolbarAfterReset.minY + 0.5,
+                      "\(desc) must sit above the bottom toolbar (\(rect) vs toolbar \(toolbarAfterReset))")
+            }
+            check(!confirmResetRect.contains(resetPointerPanel) && !cancelResetRect.contains(resetPointerPanel),
+                  "reset confirmation buttons must not appear under pointer (\(resetPointerPanel))")
+
+            // Review point (2): updateTrackingAreas() flips pointerInToolbar true -> false
+            // without mouseExited; must still fire onToolbarHoverExit and flush deferred resize
+            // once no confirmation row is active.
+            guard let cancelReset = actions["取消恢复"],
+                  let tapDisconnect = actions["断开"],
+                  let cancelDisconnect = actions["取消断开"],
+                  let tapEgressConfirm = actions["出口确认"],
+                  let cancelEgressConfirm = actions["取消出口"] else {
+                fail("live panel did not publish confirmation actions (keys=\(Array(actions.keys)))")
+            }
+            cancelReset()
+            client.applyRemoteSnapshot(#"{"state":4,"lastError":"网关连接失败，请检查网络或重新连接"}"#)
+            settleLive()
+            deferred = true
+            currentMouseWindow = NSPoint(x: 170, y: normalFrame.height - 80)
+            liveHost.updateTrackingAreas()
+            check(!liveHost.pointerInToolbar && hoverExitCount == 1,
+                  "updateTrackingAreas true->false must fire onToolbarHoverExit once (inside=\(liveHost.pointerInToolbar) count=\(hoverExitCount))")
+            guard let flushed = deferredResizedFrame else {
+                fail("deferred resize did not run when updateTrackingAreas transitioned true->false")
+            }
+            check(flushed.height > normalFrame.height + 15,
+                  "flushed deferred resize should expand panel for error notice (normal=\(normalFrame.height) flushed=\(flushed.height))")
+            client.applyRemoteSnapshot(#"{"state":4}"#)
+            liveHost.updateTrackingAreas()
+            check(hoverExitCount == 1, "subsequent updateTrackingAreas while outside must not re-fire exit")
+
+            // OWN-TUN-31 regression (§152.3): while ANY inline confirmation row
+            // (reset / quit / disconnect / egress) is visible, panel height stays
+            // locked regardless of pointer position (e.g. moving off the bottom
+            // toolbar toward the confirm button). Async growth (longest network
+            // card, update banner, error text) must not shift the confirm button
+            // or the toolbar; dismissing the confirmation restores adaptive height.
+            var confirmActive = false
+            var confirmEvents: [Bool] = []
+            func makeConfirmView(quality: NetVerdict?, update: UpdateChecker.Available? = nil) -> AnyView {
+                let preview = PanelPreview(
+                    speed: baseTotals, quality: quality, update: update,
+                    onLayout: { id, rect in rects[id] = rect },
+                    onActions: { actions = $0 })
+                return AnyView(PanelView(
+                    manager: client, profile: Profile(), onStart: {}, onStop: {},
+                    onConfirmationChange: { active in
+                        confirmActive = active
+                        confirmEvents.append(active)
+                    },
+                    preview: preview)
+                    .background(Color(nsColor: .windowBackgroundColor)))
+            }
+            let confirmHost = PanelHostingView(rootView: makeConfirmView(quality: okVerdict))
+            confirmHost.sizingOptions = .intrinsicContentSize
+            confirmHost.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(100), for: .vertical)
+            confirmHost.translatesAutoresizingMaskIntoConstraints = false
+            let confirmContainer = NSView(frame: NSRect(origin: .zero, size: normalFrame.size))
+            confirmContainer.addSubview(confirmHost)
+            NSLayoutConstraint.activate([
+                confirmHost.leadingAnchor.constraint(equalTo: confirmContainer.leadingAnchor),
+                confirmHost.trailingAnchor.constraint(equalTo: confirmContainer.trailingAnchor),
+                confirmHost.topAnchor.constraint(equalTo: confirmContainer.topAnchor),
+                confirmHost.bottomAnchor.constraint(equalTo: confirmContainer.bottomAnchor),
+            ])
+            let confirmWin = NSWindow(contentRect: normalFrame, styleMask: [.borderless], backing: .buffered, defer: false)
+            confirmWin.isReleasedWhenClosed = false
+            confirmWin.appearance = NSAppearance(named: .aqua)
+            confirmWin.contentView = confirmContainer
+            defer { confirmWin.close() }
+            func settleConfirm() {
+                confirmContainer.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+                confirmContainer.layoutSubtreeIfNeeded()
+            }
+            settleConfirm()
+            let confirmBaseFrame = PanelController.frame(size: confirmHost.fittingSize, under: icon, in: screen)
+            let confirmPanelBounds = CGRect(origin: .zero, size: confirmBaseFrame.size)
+
+            let confirmCases: [(String, String, String, String)] = [
+                ("恢复网络", "取消恢复", "reset.恢复网络", "reset"),
+                ("退出", "取消退出", "quit.断开并退出", "quit"),
+                ("断开", "取消断开", "disconnect.确认断开", "disconnect"),
+                ("出口确认", "取消出口", "egressStop.关闭并重连", "egress"),
+            ]
+            for (openKey, closeKey, confirmBtnKey, label) in confirmCases {
+                client.applyRemoteSnapshot(#"{"state":4}"#)
+                confirmHost.rootView = makeConfirmView(quality: okVerdict)
+                confirmWin.setFrame(confirmBaseFrame, display: false)
+                settleConfirm()
+                guard let baseToolbar = rects["toolbar"],
+                      let openAction = actions[openKey],
+                      let closeAction = actions[closeKey] else {
+                    fail("\(label): missing baseline toolbar or actions")
+                }
+
+                // Pointer is outside bottom toolbar (e.g. moving toward the confirm button).
+                confirmActive = false
+                confirmEvents.removeAll()
+                openAction()
+                // Synchronously locks before the async onResize tick so the toolbar
+                // never jumps when the confirmation row appears.
+                check(confirmActive, "\(label): opening confirmation must lock panel height immediately")
+                settleConfirm()
+                check(PanelController.nextFrame(size: confirmHost.fittingSize, current: confirmWin.frame, placed: true,
+                                                under: icon, in: screen, pointerOverToolbar: false,
+                                                confirmationActive: confirmActive) == nil,
+                      "\(label): panel height must stay locked on appear even when pointer is off toolbar")
+                guard let toolbarOnOpen = rects["toolbar"],
+                      let confirmBtnOnOpen = rects[confirmBtnKey] else {
+                    fail("\(label): missing toolbar or \(confirmBtnKey) rect on open")
+                }
+                check(abs(toolbarOnOpen.minY - baseToolbar.minY) <= 0.5,
+                      "\(label): toolbar Y shifted when confirmation appeared (before=\(baseToolbar.minY) after=\(toolbarOnOpen.minY))")
+                check(confirmPanelBounds.insetBy(dx: -1, dy: -1).contains(confirmBtnOnOpen),
+                      "\(label): confirm button must be fully visible inside locked panel (\(confirmBtnOnOpen))")
+                if label == "disconnect", let outDir = ProcessInfo.processInfo.environment["AC_UI07_RENDER_DIR"], !outDir.isEmpty {
+                    try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+                    confirmContainer.displayIfNeeded()
+                    if let rep = confirmContainer.bitmapImageRepForCachingDisplay(in: confirmContainer.bounds) {
+                        confirmContainer.cacheDisplay(in: confirmContainer.bounds, to: rep)
+                        if let png = rep.representation(using: .png, properties: [:]) {
+                            try? png.write(to: URL(fileURLWithPath: outDir).appendingPathComponent("disconnect-confirm.png"))
+                        }
+                    }
+                }
+
+                // Trigger all three async growth sources while confirmation is visible and
+                // pointer is NOT on the toolbar.
+                let growthSteps: [(String, () -> Void)] = [
+                    ("longest network card", {
+                        client.applyRemoteSnapshot(#"{"state":4}"#)
+                        confirmHost.rootView = makeConfirmView(quality: longestVerdict)
+                    }),
+                    ("update banner", {
+                        client.applyRemoteSnapshot(#"{"state":4}"#)
+                        confirmHost.rootView = makeConfirmView(quality: okVerdict, update: sampleUpdate)
+                    }),
+                    ("error notice", {
+                        client.applyRemoteSnapshot(#"{"state":4,"lastError":"网关连接失败，请检查网络或重新连接"}"#)
+                        confirmHost.rootView = makeConfirmView(quality: okVerdict)
+                    }),
+                ]
+                for (stepName, mutate) in growthSteps {
+                    mutate()
+                    settleConfirm()
+                    check(confirmActive, "\(label)/\(stepName): confirmation lock must remain active")
+                    let lockedFrame = PanelController.nextFrame(
+                        size: confirmHost.fittingSize, current: confirmWin.frame, placed: true,
+                        under: icon, in: screen, pointerOverToolbar: false,
+                        confirmationActive: confirmActive)
+                    check(lockedFrame == nil,
+                          "\(label)/\(stepName): panel resized while confirmation was visible with pointer off toolbar (next=\(String(describing: lockedFrame)))")
+                    guard let btnNow = rects[confirmBtnKey], let barNow = rects["toolbar"] else {
+                        fail("\(label)/\(stepName): missing button or toolbar rect")
+                    }
+                    check(abs(btnNow.minY - confirmBtnOnOpen.minY) <= 0.5 && abs(btnNow.minX - confirmBtnOnOpen.minX) <= 0.5,
+                          "\(label)/\(stepName): confirm button moved (before=\(confirmBtnOnOpen) after=\(btnNow))")
+                    check(abs(barNow.minY - baseToolbar.minY) <= 0.5,
+                          "\(label)/\(stepName): toolbar moved (before=\(baseToolbar.minY) after=\(barNow.minY))")
+                }
+
+                // Dismiss confirmation while longest network card is active: lock releases
+                // and panel restores adaptive height when pointer is off toolbar (or stays
+                // locked while pointer is still on toolbar).
+                client.applyRemoteSnapshot(#"{"state":4}"#)
+                confirmHost.rootView = makeConfirmView(quality: longestVerdict)
+                settleConfirm()
+                closeAction()
+                settleConfirm()
+                check(!confirmActive, "\(label): dismissing confirmation must release confirmation lock")
+                check(PanelController.nextFrame(size: confirmHost.fittingSize, current: confirmWin.frame, placed: true,
+                                                under: icon, in: screen, pointerOverToolbar: true,
+                                                confirmationActive: confirmActive) == nil,
+                      "\(label): panel stays locked after dismiss if pointer is still over toolbar")
+                guard let restoredFrame = PanelController.nextFrame(
+                    size: confirmHost.fittingSize, current: confirmWin.frame, placed: true,
+                    under: icon, in: screen, pointerOverToolbar: false,
+                    confirmationActive: confirmActive) else {
+                    fail("\(label): panel did not restore adaptive height after confirmation dismissed")
+                }
+                check(restoredFrame.height > confirmBaseFrame.height + 20 && abs(restoredFrame.maxY - confirmBaseFrame.maxY) <= 0.5,
+                      "\(label): restored height did not expand for longest card (normal=\(confirmBaseFrame.height) restored=\(restoredFrame.height))")
+
+                // Dismiss confirmation with unchanged normal content: toolbar stays put across open & close.
+                confirmHost.rootView = makeConfirmView(quality: okVerdict)
+                confirmWin.setFrame(confirmBaseFrame, display: false)
+                settleConfirm()
+                openAction()
+                settleConfirm()
+                closeAction()
+                settleConfirm()
+                let afterCloseNext = PanelController.nextFrame(
+                    size: confirmHost.fittingSize, current: confirmWin.frame, placed: true,
+                    under: icon, in: screen, pointerOverToolbar: false,
+                    confirmationActive: confirmActive)
+                check(afterCloseNext == nil,
+                      "\(label): open+close with unchanged content must not resize panel (fitting=\(confirmHost.fittingSize) current=\(confirmWin.frame) next=\(String(describing: afterCloseNext)))")
+                if let barAfterClose = rects["toolbar"] {
+                    check(abs(barAfterClose.minY - baseToolbar.minY) <= 0.5,
+                          "\(label): toolbar shifted after confirmation closed (before=\(baseToolbar.minY) after=\(barAfterClose.minY))")
+                }
+            }
+            _ = (tapDisconnect, cancelDisconnect, tapEgressConfirm, cancelEgressConfirm)
+        }
+
+        if let outDir = ProcessInfo.processInfo.environment["AC_UI07_RENDER_DIR"], !outDir.isEmpty {
+            try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+            func savePanel(_ name: String, _ preview: PanelPreview, height: CGFloat) {
+                let view = PanelView(manager: client, profile: Profile(), onStart: {}, onStop: {}, preview: preview)
+                    .frame(width: 340, height: height)
+                let rep = NetworkCardTest.image(view, dark: false)
+                let path = URL(fileURLWithPath: outDir).appendingPathComponent(name)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: path)
+                }
+            }
+            let longestSize = makePanelHost(PanelPreview(speed: baseTotals, quality: longestVerdict)).fittingSize
+            savePanel("normal.png", PanelPreview(speed: baseTotals, quality: okVerdict), height: okSize.height)
+            savePanel("longest-notice.png", PanelPreview(speed: baseTotals, quality: longestVerdict), height: longestSize.height)
+            savePanel("hovered-locked.png", PanelPreview(speed: baseTotals, quality: longestVerdict), height: okSize.height)
+        }
+        print("PASS toolbar hover keeps panel height locked across card/update/error growth and restores on exit")
+    }
+
+    /// The panel closed by a click outside must open on the very next click on
+    /// the icon; the click on the icon that closes it must not open it (§164).
+    @MainActor private static func checkPanelReopen(_ client: HelperClient) {
+        /// Everything but the window: opening one would flash on this Mac's screen and check for updates.
+        final class NoWindow: PanelController {
+            var shown = false
+            override var isShown: Bool { shown }
+            override func open(relativeTo button: NSStatusBarButton) { shown = true }
+            override func closePanel() { shown = false }
+        }
+        let button = NSStatusBarButton(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
+        var now: TimeInterval = 100, due: [(at: TimeInterval, order: Int, work: () -> Void)] = [], count = 0
+        let controller = NoWindow(manager: client)
+        /// What reaches the App, in order; `now` is when it gets to it.
+        func at(_ time: TimeInterval, _ work: @escaping () -> Void) { count += 1; due.append((time, count, work)) }
+        func run(for seconds: TimeInterval) {
+            let end = now + seconds
+            while let next = due.indices.filter({ due[$0].at <= end }).min(by: { (due[$0].at, due[$0].order) < (due[$1].at, due[$1].order) }) {
+                let event = due.remove(at: next)
+                now = max(now, event.at)
+                event.work()
+            }
+            now = end
+        }
+        controller.uptime = { now }
+        controller.after = { delay, work in at(now + delay, work) }
+
+        enum First { case focus, press, action }
+        /// One click on the icon as macOS 27 delivers it (traced in a guest): the
+        /// real press, heard outside, and a copy stamped when it was made.
+        /// `busy`: how long the App takes to get to them.
+        func click(busy: TimeInterval = 0, held: TimeInterval = 0.003, first: First = .press) {
+            let real = now, seen = now + busy + 0.01
+            let copy = seen + (first == .action ? 0 : 0.02), acted = max(copy, real + held) + 0.001
+            if first == .focus { at(seen) { controller.focusLost(at: now) } }
+            at(first == .action ? acted + 0.04 : seen + 0.002) { controller.pressedOutside(real, inMenuBar: true) }
+            at(copy) { controller.pressedIcon(copy, copy: true) }
+            at(acted) { controller.toggle(relativeTo: button) }
+        }
+        func outside(inMenuBar: Bool = false) {
+            let real = now
+            at(now + 0.005) { controller.pressedOutside(real, inMenuBar: inMenuBar) }
+        }
+        func opened(_ what: String) { check(controller.isShown, what) }
+        func reopen() { run(for: 5); if !controller.isShown { click() }; run(for: 5); opened("a click opens the closed panel") }
+
+        for busy in [0, 0.05, 0.5, 0.9, 2.0] {
+            for first in [First.focus, .press, .action] {
+                for held in [0.003, 0.08, 0.6, 3] {
+                    let what = "(the App \(busy) s behind, \(first) first, held \(held) s)"
+                    reopen()
+                    click(busy: busy, held: held, first: first)
+                    run(for: busy + held + 4)
+                    check(!controller.isShown, "a click on the icon closes the panel for good \(what)")
+                    click(busy: busy, held: held, first: first)
+                    run(for: busy + held + 4)
+                    opened("the next one opens it, and it stays open \(what)")
+                }
+            }
+        }
+        for gap in [0.1, 0.15, 0.272] {
+            for first in [First.press, .action] {
+                reopen(); outside(); run(for: gap)
+                check(!controller.isShown, "a click outside closes the panel")
+                click(first: first); run(for: 0.08)
+                opened("a click on the icon \(gap) s after one outside opens the panel at once")
+                reopen(); outside(inMenuBar: true); run(for: gap)
+                click(first: first); run(for: 1)
+                opened("and after one elsewhere in the menu bar, or a right click on the icon")
+                reopen(); controller.focusLost(at: now); run(for: gap)
+                click(first: first); run(for: 1)
+                opened("and after a dialog took the focus while the pointer rested on the icon")
+                reopen(); click(); run(for: gap)
+                click(first: first); run(for: 1)
+                opened("and after the click on the icon that closed it")
+            }
+        }
+        // Behind by a second: a click outside, then one on the icon, read together.
+        reopen()
+        let away = now
+        at(now + 1) { controller.pressedOutside(away, inMenuBar: false) }
+        now += 0.15
+        click(busy: 0.85); run(for: 3)
+        opened("a click on the icon queued behind one outside opens the panel")
+        // VoiceOver or the keyboard: an action without a press.
+        for wait in [0.5, 2.0, 10] {
+            reopen(); outside(inMenuBar: true); run(for: wait)
+            controller.toggle(relativeTo: button)
+            opened("opening it without the mouse works \(wait) s after a click outside")
+            controller.toggle(relativeTo: button)
+            check(!controller.isShown, "and so does closing it")
+            controller.toggle(relativeTo: button)
+            opened("and opening it again right away")
+        }
+        // Pressed on the icon, released elsewhere: that click never acts.
+        reopen()
+        let dragged = now
+        at(now + 0.01) { controller.pressedOutside(dragged, inMenuBar: true) }
+        run(for: 1)
+        click(); run(for: 1)
+        opened("a press dragged off the icon does not cost the next click")
+        // The bubble under the icon asks for the panel.
+        reopen(); outside(inMenuBar: true); run(for: 0.1)
+        controller.toggle(relativeTo: button, byIcon: false)
+        opened("a click on the bubble opens the panel at once")
+        // Before macOS 27 the icon gets the press itself, and nothing is heard outside.
+        for gap in [0.1, 0.272] {
+            reopen(); outside(); run(for: gap)
+            controller.pressedIcon(now, copy: false); run(for: 0.01)
+            controller.toggle(relativeTo: button)
+            opened("macOS 15 and 26: a click on the icon \(gap) s after one outside opens the panel")
+            let real = now
+            now += 0.02
+            controller.focusLost(at: now)
+            controller.pressedIcon(real, copy: false); now += 2
+            controller.toggle(relativeTo: button)
+            check(!controller.isShown, "macOS 15 and 26: the click that took the focus does not open it again")
+        }
+
+        print("PASS the panel opens on the first click after one outside, and one click never closes and reopens it, however late the App is (§164, §180)")
+    }
+
+    /// EGR-16: a second line in the state above pushed the rows 14 pt down
+    /// between aiming and clicking, and the click fell between two rows (§174).
+    @MainActor private static func checkPanelRows(_ client: HelperClient) {
+        var rects: [String: CGRect] = [:], actions: [String: () -> Void] = [:], opened: [String?] = []
+        let short = #"{"state":0,"detail":"","helperAvailable":true}"#
+        let long = #"{"state":0,"detail":"Cisco 网关证书校验失败","helperAvailable":true,"gatewayTrustFailed":true}"#
+        client.applyRemoteSnapshot(short)
+        let host = PanelHostingView(rootView: PanelView(
+            manager: client, profile: Profile(), onStart: {}, onStop: {}, onOpenSettings: { opened.append($0) },
+            preview: PanelPreview(speed: .init(ready: true, total: [1, 1], vpn: [1, 1], direct: [0, 0], proxy: [0, 0]), quality: nil,
+                                  onLayout: { id, rect in rects[id] = rect }, onActions: { actions = $0 })))
+        host.sizingOptions = .intrinsicContentSize
+        let size = NSSize(width: 340, height: 640)
+        let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: size),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.close(); client.applyRemoteSnapshot(short) }
+        func settle() {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
+            host.layoutSubtreeIfNeeded()
+        }
+        func row() -> CGRect { settle(); return rects["row.出口保护"] ?? .zero }
+        func click(_ y: CGFloat) {
+            let at = NSPoint(x: 90, y: size.height - y)
+            func event(_ type: NSEvent.EventType) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            }
+            NSApp.postEvent(event(.leftMouseUp), atStart: false)
+            window.sendEvent(event(.leftMouseDown))
+            // A busy machine may run the action after the 50 ms without events (§174.4).
+            let limit = Date().addingTimeInterval(3)
+            func deliver() {
+                while let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.05), inMode: .default, dequeue: true) {
+                    NSApp.sendEvent(event)
+                }
+            }
+            repeat { deliver() } while opened.isEmpty && Date() < limit
+            deliver()
+        }
+        let before = row()
+        check(before.height >= 35, "the exit protection row is laid out (\(before))")
+        for y in [before.minY + 2, before.midY, before.maxY - 2] {
+            opened = []
+            click(y)
+            check(opened == ["egress"], "a click \(Int(y - before.minY)) pt into the row opens its page (\(opened))")
+        }
+        client.applyRemoteSnapshot(long)
+        let pushed = row()
+        client.applyRemoteSnapshot(short)
+        check(pushed.minY > before.minY + 10 && row() == before, "without the pointer the state above takes the lines it needs (\(pushed.minY) from \(before.minY))")
+        actions["鼠标移到行上"]?()
+        settle()
+        client.applyRemoteSnapshot(long)
+        check(row() == before, "under the pointer the rows stay where they are when the state above gets longer (\(row().minY) from \(before.minY))")
+        actions["鼠标离开行"]?()
+        check(row() == pushed, "the whole state shows once the pointer leaves")
+        actions["鼠标移到行上"]?()
+        settle()
+        client.applyRemoteSnapshot(short)
+        check(abs(row().minY - pushed.minY) < 1, "and when it gets shorter (\(row().minY) from \(pushed.minY))")
+        actions["鼠标离开行"]?()
+        print("PASS a click anywhere in a panel row counts, and rows stay under the pointer (§174)")
+    }
+
+    /// Brought forward again, Settings keeps an open sheet in focus (§165).
+    @MainActor private static func checkSettingsFocus() {
+        final class Spy: NSWindow {
+            var opened: NSWindow?
+            var calls: [String] = []
+            override var attachedSheet: NSWindow? { opened }
+            override func makeKeyAndOrderFront(_ sender: Any?) { calls.append("key") }
+            override func orderFrontRegardless() { calls.append("front") }
+        }
+        func window() -> Spy {
+            let made = Spy(contentRect: NSRect(x: 0, y: 0, width: 80, height: 60), styleMask: [.titled], backing: .buffered, defer: true)
+            made.isReleasedWhenClosed = false
+            return made
+        }
+        let settings = window(), sheet = window(), nested = window()
+        SettingsWindow.bringForward(settings)
+        check(settings.calls == ["key", "front"], "with no sheet the window itself comes forward with the focus")
+        settings.calls = []
+        settings.opened = sheet
+        SettingsWindow.bringForward(settings)
+        check(settings.calls == ["front"], "under a sheet the window comes forward without taking the focus: \(settings.calls)")
+        check(sheet.calls.last == "key", "the sheet has the focus")
+        settings.calls = []; sheet.calls = []
+        sheet.opened = nested
+        SettingsWindow.bringForward(settings)
+        check(!settings.calls.contains("key") && !sheet.calls.contains("key") && nested.calls.last == "key",
+              "the innermost sheet has the focus")
+
+        let link = SettingsLink.shared
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        open.arguments = ["30"]
+        try! open.run()
+        defer { link.process = nil; open.terminate() }
+        link.process = open
+        var activated = 0, panelsClosed = 0
+        link.beforeShow = { panelsClosed += 1 }
+        defer { link.beforeShow = {} }
+        link.reopen { activated += 1 }
+        check(panelsClosed == 1, "opening the App again closes the panel, which floats above Settings (§174)")
+        check(activated == 0, "with Settings open, opening the App again leaves the focus to the settings process")
+        print("PASS opening the App again keeps the focus on the sheet in Settings (§165)")
     }
 
     /// One source for the panel and Settings, and no sentence twice (§94.4).
@@ -979,6 +1672,87 @@ struct ConnectionsUITest {
         return view.subviews.lazy.compactMap(findScrollView).first
     }
 
+    /// Only the user name changed, the password left empty: saved, that was an
+    /// account that can never log in (§177). The keychain here is in memory.
+    @MainActor private static func checkUsernameNeedsItsPassword() {
+        let load = SecretVault.load, save = SecretVault.save, names = SecretVault.names
+        let read = SecretVault.readLegacy, has = SecretVault.hasLegacy
+        let account = KeychainStore.accountKey
+        var vault = ["alice@\(account)": "pw-a", "carol@\(account)": "pw-c"], old = ["dave@VPN-B"], reads = 0
+        SecretVault.load = { reads += 1; return .found(vault) }
+        SecretVault.save = { all, _ in vault = all; return true }
+        SecretVault.names = { Array(vault.keys) }
+        SecretVault.readLegacy = { _, _ in reads += 1; return nil }
+        SecretVault.hasLegacy = { old.contains("\($1)@\($0)") }
+        defer {
+            SecretVault.load = load; SecretVault.save = save; SecretVault.names = names
+            SecretVault.readLegacy = read; SecretVault.hasLegacy = has
+        }
+        func reset() {
+            var profile = Profile()
+            profile.server = "VPN-A"
+            ProfileStore.saveProfile(profile)
+            ProfileStore.saveUsername("alice")
+        }
+        func submit(_ username: String, server: String = "VPN-A", password: String = "") -> ActionDispatcher.Reply {
+            reset()
+            return ActionDispatcher.saveCredentialsFromUI(server: server, group: "", username: username, password: password)
+        }
+        for name in ["bob", "Alice", "alice2"] {
+            let reply = submit(name, server: "VPN-B")
+            check(!reply.ok && reply.message == "换了用户名，请同时填写密码",
+                  "another user name without its password is not saved: \(name) (\(reply.message ?? "saved"))")
+            check(ProfileStore.loadUsername() == "alice" && ProfileStore.loadProfile().server == "VPN-A" && vault.count == 2,
+                  "and nothing else of the form is saved either: \(name)")
+        }
+        for name in ["carol", "  carol\n"] {
+            check(submit(name).ok && ProfileStore.loadUsername() == "carol", "a user name whose password is stored may leave it empty")
+        }
+        for name in ["alice", " alice "] {
+            check(submit(name, server: "VPN-B").ok && ProfileStore.loadUsername() == "alice" && ProfileStore.loadProfile().server == "VPN-B",
+                  "the same user name, spaces around it or not, keeps its password")
+        }
+        check(submit("dave", server: "VPN-B").ok, "a password an older version kept for that server counts")
+        let elsewhere = submit("dave")
+        check(!elsewhere.ok && ProfileStore.loadUsername() == "alice", "but not for another server")
+        check(reads == 0, "asking whether a password is stored never reads one (no keychain question)")
+        check(submit("bob", password: "pw-b").ok && ProfileStore.loadUsername() == "bob" && vault["bob@\(account)"] == "pw-b"
+              && vault["alice@\(account)"] == "pw-a", "with a password the new user name is saved, the old one's is kept")
+        vault["bob@\(account)"] = nil
+        reads = 0 // storing a password reads the vault to add to it
+
+        // The field says what is needed for the name typed in it.
+        reset()
+        let host = NSHostingView(rootView: CredentialForm(showsStatus: true, certificatePreview: true).frame(width: 700, height: 900))
+        let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 700, height: 900), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        func fields(_ view: NSView) -> [NSTextField] { (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap(fields) }
+        func prompt(typing name: String) -> String {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            guard let field = fields(host).first(where: { $0.isEditable && !($0 is NSSecureTextField) }) else { fail("no user name field") }
+            field.stringValue = name
+            field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            host.layoutSubtreeIfNeeded()
+            return fields(host).compactMap { $0 as? NSSecureTextField }.first.map { $0.placeholderAttributedString?.string ?? $0.placeholderString ?? "" } ?? "none"
+        }
+        for (name, expected) in [("alice", "已保存，留空则不改"), ("bob", "必填"), ("carol", "已保存，留空则不改"), ("Alice", "必填")] {
+            let shown = prompt(typing: name)
+            check(shown == expected, "the password field follows the user name typed: \(name) (\(shown))")
+        }
+        let wizard = { (name: String) in
+            WizardLogic.validateAccount(WizardAccountDraft(server: "VPN-A", username: name, password: "", group: "",
+                hasSavedCredentials: ActionDispatcher.passwordStored(username: name, server: "VPN-A")))
+        }
+        check(wizard("bob") == "换了用户名，请同时填写密码" && wizard("carol") == nil && wizard(" alice ") == nil,
+              "the first-run guide asks for it the same way")
+        check(reads == 0, "drawing the form never reads a password")
+        print("PASS another user name needs its own password, and the field says so (§177)")
+    }
+
     @MainActor private static func checkWizard() {
         // 1. Visibility & completion rules (backward compatible with existing users).
         check(WizardLogic.shouldShowWizard(username: nil, wizardCompleted: false),
@@ -1044,6 +1818,8 @@ struct ConnectionsUITest {
         let missingServer = ActionDispatcher.saveCredentialsFromUI(server: " ", group: "", username: "alice", password: "pw")
         check(!missingServer.ok && missingServer.message == "请先添加并选择一台服务器" && ProfileStore.loadUsername() == nil,
               "failed credential save rejects empty server without writing username")
+
+        checkUsernameNeedsItsPassword()
 
         var cliReply: ActionDispatcher.Reply?
         ActionDispatcher.dispatch("config.set", args: ["key": "local.wizard_completed", "value": "on"], source: .cli) {
@@ -1196,6 +1972,9 @@ struct ConnectionsUITest {
         ProfileStore.saveAppSettings(settings)
         UserDefaults(suiteName: AppGroups.suiteName)?.synchronize()
         defer { UserDefaults.standard.removePersistentDomain(forName: AppGroups.suiteName) }
+        // Else HelperClient's own first save puts stale settings back over these.
+        check(ProfileStore.loadAppSettings().activeProxyRoutes.map(\.id) == [route.id],
+              "the settings just saved read back before the settings process starts")
         HelperClient.shared.applyRemoteSnapshot(#"{"state":4}"#)
         health.configure([route])
         link.startAppSide()

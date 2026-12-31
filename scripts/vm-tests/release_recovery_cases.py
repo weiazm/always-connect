@@ -198,64 +198,186 @@ def case_route_01(guest, output):
                 host.await_condition(18, "The App was still running after its quit", lambda: _app_pid(guest) is None)
                 _open_app(guest)
             (output / f"{action}-clean").touch()
-        return {**_guest_result(output, 15), "route_cleanup": observed}
+        result = {**_guest_result(output, 15), "route_cleanup": observed}
+        # Disarm the synthetic 480s fallback lease that cases_release_recovery.rb armed
+        # (reset-network.sh intentionally preserves an active independent fallback job).
+        with suppress(subprocess.SubprocessError):
+            guest.root("/bin/rm", "-f", host.FALLBACK_FILE, timeout=8)
+        with suppress(subprocess.SubprocessError):
+            guest.root("/bin/launchctl", "kill", "SIGTERM", host.FALLBACK_JOB, timeout=10)
+        host.await_condition(10, "The guarded guest run left a fallback registration", lambda: _fallback_clean(guest))
+        return result
 
 
 def case_rcv_02(guest, output):
+    from lifecycle_cases import _seeded_hold_account
     host = _host()
-    _seed_hold_account(guest)
     baseline = _idle_recovery_network(guest)
     _require_idle_recovery_network(guest, baseline)
     dns_key = "State:/Network/Service/utun999/DNS"
     reset = f"{SUPPORT}/network-fallback/reset-network.sh"
+    cfg_dir = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-rcv02.XXXXXXXX",
+                         capture_output=True, timeout=8).stdout.strip()
+    cfg_snap = f"{cfg_dir}/settings.json"
+    guest.call(guest.cli, "config", "export", cfg_snap, "--snapshot", timeout=12)
+    prev_user = guest.graphical_call(
+        "/bin/sh", "-c",
+        '/usr/bin/defaults read group.com.alwaysconnect.app username 2>/dev/null || printf "__UNSET__"',
+        timeout=8,
+    ).stdout.strip()
 
     def scutil(script):
         return subprocess.run(guest.root_args("/usr/sbin/scutil"), input=host.password() + "\n" + script,
                               capture_output=True, check=True, text=True, timeout=8).stdout.strip()
 
-    with _observe_detached_case(guest, output, "RCV-02"):
-        ready = _guest_marker(output, "ready", 60)
-        _require(ready["holding"] and _anchor_count(guest) > 0, "Guest never entered a firewall hold")
-        project_routes = _synthetic_routes(_routes(guest))
-        _require(bool(project_routes), "The held guest had no proxy routes to recover")
-        _lease(guest, _boot(guest))
-        _require(scutil(f"show {dns_key}\nquit\n") == "No such key", "The injected DNS key was already present")
-        try:
-            scutil(f"open\nd.init\nd.add ServerAddresses * 192.0.2.53\nset {dns_key}\nclose\nquit\n")
-            _require("192.0.2.53" in scutil(f"show {dns_key}\nquit\n"), "The stale project DNS entry was not installed")
-            old_app = _app_pid(guest)
-            _require(old_app is not None, "The App exited before the standalone reset")
-            # A paused App cannot answer the standalone script or clean the
-            # fault itself. Always unpause it if the reset didn't terminate it.
-            guest.root("/bin/kill", "-STOP", str(old_app))
+    try:
+        with _seeded_hold_account(guest), _observe_detached_case(guest, output, "RCV-02"):
+            ready = _guest_marker(output, "ready", 60)
+            _require(ready["holding"] and _anchor_count(guest) > 0, "Guest never entered a firewall hold")
+            project_routes = _synthetic_routes(_routes(guest))
+            _require(bool(project_routes), "The held guest had no proxy routes to recover")
+            _lease(guest, _boot(guest))
+            _require(scutil(f"show {dns_key}\nquit\n") == "No such key", "The injected DNS key was already present")
             try:
-                result = guest.root("/bin/bash", reset, timeout=65)
+                scutil(f"open\nd.init\nd.add ServerAddresses * 192.0.2.53\nset {dns_key}\nclose\nquit\n")
+                _require("192.0.2.53" in scutil(f"show {dns_key}\nquit\n"), "The stale project DNS entry was not installed")
+                old_app = _app_pid(guest)
+                _require(old_app is not None, "The App exited before the standalone reset")
+                # A paused App cannot answer the standalone script or clean the
+                # fault itself. Always unpause it if the reset didn't terminate it.
+                guest.root("/bin/kill", "-STOP", str(old_app))
+                try:
+                    result = guest.root("/bin/bash", reset, timeout=65)
+                finally:
+                    if _app_pid(guest) == old_app:
+                        guest.root("/bin/kill", "-CONT", str(old_app))
+                clean = _idle_recovery_network(guest)
+                _require_idle_recovery_network(guest, clean, after_reset=True)
+                _require(_no_route_residue(guest, baseline["routes_v4"], project_routes), "Standalone reset left project routes")
+                _require(scutil(f"show {dns_key}\nquit\n") == "No such key", "Standalone reset left the stale DNS entry")
+                after = _app_pid(guest)
+                host.batch.write_report(output / "route-observation.json", {
+                    "old_app_pid": old_app, "app_pid_after_reset": after,
+                    "reset_logged_app_stop": "stop AlwaysConnect App" in result.stdout,
+                    "pf_route_dns_clean": True, "https_status": _https(guest),
+                })
+                _require(after is None, "The standalone reset left the paused App running or started a new one")
+                public = _https(guest)
+                (output / "standalone-reset-complete").touch()
+                offline = _guest_result(output, 20)
             finally:
-                if _app_pid(guest) == old_app:
-                    guest.root("/bin/kill", "-CONT", str(old_app))
-            clean = _idle_recovery_network(guest)
-            _require_idle_recovery_network(guest, clean, after_reset=True)
-            _require(_no_route_residue(guest, baseline["routes_v4"], project_routes), "Standalone reset left project routes")
-            _require(scutil(f"show {dns_key}\nquit\n") == "No such key", "Standalone reset left the stale DNS entry")
-            after = _app_pid(guest)
-            host.batch.write_report(output / "route-observation.json", {
-                "old_app_pid": old_app, "app_pid_after_reset": after,
-                "reset_logged_app_stop": "stop AlwaysConnect App" in result.stdout,
-                "pf_route_dns_clean": True, "https_status": _https(guest),
-            })
-            _require(after is None, "The standalone reset left the paused App running or started a new one")
-            public = _https(guest)
-            (output / "standalone-reset-complete").touch()
-            offline = _guest_result(output, 20)
-        finally:
+                with suppress(subprocess.SubprocessError):
+                    scutil(f"open\nremove {dns_key}\nclose\nquit\n")
+            _open_app(guest)
+            status = _status(guest)
+            _require(status["connection"]["state"] == "disconnected" and not status["drop_protection"]["holding"],
+                     "The restarted App did not reflect the recovered network")
+            panel = _open_panel(guest)
+            host.await_condition(10, "The panel did not report an inactive connection after the reset",
+                                 lambda: any("未连接" in "".join(row["text"].split()) for row in panel()))
+            # Restore baseline settings (turns off fixture proxy/egress left saved before reset)
+            # and restore group username modified by release_prepare_hold so reuse_gate sees clean private config.
+            guest.call(guest.cli, "egress", "set", "off", timeout=12)
+            guest.call(guest.cli, "split", "proxy", "off", timeout=12)
+            guest.call(guest.cli, "config", "import", cfg_snap, "--snapshot", timeout=12)
+            if prev_user == "__UNSET__":
+                guest.graphical_call(
+                    "/bin/sh", "-c",
+                    '/usr/bin/defaults delete group.com.alwaysconnect.app username >/dev/null 2>&1 || true',
+                )
+            else:
+                guest.graphical_call("/usr/bin/defaults", "write", "group.com.alwaysconnect.app",
+                                     "username", "-string", prev_user)
+            host.await_condition(10, "RCV-02 cleanup did not restore idle proxy/egress state",
+                                 lambda: (st := _status(guest)) and not st["split"]["proxy_running"] and not st["egress"]["active"])
+            # Disarm the synthetic 125s fallback lease that cases_release_recovery.rb armed
+            # without unloading the LaunchDaemon (delete deadline.json, then SIGTERM worker).
             with suppress(subprocess.SubprocessError):
-                scutil(f"open\nremove {dns_key}\nclose\nquit\n")
-        _open_app(guest)
-        status = _status(guest)
-        _require(status["connection"]["state"] == "disconnected" and not status["drop_protection"]["holding"],
-                 "The restarted App did not reflect the recovered network")
-        panel = _open_panel(guest)
-        host.await_condition(10, "The panel did not report an inactive connection after the reset",
-                             lambda: any("未连接" in "".join(row["text"].split()) for row in panel()))
-        return {**offline, "https_status": public, "pf_clean": True, "routes_clean": True, "dns_clean": True,
-                "panel_disconnected": True}
+                guest.root("/bin/rm", "-f", host.FALLBACK_FILE, timeout=8)
+            with suppress(subprocess.SubprocessError):
+                guest.root("/bin/launchctl", "kill", "SIGTERM", host.FALLBACK_JOB, timeout=10)
+            host.await_condition(8, "RCV-02 teardown did not disarm synthetic fallback", lambda: _fallback_clean(guest))
+            return {**offline, "https_status": public, "pf_clean": True, "routes_clean": True, "dns_clean": True,
+                    "panel_disconnected": True}
+    finally:
+        with suppress(subprocess.SubprocessError):
+            guest.call("/bin/rm", "-rf", cfg_dir, timeout=8)
+
+
+def case_flt_05(guest, output):
+    """Real-guest verification of §145.4 emergency recovery hardening:
+    1) Root ignores hostile TMPDIR and hostile ALWAYSCONNECT_RESET_CMD_TIMEOUT.
+    2) A SIGTERM-ignoring hung auxiliary command (dscacheutil) is bounded without
+       blocking on wait; real kernel PF is cleared and HTTPS recovers <= 15 s.
+    """
+    host = _host()
+    reset = "/Applications/AlwaysConnect.app/Contents/Resources/reset-network.sh"
+    evil_tmp = "/tmp/ac-flt05-user-tmpdir"
+    pwn_marker = "/private/tmp/ac-flt05-pwn-timeout"
+    hang_bin = "/private/var/root/ac-flt05-hang-bin"
+    anchor = "com.apple/300.AlwaysConnect"
+
+    baseline = _idle_recovery_network(guest)
+    _require_idle_recovery_network(guest, baseline)
+    guest.call("/bin/rm", "-rf", evil_tmp, timeout=5)
+    guest.call("/bin/mkdir", "-p", evil_tmp, timeout=5)
+    guest.root("/bin/rm", "-rf", pwn_marker, hang_bin, timeout=5)
+    try:
+        # Install a real kernel blocking rule in our PF anchor + guard.json.
+        pf_load = (
+            "set -e\n"
+            f"tok=$(/sbin/pfctl -E 2>&1 | sed -n 's/.*Token : \\([0-9]*\\).*/\\1/p' | head -n 1)\n"
+            # Allow loopback and RFC1918 LAN (matching core/src/pf.rs) so the guest's
+            # gvproxy SSH link survives while all public egress is blocked by kernel PF.
+            f"printf 'pass out quick on lo0 all\\npass out quick to {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} no state\\nblock drop out quick all\\n' | /sbin/pfctl -a {anchor} -f -\n"
+            f"mkdir -p '{SUPPORT}'\n"
+            f"printf '{{\"bootSession\":\"B\",\"token\":\"%s\",\"holder\":\"own:1\",\"connected\":false}}\\n' \"$tok\" > '{SUPPORT}/guard.json'\n"
+            f"mkdir -p '{hang_bin}' && chmod 700 '{hang_bin}'\n"
+            f"printf '#!/bin/bash\\ntrap \"\" TERM\\nsleep 30\\n' > '{hang_bin}/dscacheutil'\n"
+            f"chmod 755 '{hang_bin}/dscacheutil'\n"
+        )
+        guest.root("/bin/bash", "-c", pf_load, timeout=15)
+        _require(_anchor_count(guest) > 0, "Real kernel PF anchor did not arm before reset-network.sh")
+
+        t0 = time.monotonic()
+        res = guest.root(
+            "/usr/bin/env",
+            f"TMPDIR={evil_tmp}",
+            f"ALWAYSCONNECT_RESET_CMD_TIMEOUT=a[$(touch {pwn_marker})]",
+            f"PATH={hang_bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "/bin/bash",
+            reset,
+            timeout=25,
+        )
+        elapsed = time.monotonic() - t0
+        out_text = (res.stdout or "") + (res.stderr or "")
+        anchor_after = _anchor_count(guest)
+        public = _https(guest)
+        evil_entries = guest.call("/bin/ls", "-A", evil_tmp, capture_output=True, timeout=5).stdout.strip()
+        pwn_absent = _file_absent(guest, pwn_marker)
+        host.batch.write_report(output / "flt05-observation.json", {
+            "elapsed_seconds": round(elapsed, 2),
+            "anchor_after": anchor_after,
+            "https_status": public,
+            "evil_tmpdir_entries": evil_entries,
+            "pwn_marker_absent": pwn_absent,
+            "summary_logged": "以下步骤未能完成或已超时" in out_text,
+        })
+        _require(anchor_after == 0, f"Kernel PF anchor still had {anchor_after} rules after bounded reset")
+        _require(200 <= public < 400, f"Public HTTPS did not recover after bounded reset (status={public})")
+        _require(elapsed <= 15.0, f"Emergency reset with hung dscacheutil exceeded 15 s ({elapsed:.2f}s)")
+        _require(not evil_entries, f"Root reset-network.sh wrote into user TMPDIR: {evil_entries}")
+        _require(pwn_absent, "Hostile ALWAYSCONNECT_RESET_CMD_TIMEOUT executed as root")
+        _require("以下步骤未能完成或已超时" in out_text, "Failed/timed-out summary was not reported")
+        return {
+            "elapsed_seconds": round(elapsed, 2),
+            "anchor_after": anchor_after,
+            "https_status": public,
+            "tmpdir_clean": True,
+            "timeout_env_ignored": True,
+        }
+    finally:
+        with suppress(subprocess.SubprocessError):
+            guest.root("/sbin/pfctl", "-a", anchor, "-F", "all", timeout=8)
+        with suppress(subprocess.SubprocessError):
+            guest.root("/bin/rm", "-rf", hang_bin, pwn_marker, evil_tmp, f"{SUPPORT}/guard.json", timeout=8)

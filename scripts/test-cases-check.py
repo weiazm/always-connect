@@ -31,7 +31,7 @@ RUNNER = "scripts/vm-tests"
 CASE_ID = re.compile(r"(?:[A-Z]+-)+[0-9]{2}")
 VM_METHODS = {"vm", "vm-approx"}
 ISOLATIONS = ("shared", "relaunch", "fresh-clone", "fresh-base")
-FRESH_BASE = {"SVC-01", "SVC-02", "SVC-07", "UNI-02", "UNI-05", "UPD-03", "SEC-02", "SEC-03", "WIZ-03"}
+FRESH_BASE = {"SVC-01", "SVC-02", "SVC-07", "UNI-02", "UNI-05", "UPD-05", "MIG-05", "MIG-06", "MIG-07", "SEC-02", "SEC-03", "WIZ-03", "PERF-01"}
 FIXTURE_DEPENDENCIES = {
     "product_probe": {"dns"}, "dns_control": {"dns"}, "dns_switch": {"dns", "fault_worker"},
     "hysteria_rejections": {"hysteria_vault"}, "direct_origin_udp": {"direct_origin"},
@@ -56,10 +56,11 @@ end
 puts JSON.generate(entries)
 """
 PRIORITIES = ("P0", "P1", "P2")
+TIERS = ("fast", "release", "long")
 # The group method each case method runs under.
 GROUP_METHOD = {"vm": "vm", "vm-approx": "vm", "mock": "mock", "real": "real", "host": "host"}
 COMMON = {"id", "feature", "type", "priority", "method", "group", "title", "refs", "notes", "actions",
-          "entry", "isolation", "requires", "cuts_network", "timeout_sec", "tags"}
+          "entry", "isolation", "requires", "cuts_network", "timeout_sec", "tags", "tier"}
 ALLOWED = {
     "vm": COMMON | {"harness", "steps", "expect"},
     "vm-approx": COMMON | {"harness", "steps", "expect"},
@@ -217,6 +218,8 @@ class Registry:
                     self.error(case, f"fixture {name!r} requires {', '.join(sorted(dependencies - required))}")
         if "tags" in case and not strings(case["tags"]):
             self.error(case, "tags must be a non-empty list of strings")
+        if "tier" in case and case["tier"] not in TIERS:
+            self.error(case, f"tier must be one of {', '.join(TIERS)}")
 
         entry = case.get("entry")
         if method in VM_METHODS:

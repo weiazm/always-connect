@@ -146,6 +146,46 @@ struct DropHistoryTest {
         let sleepData = try! JSONEncoder().encode(history)
         check((try? JSONDecoder().decode([DropRecord].self, from: sleepData)) == history, "sleep records round trip")
 
+        // 11 repeated dark wakes (10 cycles) fold into one sleep record; clock rollback stays non-negative (SIM-04)
+        var darkSleeper = DropEpisodeTracker()
+        var darkHistory: [DropRecord] = []
+        darkSleeper.noteSleep(now: at(30_000))
+        for cycle in 0..<10 {
+            let start = 30_100 + TimeInterval(cycle * 20)
+            _ = darkSleeper.handle(.reconnecting, previous: .connected, engine: "own", retries: 0, now: at(start))
+            if let done = darkSleeper.handle(.connected, previous: .reconnecting, engine: "own", retries: 0, now: at(start + 2)) {
+                darkHistory = DropRecord.appending(done, to: darkHistory)
+            }
+            darkSleeper.noteSleep(now: at(start + 5))
+        }
+        check(darkHistory.count == 1 && darkHistory[0].sleepDropCount == 10 && darkHistory[0].durationSeconds == 20,
+              "10 dark wakes fold into 1 sleep record (got count=\(darkHistory.count) drops=\(darkHistory.first?.sleepDropCount ?? -1))")
+        darkSleeper.noteWake(now: at(30_400))
+        // After wake grace (120s), a drop while clock rolls back 1 hour stays non-negative and separate.
+        _ = darkSleeper.handle(.reconnecting, previous: .connected, engine: "own", retries: 0, now: at(35_000))
+        let rolledBack = darkSleeper.handle(.connected, previous: .reconnecting, engine: "own", retries: 0, now: at(31_400))
+        if let rolledBack { darkHistory = DropRecord.appending(rolledBack, to: darkHistory) }
+        check(darkHistory.count == 2 && darkHistory.last!.sleepSince == nil && darkHistory.last!.durationSeconds >= 0,
+              "clock rollback drop stays separate and non-negative (dur=\(darkHistory.last?.durationSeconds ?? -1))")
+
+        // 12 SLP-01 regression (DESIGN §125.5): control `drops` payload exposes each record's id
+        // so `drops delete <id>` can delete a single listed record while retaining siblings.
+        var list = [r1!, r2!, r3b]
+        let payloads = list.map { $0.controlPayload(redactedReason: $0.failureReason) }
+        let listedIds = payloads.compactMap { $0["id"] as? String }
+        check(listedIds.count == 3 && listedIds == list.map(\.id.uuidString),
+              "drops control payload exposes every record's UUID id (got \(listedIds))")
+        let targetId = UUID(uuidString: listedIds[1])
+        check(targetId == r2!.id, "listed id parses back as the exact DropRecord UUID")
+        check(UUID(uuidString: "not-a-uuid") == nil, "invalid UUID rejected for drops delete")
+        list.removeAll { $0.id == targetId }
+        check(list.map(\.id) == [r1!.id, r3b.id], "deleting by listed id removes only that record")
+        let missingId = UUID()
+        list.removeAll { $0.id == missingId }
+        check(list.count == 2, "deleting a non-existent UUID leaves existing records intact")
+        list.removeAll()
+        check(list.isEmpty, "drops clear leaves an empty list")
+
         print("FAILURES=\(failures)")
         exit(failures == 0 ? 0 : 1)
     }

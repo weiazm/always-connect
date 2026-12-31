@@ -551,10 +551,9 @@ pub(crate) struct ProxyExpected {
 }
 
 pub(crate) fn proxy_tunnel(status: Option<&crate::split_proxy::tunnel::Status>, needed: bool) -> Item {
-    let id = "proxy.tun";
     let title = "分流代理网卡";
-    if !needed { return Item::new(id, title, false, "当前没有需要转发的规则").info(); }
-    let Some(status) = status else { return Item::new(id, title, false, "代理网卡尚未就绪"); };
+    if !needed { return Item::new("proxy.tun", title, false, "当前没有需要转发的规则").info(); }
+    let Some(status) = status else { return Item::new("proxy.tun", title, false, "代理网卡尚未就绪"); };
     let ready = status.ready && status.routes_confirmed && status.probe_ok == Some(true);
     let detail = if status.probe_ok == Some(false) { "代理网卡自检失败".to_owned() }
         else if !status.ready || !status.routes_confirmed { "代理网卡或实际路由未确认".to_owned() }
@@ -755,7 +754,7 @@ pub(crate) fn read_routes(limit: Duration) -> Output {
 }
 
 fn read_bounded(path: &str, args: &[String], limit: Duration, cap: usize) -> Output {
-    read_bounded_command(Command::new(path).args(args), limit, cap)
+    read_bounded_command(Command::new(crate::child_io::system_tool(path)).args(args), limit, cap)
 }
 
 pub(crate) fn read_bounded_command(command: &mut Command, limit: Duration, cap: usize) -> Output {

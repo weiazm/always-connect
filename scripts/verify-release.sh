@@ -17,10 +17,11 @@ VERSION=${TAG#v}
 ARCHS=("$@")
 [ ${#ARCHS[@]} -gt 0 ] || ARCHS=("$(uname -m)")
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 PIN=$(sed -n 's/.*ALWAYSCONNECT_RELEASE_SIGNER:-\([0-9a-f]*\)}.*/\1/p' "$ROOT/install.sh")
 [ ${#PIN} -eq 40 ]
-for ARCH in "${ARCHS[@]}"; do
+for ARCH in ${ARCHS[@]+"${ARCHS[@]}"}; do
     ZIP="$ROOT/.local-build/AlwaysConnect-$VERSION-macos-$ARCH.zip"
     (cd "$(dirname "$ZIP")" && shasum -a 256 -c "$(basename "$ZIP").sha256")
     mkdir "$WORK/$ARCH"
@@ -52,12 +53,13 @@ if [ "${ALWAYSCONNECT_SOURCES_ELSEWHERE:-}" = 1 ]; then
     # The release's Intel job: the publish job checks the archive against
     # both packages (DESIGN.md §79.3).
     echo "Packaged ${ARCHS[*]}: verified (source archive checked by the publish job)"
+    DONE=1
     exit 0
 fi
 TAR="$ROOT/.local-build/AlwaysConnect-$VERSION-third-party-sources.tar.gz"
 test -s "$TAR"
 tar -xzOf "$TAR" "third-party-sources-$VERSION/SOURCES" > "$WORK/archive-SOURCES"
-for ARCH in "${ARCHS[@]}"; do
+for ARCH in ${ARCHS[@]+"${ARCHS[@]}"}; do
     for KIND in openconnect proxy-engine; do
         LIST="$WORK/$ARCH/AlwaysConnect.app/Contents/Resources/$KIND/SOURCES"
         BODY=$(tail -n +2 "$LIST" | awk 'NF')
@@ -73,3 +75,4 @@ done
 tar -tzf "$TAR" | grep -q "third-party-sources-$VERSION/proxy-engine/sing-box-.*-gomod-proxy\.tar\.gz$" \
     || { echo "missing pinned Go module proxy cache in third-party source archive" >&2; exit 1; }
 echo "Packaged ${ARCHS[*]}: verified"
+DONE=1

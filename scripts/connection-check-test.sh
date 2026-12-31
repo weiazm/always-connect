@@ -5,13 +5,15 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 (cd "$ROOT/core" && cargo build --release --quiet)
 sources=("$ROOT/Sources/App/Reachability.swift" "$ROOT/Sources/App/OnDemand.swift")
-swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library "${sources[@]}" "$ROOT/core/scripts/ReachabilityTest.swift" \
+swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library ${sources[@]+"${sources[@]}"} "$ROOT/core/scripts/ReachabilityTest.swift" \
     "$ROOT/core/target/release/libalwaysconnect_core.a" -o "$WORK/test"
 "$WORK/test"
 swiftc -O -parse-as-library "$ROOT/Sources/Shared/Models.swift" \
     "$ROOT/Sources/App/DiagnosticCheckupPolicy.swift" \
     "$ROOT/core/scripts/CheckupReplyTest.swift" -o "$WORK/checkup-reply-test"
 "$WORK/checkup-reply-test"
+DONE=1

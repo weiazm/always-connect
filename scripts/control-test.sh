@@ -5,7 +5,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d /tmp/ac-control.XXXXXX)
 . "$ROOT/scripts/lib-test-identity.sh"
-trap 'test_identity_cleanup; rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; test_identity_cleanup; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 
 swiftc -O -parse-as-library \
     "$ROOT/Sources/Shared/ClientRequirement.swift" "$ROOT/Sources/App/ControlClient.swift" \
@@ -295,3 +296,4 @@ finally:
 
 print("PASS control socket, signatures, read/write dispatch, snapshots and guarded tests")
 PY
+DONE=1

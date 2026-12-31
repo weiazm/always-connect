@@ -235,6 +235,65 @@ let timer = Timer.publish(every: period(tolerance: 1), /* tolerance: 0.4 */ on: 
                 self.assertIn("fixed temporary path", errors[0])
                 self.put(path, before)
 
+    def test_production_code_cannot_use_test_tool_stubs(self):
+        cases = (
+            ("Sources/App/Leak.swift", '@_silgen_name("ac_test_set_tool_root") func x(_ p: UnsafePointer<CChar>) -> UInt32\n', "production App"),
+            ("Sources/App/LeakEnv.swift", 'let r = TestEnvOverrides.value("ALWAYSCONNECT_TEST_ROOT")\n', "production App"),
+            ("Sources/Helper/Leak.swift", '@_silgen_name("ac_test_set_tool_root") func x(_ p: UnsafePointer<CChar>) -> UInt32\n', "production Helper"),
+            ("core/src/control/leak.rs", 'fn f() { let _ = crate::child_io::set_test_tool_root(None); }\n', "CLI control code"),
+            ("core/src/child_io.rs", 'fn f() { let _ = std::env::var_os("ALWAYSCONNECT_TEST_ROOT"); }\n', "child_io must not read ALWAYSCONNECT_TEST_ROOT"),
+        )
+        for path, source, expected in cases:
+            with self.subTest(path=path):
+                self.put(path, source)
+                errors = guard.check(self.root)
+                self.assertTrue(any(expected in e for e in errors), f"expected {expected!r} in {errors}")
+                (self.root / path).unlink()
+        self.put("project.yml", "run: cargo build --release --features test-stubs\n")
+        errors = guard.check(self.root)
+        self.assertTrue(any("production build must not enable test-stubs" in e for e in errors), errors)
+
+    def test_unregistered_alwaysconnect_env_var_and_direct_app_env_read_fail(self):
+        self.put("Sources/App/Sneaky.swift", 'let x = TestEnvOverrides.value("ALWAYSCONNECT_SNEAKY_BACKDOOR")\n')
+        errors = guard.check(self.root)
+        self.assertTrue(any("ALWAYSCONNECT_SNEAKY_BACKDOOR" in e for e in errors), errors)
+
+        self.put("Sources/App/Sneaky.swift", 'let x = ProcessInfo.processInfo.environment["HOME"]\n')
+        errors = guard.check(self.root)
+        self.assertTrue(any("ProcessInfo.processInfo.environment" in e for e in errors), errors)
+
+        self.put("Sources/App/Sneaky.swift", "")
+        self.put("core/src/sneaky.rs", 'fn f() { let _ = std::env::var("ALWAYSCONNECT_UNREGISTERED"); }\n')
+        errors = guard.check(self.root)
+        self.assertTrue(any("ALWAYSCONNECT_UNREGISTERED" in e for e in errors), errors)
+
+    def test_production_build_configs_cannot_enable_test_env_flags(self):
+        self.put("scripts/build-local.sh", "cargo build --release --features test-stubs\nswiftc -D ALWAYSCONNECT_TEST_ENV\n")
+        errors = guard.check(self.root)
+        self.assertTrue(any("test-stubs" in e for e in errors), errors)
+        self.assertTrue(any("ALWAYSCONNECT_TEST_ENV" in e for e in errors), errors)
+
+    def test_every_checkup_item_id_must_be_registered_in_diagnostics(self):
+        self.put("core/src/diagnostics.rs", 'const IDS: &[&str] = &["proxy.dns", "connection.neighbors", "probe.dns"];\n')
+        self.put("core/src/network_check.rs", 'fn ok() { let _ = Item::new("proxy.dns", "x", true, "d"); }\n')
+        self.put("core/src/leak_probe.rs", 'fn row(id: &str) { let _ = Item::new(id, "x", true, "d"); }\nfn p() { row("probe.dns"); }\n')
+        self.put("Sources/App/Check.swift", 'let _ = LeakCheckItem(id: "connection.neighbors", item: "x", passed: true, detail: "d")\n')
+        self.assertEqual(guard.check(self.root), [])
+
+        self.put("core/src/network_check.rs",
+                 'fn bad1() { let _ = Item::new("proxy.missing", "x", false, "d"); }\n'
+                 'fn bad2(v: &str) { let _ = Item::observed(v, "x", None, "d"); }\n')
+        self.put("core/src/leak_probe.rs",
+                 'fn row(id: &str) { let _ = Item::new(id, "x", true, "d"); }\n'
+                 'fn p() { row("probe.missing"); }\n')
+        self.put("Sources/App/Check.swift",
+                 'let _ = LeakCheckItem(id: "ui.missing", item: "x", passed: false, detail: "d")\n')
+        errors = guard.check(self.root)
+        self.assertTrue(any("proxy.missing" in e for e in errors), errors)
+        self.assertTrue(any("must pass a literal checkup id" in e for e in errors), errors)
+        self.assertTrue(any("probe.missing" in e for e in errors), errors)
+        self.assertTrue(any("ui.missing" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

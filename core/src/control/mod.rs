@@ -151,13 +151,19 @@ impl Action {
             return Err(Error::usage("等待时间须为 0 到 86400 秒"));
         }
         if self.id == RUN.id {
+            let valid_timeout = args
+                .get("timeout")
+                .map_or(true, |v| v.as_i64().is_some_and(|n| (1..=115).contains(&n)));
             match args.get("operation").and_then(Value::as_str) {
                 Some("arm")
-                    if args
-                        .get("deadline")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|n| n > 0) => {}
-                Some("disarm" | "recover") if !args.contains_key("deadline") => {}
+                    if !args.contains_key("timeout")
+                        && args
+                            .get("deadline")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|n| n > 0) => {}
+                Some("disarm")
+                    if !args.contains_key("deadline") && !args.contains_key("timeout") => {}
+                Some("recover") if !args.contains_key("deadline") && valid_timeout => {}
                 _ => return Err(Error::usage("无效的断网兜底请求")),
             }
         }
@@ -177,6 +183,7 @@ const RUN: Action = Action {
             values: &["arm", "disarm", "recover"],
         },
         Arg::positional("deadline", "int", false),
+        Arg::positional("timeout", "int", false),
     ],
     kind: "write",
     human: "none",
@@ -463,6 +470,7 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
         let pause_reason = status["connection"]["pause_reason"].as_str();
         let state = match status["connection"]["state"].as_str() {
             Some("connected") => "已连接",
+            Some("disconnecting") => "正在断开",
             Some("disconnected") => "已断开",
             Some("connecting") => "连接中",
             Some("authenticating") => "正在登录",
@@ -473,7 +481,11 @@ fn render(action: &str, value: &Value, json_mode: bool) -> String {
             _ => "连接状态未知",
         };
         let holding = if status["drop_protection"]["holding"] == true {
-            " · 网络已拦截"
+            if status["drop_protection"]["confirmed"] == false {
+                " · 正在确认断线保护"
+            } else {
+                " · 网络已拦截"
+            }
         } else {
             ""
         };
@@ -600,7 +612,9 @@ pub extern "C" fn ac_control_status_label(kind: *const c_char, text: *const c_ch
         Some("version") => output(crate::diagnostics::version(&Value::from(text))),
         Some("detail") => output(crate::diagnostics::detail(&Value::from(text)).into_owned()),
         Some("own_login_failure") => crate::oc_engine::login_failure_detail(text)
-            .map(output).unwrap_or(std::ptr::null_mut()),
+            .map(output)
+            .or_else(|| crate::app_notice::is_expired_client_cert_notice(text).then(|| output(text)))
+            .unwrap_or(std::ptr::null_mut()),
         Some("egress_path") => {
             use crate::egress_control::EgressPath;
             let label = match EgressPath::parse(text) {
@@ -759,10 +773,24 @@ mod tests {
         assert!(matches_wait(&status, "holding"));
         assert!(matches_wait(&status, "disconnected"));
         assert!(!matches_wait(&status, "direct"));
+        let disconnecting = json!({"connection":{"engine":"own","state":"disconnecting"},"drop_protection":{"holding":false}});
+        assert!(!matches_wait(&disconnecting, "disconnected"));
+        assert!(!matches_wait(&disconnecting, "direct"));
+        assert_eq!(
+            render("status", &json!({"ok":true,"result":disconnecting}), false),
+            "Cisco · 正在断开"
+        );
         let response = json!({"ok":true,"result":status});
         assert_eq!(
             render("status", &response, false),
             "Cisco · 已断开 · 网络已拦截"
+        );
+        let unconfirmed = json!({"connection":{"engine":"own","state":"reconnecting"},"drop_protection":{"on":true,"holding":true,"confirmed":false}});
+        assert!(matches_wait(&unconfirmed, "holding"));
+        assert!(!matches_wait(&unconfirmed, "direct"));
+        assert_eq!(
+            render("status", &json!({"ok":true,"result":unconfirmed}), false),
+            "Cisco · 正在重连 · 正在确认断线保护"
         );
         let cut_off = json!({"ok":true,"result":{"connection":{"state":"connected"},"network":"down"}});
         assert_eq!(render("status", &cut_off, false), "Cisco · 已连接 · 上不了网");
@@ -947,5 +975,88 @@ mod tests {
         );
         assert!(truncated.contains("包含多个版本的改动"));
         assert!(truncated.contains("更早的改动见发布页"));
+    }
+
+    #[test]
+    fn boundary_input_cli_and_wire_edges() {
+        // 1. Oversized wire message (> MAX_MESSAGE = 1 MiB) rejected.
+        let huge_val = "x".repeat(MAX_MESSAGE + 64);
+        let huge_wire = format!(r#"{{"v":{PROTOCOL},"action":"server.select","args":{{"name":"{huge_val}"}}}}"#);
+        assert!(validate_wire(&huge_wire).is_err(), ">1 MiB wire message must be rejected");
+
+        // 2. Raw newline in wire frame rejected.
+        let multiline_wire = format!(
+            "{{\"v\":{PROTOCOL},\"action\":\"status\",\"args\":{{}}}}\n{{\"v\":{PROTOCOL},\"action\":\"disconnect\",\"args\":{{}}}}"
+        );
+        assert!(validate_wire(&multiline_wire).is_err(), "multi-line wire frame must be rejected");
+
+        // 3. Embedded NUL byte (\0 / \u0000) in string and path args rejected.
+        let nul_wire = format!(r#"{{"v":{PROTOCOL},"action":"server.select","args":{{"name":"vpn\u0000evil"}}}}"#);
+        assert!(validate_wire(&nul_wire).is_err(), "JSON \\u0000 in string arg must be rejected");
+        let nul_path = format!(r#"{{"v":{PROTOCOL},"action":"config.import","args":{{"path":"/tmp/a\u0000b.toml"}}}}"#);
+        assert!(validate_wire(&nul_path).is_err(), "JSON \\u0000 in path arg must be rejected");
+
+        // 4. Deeply nested JSON (200 levels) hits recursion limit cleanly without stack overflow.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert!(validate_wire(&deep).is_err(), "deeply nested JSON must be rejected safely");
+
+        // 5. CLI args with huge valid value (64KB), newline, quotes, CJK, and emoji serialize to valid single-line JSON.
+        let big_64k = "a".repeat(65_536);
+        let req = parse_argv(&["server.select".into(), big_64k.clone()])
+            .expect("64KB single arg under 1 MiB parses");
+        assert_eq!(req.args["name"].as_str(), Some(big_64k.as_str()));
+
+        let with_nl = "line1\nline2\r\n\"中文\"🔑";
+        let req_nl = parse_argv(&["server.select".into(), with_nl.into()])
+            .expect("CLI arg with newline is JSON-escaped on wire");
+        let wire = serde_json::to_string(&req_nl).unwrap();
+        assert!(!wire.contains('\n') && !wire.contains('\r'), "wire JSON must stay single-line");
+        let (_, validated) = validate_wire(&wire).expect("JSON-escaped wire validates");
+        assert_eq!(validated.args["name"].as_str(), Some(with_nl));
+
+        // 6. CLI arg containing raw NUL byte rejected.
+        assert!(parse_argv(&["server.select".into(), "bad\0name".into()]).is_err());
+    }
+
+    #[test]
+    fn run_recover_accepts_bounded_timeout_and_rejects_invalid_timeout() {
+        let ok = format!(
+            r#"{{"v":{PROTOCOL},"action":"run","args":{{"operation":"recover","timeout":12}}}}"#
+        );
+        let (_, req) = validate_wire(&ok).expect("run recover with bounded timeout must validate");
+        assert_eq!(req.args["timeout"].as_i64(), Some(12));
+
+        let no_timeout = format!(
+            r#"{{"v":{PROTOCOL},"action":"run","args":{{"operation":"recover"}}}}"#
+        );
+        assert!(validate_wire(&no_timeout).is_ok(), "run recover without timeout remains valid");
+
+        for bad in [
+            format!(r#"{{"v":{PROTOCOL},"action":"run","args":{{"operation":"recover","timeout":0}}}}"#),
+            format!(r#"{{"v":{PROTOCOL},"action":"run","args":{{"operation":"recover","timeout":116}}}}"#),
+            format!(r#"{{"v":{PROTOCOL},"action":"run","args":{{"operation":"disarm","timeout":10}}}}"#),
+            format!(r#"{{"v":{PROTOCOL},"action":"run","args":{{"operation":"arm","deadline":9999999999,"timeout":10}}}}"#),
+        ] {
+            assert!(validate_wire(&bad).is_err(), "invalid run timeout must be rejected: {bad}");
+        }
+    }
+
+    #[test]
+    fn drops_commands_parse_and_render_record_ids() {
+        let id = "A43E7072-94C8-4420-845B-79A4AA141177";
+        let del = parse_argv(&["drops".into(), "delete".into(), id.into()]).unwrap();
+        assert_eq!(del.action, "drops.delete");
+        assert_eq!(del.args["id"], id);
+        assert!(parse_argv(&["drops".into(), "delete".into()]).is_err(), "missing id must fail usage");
+        assert_eq!(parse_argv(&["drops".into(), "clear".into()]).unwrap().action, "drops.clear");
+
+        let reply = json!({
+            "ok": true,
+            "result": {
+                "drops": [{"id": id, "outcome": "recovered", "duration_seconds": 12}]
+            }
+        });
+        assert!(render("drops", &reply, true).contains(id));
+        assert!(render("drops", &reply, false).contains(id));
     }
 }

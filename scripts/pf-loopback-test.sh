@@ -17,11 +17,16 @@ HELPER="${1:?path to AlwaysConnectHelper}"
 ANCHOR=com.apple/300.AlwaysConnect
 WORK=$(mktemp -d)
 TOKEN=""
+DONE=0
 cleanup() {
+    local rc=$?
+    set +e
     pfctl -a "$ANCHOR" -F all >/dev/null 2>&1 || true
     [ -n "$TOKEN" ] && pfctl -X "$TOKEN" >/dev/null 2>&1 || true
     [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null || true
     rm -rf "$WORK"
+    [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1
+    exit "$rc"
 }
 trap cleanup EXIT
 
@@ -83,4 +88,5 @@ R=$(python3 "$WORK/client.py" "$PORT" "$WORK/old.conf" "$ANCHOR" 2>&1 | tail -1)
 echo "old rules (control, must cut): $R"
 case "$R" in established=cut*) ;; *) FAILS=$((FAILS + 1));; esac
 echo "pf-loopback FAILS=$FAILS"
-[ $FAILS = 0 ]
+[ "$FAILS" = 0 ] || exit 1
+DONE=1

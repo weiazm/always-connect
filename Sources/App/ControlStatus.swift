@@ -21,26 +21,43 @@ enum ControlStatus {
         let manager = HelperClient.shared
         let settings = ProfileStore.loadAppSettings()
         let profile = ProfileStore.loadProfile()
-        let state: String
-        if manager.gatewayTrustFailed { state = "certificate_rejected" }
-        else {
-            switch manager.panelConnectionState {
-            case .disconnected: state = "disconnected"
-            case .connecting: state = "connecting"
-            case .authenticating: state = "authenticating"
-            case .awaitingApproval: state = "awaiting_approval"
-            case .connected: state = "connected"
-            case .reconnecting: state = "reconnecting"
-            }
-        }
+        let p = StatusLook.presentation(for: manager)
+        let state = p.cliState
 
         let pauseReason: String? = (state == "reconnecting" && manager.detail == "等待网络恢复") ? "no_network" : nil
         let waiting = ControlPrompt.waiting
+            ?? (manager.resettingNetwork ? "admin" : nil)
             ?? (manager.awaitingCertificatePermission ? "keychain"
                 : manager.loginChallengePending ? "code"
                 : (manager.state == .awaitingApproval && manager.ownLoginProgressText == nil ? "phone" : nil))
         let installed = manager.helperAvailable || HelperInstaller.isInstalled
         let helperMatches = HelperInstaller.installedHelperMatchesBundle
+        let holding = StatusLook.presentation(for: manager).holding
+        var dropProtection: [String: Any] = ["on": manager.protectsDrops, "holding": holding]
+        if holding && !p.pfConfirmed { dropProtection["confirmed"] = false }
+        let preFlows: [String: Any] = {
+            guard let pre = manager.preProtectionFlows else {
+                let pending = manager.helperAvailable && HelperInstaller.installedHelperMatchesBundle
+                return [
+                    "status": pending ? "checking" : "unknown",
+                    "filter_state_before": "unknown",
+                    "user_apps": [String](),
+                    "user_flow_count": 0,
+                    "system_flow_count": 0,
+                    "unparsed_physical_rows": 0,
+                    "notice": null,
+                ]
+            }
+            return [
+                "status": pre.status,
+                "filter_state_before": pre.filterStateBefore,
+                "user_apps": pre.displayApps,
+                "user_flow_count": pre.userFlowCount,
+                "system_flow_count": pre.systemFlowCount,
+                "unparsed_physical_rows": pre.unparsedPhysicalRows ?? 0,
+                "notice": manager.activePreProtectionNotice as Any? ?? null,
+            ]
+        }()
         return [
             "version": version,
             "connection": [
@@ -51,7 +68,8 @@ enum ControlStatus {
                 "since": manager.showsConnected ? date(manager.connectedSince) : null,
             ],
             "waiting": waiting as Any? ?? null,
-            "drop_protection": ["on": manager.protectsDrops, "holding": manager.networkHeld || manager.rejectedLoginHeld],
+            "drop_protection": dropProtection,
+            "pre_protection_flows": preFlows,
             "split": split(settings, manager),
             "egress": egress(settings, manager),
             "helper": [
@@ -61,7 +79,11 @@ enum ControlStatus {
             ],
             "network": manager.networkVerdict.rawValue,
             "dns_health": helperMatches && dnsAllFailing ? "failing" : "no_alert",
-            "last_error": redactedDetail(manager.lastError ?? manager.autoStopNotice ?? manager.loginProtectionNotice),
+            "last_error": redactedDetail(
+                (manager.localNetworkRecoveryUnconfirmed ? manager.detail : nil)
+                    ?? manager.lastError ?? manager.autoStopNotice ?? manager.loginProtectionNotice
+                    ?? manager.authRefusedNotice
+            ),
             "last_drop": manager.lastDrop.map(drop) as Any? ?? null,
         ]
     }
@@ -83,8 +105,10 @@ enum ControlStatus {
         switch action {
         case "status":
             await within(seconds: 0.5) {
-                await refreshFailedProxyStartup(manager)
-                await refreshDNSHealth(manager)
+                async let a: Void = refreshFailedProxyStartup(manager)
+                async let b: Void = refreshDNSHealth(manager)
+                async let c: Void = refreshPreProtectionFlows(manager)
+                _ = await (a, b, c)
             }
             return .success(snapshot())
         case "version": return .success(["version": version])
@@ -144,9 +168,10 @@ enum ControlStatus {
     }
 
     /// Wait at most `seconds` for optional status refreshes so `status --json`
-    /// never blocks 3–6 s on a slow XPC read; the refresh still finishes
-    /// updating the cached flags in the background (§141).
-    private static func within(seconds: TimeInterval, _ work: @escaping @MainActor () async -> Void) async {
+    /// never blocks 3–6 s on a slow XPC read or busy `skywalkctl`; on timeout
+    /// `snapshot()` falls back immediately to cached state while the refresh
+    /// finishes updating cached flags in the background (§141, §163).
+    static func within(seconds: TimeInterval, _ work: @escaping @MainActor () async -> Void) async {
         let task = Task { @MainActor in await work() }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             var done = false
@@ -160,6 +185,13 @@ enum ControlStatus {
                 await task.value
                 finish()
             }
+        }
+    }
+
+    private static func refreshPreProtectionFlows(_ manager: HelperClient) async {
+        guard manager.helperAvailable, HelperInstaller.installedHelperMatchesBundle else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            manager.refreshPreProtectionFlows { continuation.resume() }
         }
     }
 
@@ -223,7 +255,12 @@ enum ControlStatus {
     static func runFallback(_ action: String, _ args: [String: Any]) async -> ControlResult {
         if args["operation"] as? String == "recover" {
             // `run` verifies HTTPS within its own deadline after privileged cleanup.
-            return await ActionDispatcher.perform("recover", args: ["cleanup_only": true], source: .cli)
+            var recoverArgs: [String: Any] = ["cleanup_only": true]
+            if let timeout = args["timeout"] as? Int { recoverArgs["timeout"] = timeout }
+            return await ActionDispatcher.perform("recover", args: recoverArgs, source: .cli)
+        }
+        if args["operation"] as? String == "arm", HelperClient.shared.resettingNetwork {
+            return .failure(code: "busy", message: "正在恢复网络，请等待恢复完成或取消系统密码框后再运行。")
         }
         // Wait for the XPC operation's own deadline.
         return await withCheckedContinuation { continuation in
@@ -308,21 +345,7 @@ enum ControlStatus {
     }
 
     private static func drop(_ item: DropRecord) -> [String: Any] {
-        [
-            // What `drops delete` asks for.
-            "id": item.id.uuidString,
-            "dropped_at": date(item.droppedAt),
-            "latest_drop_at": date(item.latestDropAt),
-            "ended_at": date(item.recoveredAt),
-            "duration_seconds": item.durationSeconds.isFinite ? item.durationSeconds : 0,
-            "outcome": item.resolvedOutcome.rawValue,
-            "engine": item.engine == "cisco" || item.engine == "own" ? (item.engine as Any? ?? null) : null,
-            "retries": item.retries as Any? ?? null,
-            "approvals": item.approvals as Any? ?? null,
-            "sleep": item.isSleepRecord,
-            "sleep_drops": item.sleepDropCount,
-            "reason": redactedDetail(item.failureReason),
-        ]
+        item.controlPayload(redactedReason: redactedDetail(item.failureReason) as? String)
     }
 
     private static func split(_ settings: AppSettings, _ manager: HelperClient) -> [String: Any] {
@@ -404,9 +427,11 @@ enum ControlStatus {
     }
 
     private static func egress(_ settings: AppSettings, _ manager: HelperClient) -> [String: Any] {
-        [
-            "on": manager.protectsDrops && settings.egressProtection?.isActive == true,
-            "active": manager.egressActiveNow,
+        let on = manager.protectsDrops && settings.egressProtection?.isActive == true
+        return [
+            "on": on,
+            // The proxies alone keep egressActiveNow true: off is never in force (§176).
+            "active": on && manager.egressActiveNow,
             "level": manager.egressLevel.rawValue,
             "alerts": manager.egressNotices.map { ["rule": $0.id] },
         ]

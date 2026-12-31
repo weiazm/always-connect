@@ -200,6 +200,24 @@ class RegressionTests(unittest.TestCase):
         self.assertIn("已出结果 **1/2**", (self.work / "regression.md").read_text())
         self.assertEqual({path.name for path in self.work.iterdir()}, {"regression.json", "regression.md", "summary.json"})
 
+    def test_a_case_rerun_because_the_machine_was_slow_is_listed_apart(self):
+        state = self.begin()
+        spike = {"peak_load1": 25.5, "peak_vm_pressure_level": 2, "swap_used_mb": 14124.0, "swapin_mb_s": 80.0,
+                 "guest_slow": {"slow": True, "baseline_ms": 6.0, "median_ms": 420.0}}
+        regression.checkpoint(self.work, state, {"cases": {
+            "SMK-01": {"status": "pass", "attempts": [
+                {"status": "fail", "host_busy": True, "host_load_spike": spike, "notes": "Disconnect took 13.424s"},
+                {"status": "pass"}]},
+            "SMK-02": {"status": "pass", "attempts": [{"status": "pass"}]}}})
+        text = (self.work / "regression.md").read_text()
+        self.assertIn("其中 1 条是环境慢、重跑后才通过的，不算一次通过", text)
+        self.assertIn("## 环境慢而重跑（1）", text)
+        line = next(row for row in text.splitlines() if row.startswith("- `SMK-01`"))
+        for part in ("重跑结果 pass", "慢了 70.0 倍", "负载 25.5", "内存压力 2 级", "13.8 GiB", "80.0 MB/s", "13.424s"):
+            self.assertIn(part, line)
+        listed = json.loads((self.work / "summary.json").read_text())["slow_reruns"]
+        self.assertEqual([(item["id"], item["times_slower"]) for item in listed], [("SMK-01", 70.0)])
+
     def test_unknown_schema_is_not_replaced(self):
         self.work.mkdir()
         path = self.work / "regression.json"

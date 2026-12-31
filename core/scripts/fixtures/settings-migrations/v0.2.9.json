@@ -1,0 +1,45 @@
+{
+  "profile": {
+    "server": "vpn-a.example.com",
+    "group": "Staff",
+    "autoConnectOnLaunch": true,
+    "defaultMode": "secure",
+    "allowNetworks": [],
+    "servers": [
+      {
+        "id": "00000000-0000-0000-0000-000000000209",
+        "name": "VPN-A",
+        "address": "vpn-a.example.com"
+      }
+    ],
+    "dismissedCisco": []
+  },
+  "appSettings": {
+    "dropProtection": true,
+    "connectionMode": "own",
+    "presetsDropped": true,
+    "networksMigrated": true,
+    "egressProtection": {
+      "enabled": true,
+      "groups": [
+        {
+          "id": 1,
+          "name": "LegacyMembers",
+          "enabled": true,
+          "members": [
+            {
+              "pattern": "*.bank.example"
+            },
+            {
+              "pattern": "pay.example"
+            }
+          ],
+          "expect": [
+            "US"
+          ],
+          "unverified": "block"
+        }
+      ]
+    }
+  }
+}

@@ -561,6 +561,110 @@ struct ListRulesTest {
               && crossDraft.obfsPasswordStamp == nil && crossDraft.uuidStamp != nil && crossDraft.passwordStamp != nil)
         ProxyPasswords.delete(for: crossDraft)
 
+        // IDN rules (DESIGN §146.8): UI keeps readable Unicode text; invalid/overlong IDN and
+        // non-ASCII keywords fail immediately with clear Chinese feedback.
+        check("IDN bare domain preserved for UI display",
+              ListRule.parse("例子.测试") == .domain("例子.测试")
+              && ListRule.parse("例子。测试")?.text == "例子.测试")
+        check("IDN full: and domain: preserved for UI display",
+              ListRule.parse("full:子.例子.测试")?.text == "full:子.例子.测试"
+              && ListRule.parse("domain:MÜNCHEN.DE")?.text == "münchen.de")
+        // 60 repeated CJK chars encode to a 66-byte Punycode label (> 63-byte DNS label cap).
+        let overlongIDN = String(repeating: "测", count: 60) + ".测试"
+        check("overlong IDN label rejected immediately with Punycode hint",
+              ListRule.parse(overlongIDN) == nil
+              && (ListRule.problem(overlongIDN)?.contains("Punycode") == true))
+        check("malformed edge-hyphen IDN rejected immediately",
+              ListRule.parse("-例子.测试") == nil && ListRule.parse("例子-.测试") == nil)
+        check("non-ASCII keyword rejected immediately with clear Chinese hint",
+              ListRule.parse("keyword:例子") == nil
+              && (ListRule.problem("keyword:例子")?.contains("中文域名") == true))
+
+        // Combining diacritics / IDN NFC normalization (review-a #6):
+        // Swift `==` uses canonical equivalence, so compare raw UTF-8 bytes to verify true NFC.
+        func exactUTF8(_ actual: String?, _ expected: String) -> Bool {
+            guard let actual else { return false }
+            return Array(actual.utf8) == Array(expected.utf8)
+        }
+        let nfdMuenchen = "mu\u{0308}nchen.de"
+        let nfcMuenchen = "m\u{00FC}nchen.de"
+        let nfdEcole = "e\u{0301}cole.fr"
+        let nfcEcole = "\u{00E9}cole.fr"
+        let nfdManana = "man\u{0303}ana.com"
+        let nfcManana = "ma\u{00F1}ana.com"
+        check("UI/CLI ListRule.parse normalizes NFD domain/full/Clash lines to NFC UTF-8",
+              exactUTF8(ListRule.parse(nfdMuenchen)?.text, nfcMuenchen)
+              && exactUTF8(ListRule.parse("full:\(nfdEcole)")?.text, "full:\(nfcEcole)")
+              && exactUTF8(ListRule.parse("domain:MU\u{0308}NCHEN.DE")?.text, nfcMuenchen)
+              && exactUTF8(ListRule.parse("DOMAIN-SUFFIX,\(nfdMuenchen),DIRECT")?.text, nfcMuenchen)
+              && exactUTF8(ListRule.parse("domain:mu\u{0308}nchen", allowSingleLabelSuffix: true)?.text, "domain:m\u{00FC}nchen")
+              && exactUTF8(DirectSites.clean("https://\(nfdMuenchen)/path"), nfcMuenchen))
+        check("uncomposable combining mark rejected with clear Chinese hint",
+              ListRule.parse("z\u{0308}.example") == nil
+              && (ListRule.problem("z\u{0308}.example")?.contains("组合音标") == true))
+
+        // Old persisted settings carrying NFD rules must be normalized to NFC on load (both strict & salvage).
+        let legacyNFDJSON = """
+        {
+          "notificationAggregation": true,
+          "globalHotkeyEnabled": false,
+          "directCustom": ["\(nfdMuenchen)"],
+          "directSites": [{"name": "\(nfdMuenchen)", "domains": ["\(nfdMuenchen)", "full:\(nfdEcole)"]}],
+          "directExceptions": ["full:\(nfdEcole)"],
+          "proxyRoutes": [{
+            "id": "00000000-0000-0000-0000-000000000002",
+            "name": "P",
+            "kind": "socks5",
+            "host": "127.0.0.1",
+            "port": 1080,
+            "sites": ["\(nfdMuenchen)"],
+            "exceptions": ["full:\(nfdManana)"],
+            "enabled": true
+          }],
+          "tunnelDNS": {
+            "dns": {"primary": "1.1.1.1", "doh": false},
+            "rules": ["\(nfdManana)", "domain:mu\u{0308}nchen"]
+          },
+          "egressProtection": {
+            "enabled": true,
+            "groups": [{
+              "id": 1,
+              "name": "G",
+              "sites": ["\(nfdMuenchen)"],
+              "exceptions": ["full:\(nfdEcole)"],
+              "expect": ["US"],
+              "unverified": "block",
+              "enabled": true
+            }]
+          }
+        }
+        """
+        let decodedStrict = ProfileStore.decodeAppSettings(from: Data(legacyNFDJSON.utf8))
+        let st = decodedStrict.settings
+        check("old stored settings normalize all NFD rule fields to NFC on strict load",
+              !decodedStrict.unreadable
+              && exactUTF8(st.directCustom?.first, nfcMuenchen)
+              && exactUTF8(st.directSites?.first?.name, nfcMuenchen)
+              && exactUTF8(st.directSites?.first?.domains.first, nfcMuenchen)
+              && exactUTF8(st.directSites?.first?.domains.last, "full:\(nfcEcole)")
+              && exactUTF8(st.directExceptions?.first, "full:\(nfcEcole)")
+              && exactUTF8(st.proxyRoutes?.first?.sites.first, nfcMuenchen)
+              && exactUTF8(st.proxyRoutes?.first?.exceptions?.first, "full:\(nfcManana)")
+              && exactUTF8(st.tunnelDNS?.rules.first, nfcManana)
+              && exactUTF8(st.tunnelDNS?.rules.last, "domain:m\u{00FC}nchen")
+              && exactUTF8(st.egressProtection?.groups.first?.sites.first, nfcMuenchen)
+              && exactUTF8(st.egressProtection?.groups.first?.exceptions?.first, "full:\(nfcEcole)"))
+
+        // Salvage path (unknown egress unverified enum forces per-field salvage) must also NFC-normalize.
+        let salvageNFDJSON = legacyNFDJSON.replacingOccurrences(of: "\"unverified\": \"block\"", with: "\"unverified\": \"futureMode\"")
+        let decodedSalvage = ProfileStore.decodeAppSettings(from: Data(salvageNFDJSON.utf8))
+        let sv = decodedSalvage.settings
+        check("old stored settings normalize NFD rules to NFC on salvage load",
+              decodedSalvage.unreadable && decodedSalvage.salvagedAny
+              && exactUTF8(sv.directSites?.first?.domains.first, nfcMuenchen)
+              && exactUTF8(sv.tunnelDNS?.rules.first, nfcManana)
+              && exactUTF8(sv.egressProtection?.groups.first?.sites.first, nfcMuenchen))
+
         print("list-rules FAILS=\(fails)")
         exit(fails == 0 ? 0 : 1)
     }

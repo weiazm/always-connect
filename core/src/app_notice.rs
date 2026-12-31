@@ -15,14 +15,15 @@ const FIXED: &[&str] = &[
     "找不到设置里选的证书，请重新选择",
     "找不到设置里选的证书，保留当前连接",
     "服务器地址无效",
-    "服务器已切换，本次登录已取消。请先恢复直连。",
     "请更新后台服务。网络拦截尚未确认，已停止登录。",
+    "后台服务版本过旧，无法恢复连接。网络仍处拦截，请先更新后台服务，或恢复直连。",
     "正在确认登录前的网络保护",
     "正在确认登录前的网络拦截",
     "没有取得可用的 Cisco 服务器地址。网络已拦截，请恢复直连后重试。",
     "无法解析 Cisco 服务器的名称。网络已拦截，请恢复直连后重试。",
     "网络已拦截，正在连接 Cisco",
     "后台服务没有启动 Cisco",
+    "后台服务没有恢复运行，已停止重连。网络可能仍被拦截，可点「恢复网络」",
     "未能读取钥匙串中的登录密码",
     "未能读取钥匙串中的登录密码，保留当前连接",
     "后台服务没有接受连接请求",
@@ -30,6 +31,9 @@ const FIXED: &[&str] = &[
     "后台服务没有及时接受出口保护设置",
     "未确认网络已恢复直连，请检查后台服务后重试。",
     "登录网关证书校验失败",
+    "还没有填写账号或密码，已停止登录",
+    "按需连接规则已暂停连接",
+    "上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复",
     "无法验证跳转后的登录网关，请重试",
     // The certificate relay.
     "钥匙串里没有可用的公司证书，请在设置里选择证书",
@@ -47,6 +51,8 @@ const FIXED: &[&str] = &[
     "网络已拦截，等待物理网络就绪后自动连接",
     "等待后台服务确认断线保护，稍后自动重试",
     "后台服务未能确认断线保护，已暂停登录。可在面板重试",
+    "正在断开上一次连接…",
+    "上一次连接尚未断开，已停止登录。请稍后重试，或点「恢复网络」。",
     "网络已拦截。后台服务无法核实已保存的网关地址。",
     "网关不可用，登录已暂停",
     // The network gate, while it closes the network for a login.
@@ -62,6 +68,8 @@ const FIXED: &[&str] = &[
     "查找 VPN 网关超时，网络已拦截",
     "登录已暂停",
     "掉线前的部分旧连接没能清除，已继续登录；断线保护仍在拦截",
+    "断线保护已生效，但无法写入状态记录，后台服务重启后可能无法自动接管",
+    "断线保护状态未确认，正在重试确认",
     "放行规则已更新，旧连接清理未确认",
     "pf 兜底未生效",
     "pf 兜底未生效：规则生成被拒",
@@ -96,6 +104,16 @@ fn is_iso_date(text: &str) -> bool {
         && [0, 1, 2, 3, 5, 6, 8, 9].iter().all(|&i| b[i].is_ascii_digit())
 }
 
+/// True for the dated expired-client-certificate notices written by
+/// `CertificateRelay.expiredMessage` (F-11 / TIME-04).
+pub(crate) fn is_expired_client_cert_notice(text: &str) -> bool {
+    [EXPIRED_CORP_CERT, EXPIRED_MANUAL_CERT].iter().any(|(before, after)| {
+        text.strip_prefix(before)
+            .and_then(|rest| rest.strip_suffix(after))
+            .is_some_and(is_iso_date)
+    })
+}
+
 /// The sentence, when all of it is known. A known one around an unknown
 /// reason comes back without the reason.
 pub(crate) fn known(text: &str) -> Option<Cow<'static, str>> {
@@ -105,10 +123,8 @@ pub(crate) fn known(text: &str) -> Option<Cow<'static, str>> {
     if let Some(port) = text.strip_prefix(PORT_IN_USE.0).and_then(|rest| rest.strip_suffix(PORT_IN_USE.1)) {
         return port.parse::<u16>().is_ok().then(|| Cow::Owned(text.to_owned()));
     }
-    for (before, after) in [EXPIRED_CORP_CERT, EXPIRED_MANUAL_CERT] {
-        if let Some(date) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) {
-            return is_iso_date(date).then(|| Cow::Owned(text.to_owned()));
-        }
+    if is_expired_client_cert_notice(text) {
+        return Some(Cow::Owned(text.to_owned()));
     }
     if let Some(inner) = text.strip_suffix(HELD_DISCONNECT_SUFFIX) {
         if let Some(matched) = known(inner) {
@@ -169,9 +185,12 @@ mod tests {
             }
             texts.extend(all(source, r#"(?:loginStepFailed|finish)\((?:\.\w+\()?"([^"]+)"|\?\? "：([^"]+)""#));
         }
+        texts.extend(all(include_str!("../../Sources/App/HelperClient.swift"), r#"authRefusedText: String \{ "([^"]+)""#));
         texts.extend(all(block(include_str!("../../Sources/Shared/HelperXPC.swift"), "enum ProtectedLoginNotice"), r#" = "([^"]+)""#));
         texts.extend(all(include_str!("../../Sources/Helper/HelperDaemon.swift"),
                          r#"(?:blockOnly: true, notice: |reject\(|reply\(false, \[\], )"([^"]+)""#));
+        texts.extend(all(block(include_str!("on_demand/runtime/login_continuation.rs"), "    fn notice("),
+                         r#"=> "([^"]+)""#));
         texts.extend(all(block(RELAY, "enum RelayError"), r#"return "([^"]+)""#));
         texts.extend(all(RELAY, r#"RelayError\.listener\("([^"]+)"|\breason = "([^"]+)""#));
         for source in [include_str!("network_guard.rs"), include_str!("network_guard/login_deadline.rs"),
@@ -188,7 +207,7 @@ mod tests {
         let written = written();
         assert!(written.len() > 40, "the sentences are no longer found: {written:?}");
         for text in &written {
-            let text = text.replace(r"\(self?.port ?? 0)", "4443");
+            let text = text.replace(r"\(self?.port ?? 0)", "4443").replace(r"\(port)", "4443");
             assert_eq!(detail(&json!(text)), text, "add this sentence to app_notice.rs");
         }
         for text in FIXED {
@@ -209,8 +228,26 @@ mod tests {
         assert_eq!(detail(&json!("登录已暂停，保护未确认：登录保护规则未能装载")), "登录已暂停，保护未确认：登录保护规则未能装载");
         assert_eq!(detail(&json!("服务器地址无效 vpn.example")), "其他详情已省略");
         let expired = "公司登录证书已于 2026-12-01 过期，钥匙串里还没有新证书，请联系管理员更新后再连接";
+        let expired_manual = "设置里选的登录证书已于 2026-12-01 过期，请在账号设置里更换证书或联系管理员更新";
         assert_eq!(detail(&json!(expired)), expired);
         assert_eq!(detail(&json!(format!("{expired}{HELD_DISCONNECT_SUFFIX}"))), format!("{expired}{HELD_DISCONNECT_SUFFIX}"));
         assert_eq!(detail(&json!("公司登录证书已于 corp.example 过期，钥匙串里还没有新证书，请联系管理员更新后再连接")), "其他详情已省略");
+        assert!(is_expired_client_cert_notice(expired));
+        assert!(is_expired_client_cert_notice(expired_manual));
+        assert!(!is_expired_client_cert_notice("公司登录证书已于 corp.example 过期，钥匙串里还没有新证书，请联系管理员更新后再连接"));
+        // Verify own_login_failure FFI allowlist keeps dated expired-cert notices
+        // across markHelperReachable() polls (TIME-04).
+        let take_label = |s: &str| -> Option<String> {
+            let kind = std::ffi::CString::new("own_login_failure").unwrap();
+            let text = std::ffi::CString::new(s).unwrap();
+            let ptr = crate::control::ac_control_status_label(kind.as_ptr(), text.as_ptr());
+            if ptr.is_null() { return None; }
+            let out = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+            crate::ffi::ac_string_free(ptr);
+            Some(out)
+        };
+        assert_eq!(take_label(expired).as_deref(), Some(expired));
+        assert_eq!(take_label(expired_manual).as_deref(), Some(expired_manual));
+        assert_eq!(take_label("公司登录证书已于 corp.example 过期，钥匙串里还没有新证书，请联系管理员更新后再连接"), None);
     }
 }

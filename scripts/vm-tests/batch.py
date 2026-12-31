@@ -19,10 +19,19 @@ import tomllib
 import uuid
 
 import host_connectivity
+import host_load
+import inspect
+import traceback
 import regression
 import host_connectivity
+import host_load
+import inspect
+import traceback
 import regression_plan
 import host_connectivity
+import host_load
+import inspect
+import traceback
 import regression_retention
 import usernet
 
@@ -223,6 +232,15 @@ def preflight(host, report, case_id=None, *, min_free_gib=None):
         baseline["diagnostic_clone_budget_gib"] = minimum
     if baseline["available_gib"] < minimum:
         raise RuntimeError(f"Preflight needs {minimum} GiB free; found {baseline['available_gib']} GiB")
+    probe = getattr(host, "host_load_probe", host_load.default_probe)
+    if probe is None:
+        return
+    memory = report["host_memory"] = host_load.HostLoadMonitor(probe=probe).wait_for_memory()
+    if memory["timed_out"]:
+        last = memory["last"]
+        raise RuntimeError(f"宿主机内存吃紧，等了 {memory['waited_seconds']:.0f} 秒没有缓解，没有开跑"
+                           f"（内存压力 {last['vm_pressure_level']} 级，换入 {last['swapin_mb_s']} MB/s，"
+                           f"交换区已用 {last['swap_used_mb'] / 1024:.1f} GiB）")
 
 
 def _median(values):
@@ -652,9 +670,14 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     history = duration_history(host.WORK)
     if use_pool:
         # Hand-picked cases are few; run each isolated one as its own unit so both slots stay busy.
-        picked = regression_state.get("options", {}).get("per_case", False)
+        opts = regression_state.get("options", {})
+        picked = opts.get("per_case", False)
+        order_seed = opts.get("order_seed")
+        tier = opts.get("tier")
+        if tier in ("release", "long") and not os.environ.get("ALWAYSCONNECT_CHAOS_TIER"):
+            os.environ["ALWAYSCONNECT_CHAOS_TIER"] = tier
         smoke, parallel, tail = regression_plan.waves([row for row in data["case"] if row["id"] in case_ids], history,
-                                                      per_case=picked)
+                                                      per_case=picked, order_seed=order_seed)
     else:
         smoke = [group for group in groups if group == "smoke"]
         parallel = sorted((group for group in groups if group not in ("smoke", "service-security")),
@@ -693,9 +716,41 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     def task_rows(task):
         return task.rows if use_pool else rows[task]
 
-    def with_slot(slot, task, *, sink=None, cancelled=None):
+    deferred_busy = []
+    deferred_lock = Lock()
+
+    def defer_busy(row, attempts):
+        with deferred_lock:
+            deferred_busy.append((row, deepcopy(attempts)))
+
+    def _unit_error_report(task, error):
+        traceback.print_exc()
+        detail = f"{type(error).__name__}: {error}"[:180]
+        return {"guest_macos": None, "cases": {
+            row["id"]: {"group": row["group"], "priority": row["priority"], "status": "fail",
+                        "notes": f"Unexpected unit error ({detail})", "attempts": []}
+            for row in task_rows(task)
+            if report["cases"].get(row["id"], {}).get("status") not in ("pass", "fail", "flaky", "blocked", "inject-failed")
+        }}
+
+    def _accepts_kwarg(fn, name):
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        return (
+            name in sig.parameters
+            or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+        )
+
+    def with_slot(slot, task, *, sink=None, cancelled=None, allow_defer=True, prior_attempts=None):
         can_stop = cancelled or batch_cancelled
         extra = {"cancelled": can_stop}
+        target_fn = host.run_regression_unit if use_pool else run_group
+        if allow_defer and _accepts_kwarg(target_fn, "defer_busy"):
+            extra["defer_busy"] = defer_busy
+        if prior_attempts is not None and _accepts_kwarg(target_fn, "prior_attempts"):
+            extra["prior_attempts"] = prior_attempts
         if task in image_groups:
             image["ready"].wait()
             if image["name"] is not None:
@@ -718,6 +773,10 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                             "notes": f"Guest group could not finish ({type(error).__name__})", "attempts": []}
                 for row in task_rows(task)
             }}
+        except Exception as error:
+            if not unattended:
+                raise
+            return _unit_error_report(task, error)
 
     def collect(group_report):
         with report_lock:
@@ -727,6 +786,8 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
             report["cases"].update(deepcopy(group_report["cases"]))
             if conn_monitor is not None:
                 report["host_connectivity"] = conn_monitor.snapshot()
+            if load_monitor is not None:
+                report["host_load"] = load_monitor.snapshot()
             if unattended:
                 with boot_lock:
                     report["guest_boots"] = dict(boots)
@@ -748,6 +809,20 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     conn_cm = host_connectivity.use(conn_monitor) if conn_monitor is not None else None
     if conn_cm is not None:
         conn_cm.__enter__()
+    load_probe = getattr(host, "host_load_probe", host_load.default_probe)
+    load_monitor = (
+        host_load.HostLoadMonitor(
+            probe=load_probe,
+            max_wait_seconds=float(os.environ.get("ALWAYSCONNECT_VM_MAX_LOAD_WAIT_SEC",
+                                                  str(host_load.DEFAULT_MAX_WAIT_SECONDS))),
+        )
+        if load_probe is not None else None
+    )
+    if load_monitor is not None:
+        load_monitor.start()
+    load_cm = host_load.use(load_monitor) if load_monitor is not None else None
+    if load_cm is not None:
+        load_cm.__enter__()
     monitor = Thread(target=sample, daemon=True)
     monitor.start()
     try:
@@ -814,7 +889,7 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
             early = None
             if smoke and slots > 1 and queued:
                 early = queued.pop(0)
-                pending[pool.submit(early_start, early)] = 2
+                pending[pool.submit(early_start, early)] = (2, early)
             try:
                 for task in smoke:
                     collect(with_slot(1, task))
@@ -844,20 +919,61 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
                 if unattended:
                     report["run_completed"] = True
                 return 1
+            busy_slots = {s for s, _ in pending.values()}
             for slot in range(1, slots + 1):
-                if queued and slot not in pending.values():
-                    pending[pool.submit(with_slot, slot, queued.pop(0))] = slot
+                if queued and slot not in busy_slots:
+                    next_task = queued.pop(0)
+                    pending[pool.submit(with_slot, slot, next_task)] = (slot, next_task)
             while pending:
                 completed, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for task in completed:
-                    slot = pending.pop(task)
-                    collect(task.result())
+                    slot, unit_task = pending.pop(task)
+                    try:
+                        collect(task.result())
+                    except Exception as error:
+                        if not unattended:
+                            raise
+                        collect(_unit_error_report(unit_task, error))
                     if queued and not batch_cancelled():
-                        pending[pool.submit(with_slot, slot, queued.pop(0))] = slot
+                        next_task = queued.pop(0)
+                        pending[pool.submit(with_slot, slot, next_task)] = (slot, next_task)
         for task in tail:
             if batch_cancelled():
                 return 130
-            collect(with_slot(1, task))
+            try:
+                collect(with_slot(1, task))
+            except Exception as error:
+                if not unattended:
+                    raise
+                collect(_unit_error_report(task, error))
+        # Drain cases deferred due to host load/swap spikes during execution.
+        # Each runs at the end in a fresh clone after waiting for host load to calm,
+        # preserving its original host-busy attempt record.
+        while not batch_cancelled():
+            with deferred_lock:
+                if not deferred_busy:
+                    break
+                row, prior = deferred_busy.pop(0)
+            if load_monitor is not None:
+                load_monitor.wait_until_calm(case_id=row["id"], cancelled=batch_cancelled)
+            if batch_cancelled():
+                return 130
+            iso = "fresh-base" if row.get("isolation") == "fresh-base" else "fresh-clone"
+            if use_pool:
+                rerun_task = regression_plan.Unit(
+                    name=f"host-busy-rerun-{row['id']}",
+                    isolation=iso,
+                    reusable=False,
+                    rows=(row,),
+                )
+            else:
+                rerun_task = row["group"]
+            try:
+                collect(with_slot(1, rerun_task, allow_defer=False, prior_attempts={row["id"]: prior}))
+            except Exception as error:
+                if not unattended:
+                    raise
+                collect(_unit_error_report(rerun_task, error))
         if batch_cancelled():
             return 130
         if unattended:
@@ -867,6 +983,11 @@ def worker(host, requested, slots, path, run_group, case_id=None, unattended=Fal
     finally:
         stop.set()
         monitor.join()
+        if load_cm is not None:
+            load_cm.__exit__(None, None, None)
+        if load_monitor is not None:
+            load_monitor.stop()
+            report["host_load"] = load_monitor.snapshot()
         if conn_cm is not None:
             conn_cm.__exit__(None, None, None)
         if conn_monitor is not None:

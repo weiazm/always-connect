@@ -363,13 +363,35 @@ impl RunBackend for ControlBackend {
     fn recover(&mut self, budget: Duration) -> Result<(), RunError> {
         let timeout = budget.min(RECOVER_TIMEOUT);
         let deadline = Instant::now() + timeout;
-        match self.request("run", json!({"operation":"recover"}), timeout) {
-            // Older App versions validate their action arguments before applying them.
-            Err(error) if error.exit_code == 2 => self.request(
-                "recover",
-                json!({}),
-                deadline.saturating_duration_since(Instant::now()),
-            ).map(|_| ()),
+        // Ask the App to cancel an unanswered authorization dialog slightly before
+        // our socket deadline so resettingNetwork clears cleanly before run exits (§161).
+        let app_timeout = timeout
+            .saturating_sub(Duration::from_secs(2))
+            .max(Duration::from_secs(1))
+            .min(Duration::from_secs(115))
+            .as_secs();
+        match self.request(
+            "run",
+            json!({"operation":"recover","timeout":app_timeout}),
+            timeout,
+        ) {
+            // Older App versions reject either the new timeout field or the run recover op.
+            Err(error) if error.exit_code == 2 => {
+                match self.request(
+                    "run",
+                    json!({"operation":"recover"}),
+                    deadline.saturating_duration_since(Instant::now()),
+                ) {
+                    Err(inner) if inner.exit_code == 2 => self
+                        .request(
+                            "recover",
+                            json!({}),
+                            deadline.saturating_duration_since(Instant::now()),
+                        )
+                        .map(|_| ()),
+                    result => result.map(|_| ()),
+                }
+            }
             result => result.map(|_| ()),
         }
     }
@@ -960,15 +982,154 @@ mod tests {
             let result = control.recover(Duration::from_secs(40));
             assert_eq!(result.is_ok(), mode != "cancelled");
             assert_eq!(fixture.calls[0].0["args"]["operation"], "recover");
+            assert_eq!(fixture.calls[0].0["args"]["timeout"], 38);
             assert_eq!(fixture.calls[0].1, 40_000);
             if mode == "old" {
-                assert_eq!(fixture.calls.len(), 2);
-                assert_eq!(fixture.calls[1].0["action"], "recover");
-                assert!(fixture.calls[1].1 <= 40_000);
+                assert_eq!(fixture.calls.len(), 3);
+                assert_eq!(fixture.calls[1].0["action"], "run");
+                assert_eq!(fixture.calls[1].0["args"]["operation"], "recover");
+                assert!(fixture.calls[1].0["args"].get("timeout").is_none());
+                assert_eq!(fixture.calls[2].0["action"], "recover");
+                assert!(fixture.calls[2].1 <= 40_000);
             } else {
                 assert_eq!(fixture.calls.len(), 1);
             }
         }
+    }
+
+    #[test]
+    fn recovery_wire_passes_timeout_strictly_below_budget_with_one_second_floor() {
+        struct Capture {
+            timeouts: Vec<u64>,
+        }
+        extern "C" fn exchange(ctx: *const c_void, request: *const c_char, _timeout: u32) -> *mut c_char {
+            let cap = unsafe { &mut *ctx.cast_mut().cast::<Capture>() };
+            let req: Value = serde_json::from_str(&input(request).unwrap()).unwrap();
+            cap.timeouts.push(req["args"]["timeout"].as_u64().expect("timeout must be sent"));
+            let reply = json!({"ok":true,"result":{}});
+            unsafe { libc::strdup(CString::new(reply.to_string()).unwrap().as_ptr()) }
+        }
+        let mut cap = Capture { timeouts: Vec::new() };
+        let mut control = ControlBackend {
+            exchange,
+            context: (&mut cap as *mut Capture).cast(),
+            interrupts: Interrupts { handlers: Vec::new(), previous_mask: None },
+        };
+        control.recover(Duration::from_secs(14)).unwrap();
+        control.recover(Duration::from_secs(2)).unwrap();
+        control.recover(Duration::from_secs(90)).unwrap();
+        assert_eq!(cap.timeouts, vec![12, 1, 58]);
+    }
+
+    #[test]
+    fn run_refuses_before_mutating_when_network_reset_is_in_progress() {
+        let mut stub = Stub::default();
+        stub.export_error = Some(RunError {
+            exit_code: 1,
+            message: "正在恢复网络，请等待恢复完成或取消系统密码框后再运行。".into(),
+        });
+        let error = exercise(&mut stub).unwrap_err();
+        assert_eq!(error.exit_code, 1);
+        assert!(error.message.contains("正在恢复网络"));
+        // Must stop at export before arming fallback or running the child command.
+        assert_eq!(stub.events, ["export"]);
+    }
+
+    #[test]
+    fn unanswered_recover_timeout_clears_state_so_next_run_rolls_back_cleanly() {
+        // Reproduces the EGR-11 sequence: run #1 triggers recover while offline,
+        // recover times out cleanly and releases resettingNetwork, HTTPS returns,
+        // and run #2 exports and restores its snapshot without hitting "busy".
+        struct TwoRunApp {
+            resetting: bool,
+            probes: VecDeque<bool>,
+            events: Vec<&'static str>,
+            recover_timeouts: Vec<Duration>,
+        }
+        impl RunBackend for TwoRunApp {
+            type Lease = ();
+            fn export_snapshot(&mut self, path: &Path) -> Result<(), RunError> {
+                self.events.push("export");
+                if self.resetting {
+                    return Err(RunError {
+                        exit_code: 1,
+                        message: "正在恢复网络，请等待恢复完成或取消系统密码框后再运行。".into(),
+                    });
+                }
+                use std::io::Write;
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                    .unwrap();
+                f.write_all(b"{\"version\":1}\n").unwrap();
+                Ok(())
+            }
+            fn arm(&mut self, _: Duration) -> Result<(), RunError> {
+                self.events.push("arm");
+                Ok(())
+            }
+            fn run_child(&mut self, _: &[String], _: Instant) -> Result<i32, RunError> {
+                self.events.push("child");
+                Ok(0)
+            }
+            fn import_snapshot(&mut self, _: &Path, _: Duration) -> Result<(), RunError> {
+                self.events.push("import");
+                if self.resetting {
+                    return Err(RunError {
+                        exit_code: 1,
+                        message: "正在恢复网络。".into(),
+                    });
+                }
+                Ok(())
+            }
+            fn probe(&mut self, _: &str, _: Duration) -> bool {
+                self.events.push("probe");
+                self.probes.pop_front().unwrap_or(true)
+            }
+            fn recover(&mut self, budget: Duration) -> Result<(), RunError> {
+                self.events.push("recover");
+                self.recover_timeouts.push(budget);
+                // Bounded App-side timeout cancels the unanswered prompt and
+                // clears resettingNetwork before returning control to `run`.
+                self.resetting = true;
+                self.resetting = false;
+                Err(RunError {
+                    exit_code: 1,
+                    message: "等管理员授权超时，已取消本次恢复网络。".into(),
+                })
+            }
+            fn disarm(&mut self, (): ()) -> Result<(), RunError> {
+                self.events.push("disarm");
+                Ok(())
+            }
+            fn pause(&mut self, _: Duration) {}
+        }
+
+        let dir = std::env::temp_dir();
+        let cmd = ["true".to_owned()];
+        let opts = RunOptions {
+            max_offline: Duration::from_secs(45),
+            timeout: Duration::from_secs(150),
+            probe: DEFAULT_PROBE,
+            command: &cmd,
+        };
+        let mut app = TwoRunApp {
+            resetting: false,
+            probes: VecDeque::from([false, false, true, true]),
+            events: Vec::new(),
+            recover_timeouts: Vec::new(),
+        };
+        let first = run(&opts, &mut app, &dir).unwrap();
+        assert_eq!(first.exit_code, 0);
+        assert!(first.warnings.is_empty());
+        assert!(!app.resetting);
+        assert_eq!(app.recover_timeouts.len(), 1);
+
+        let second = run(&opts, &mut app, &dir).unwrap();
+        assert_eq!(second.exit_code, 0);
+        assert!(second.warnings.is_empty(), "second run must roll back cleanly: {:?}", second.warnings);
     }
 
     #[test]

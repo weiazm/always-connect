@@ -379,13 +379,17 @@ struct HelperMain {
         // would never fire (its handler needs the main dispatch loop
         // to run). A dedicated queue delivers while we wait.
         let signalQueue = DispatchQueue(label: "com.alwaysconnect.runonce.signals")
+        var signalSources: [DispatchSourceSignal] = []
         for sig in [SIGINT, SIGTERM] {
             let source = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
             source.setEventHandler { engine.stop() }
             source.resume()
+            signalSources.append(source)
         }
         engine.start()
-        done.wait()
+        withExtendedLifetime(signalSources) {
+            done.wait()
+        }
         exit(exitCode)
     }
 

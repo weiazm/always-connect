@@ -124,7 +124,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         HelperClient.shared.$detail.map { _ in () }
             .merge(with: HelperClient.shared.$preparingEngine.map { _ in () },
                    HelperClient.shared.$loginProtectionNotice.map { _ in () },
-                   HelperClient.shared.$networkVerdict.map { _ in () })
+                   HelperClient.shared.$networkVerdict.map { _ in () },
+                   HelperClient.shared.$loginChallengePending.map { _ in () })
+            .merge(with: HelperClient.shared.$awaitingCertificatePermission.map { _ in () },
+                   HelperClient.shared.$helperUpdatePending.map { _ in () },
+                   HelperClient.shared.$dropRetryCount.map { _ in () },
+                   HelperClient.shared.$authRefused.map { _ in () },
+                   HelperClient.shared.$rejectedLoginHeld.map { _ in () })
+            .merge(with: HelperClient.shared.$pfConfirmed.map { _ in () })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.updateStatusIcon() }
             .store(in: &cancellables)
@@ -144,6 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.systemPoweringOff = true
         }
         SettingsLink.shared.startAppSide()
+        SettingsLink.shared.beforeShow = { [weak self] in self?.panelController?.closePanel() }
         ApprovalPrompt.shared.anchor = { [weak self] in self?.statusItem?.button }
         ApprovalPrompt.shared.openPanel = { [weak self] in self?.togglePanel(nil) }
         ApprovalPrompt.shared.isPanelOpen = { [weak self] in self?.panelController?.isShown ?? false }
@@ -193,7 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func togglePanel(_ sender: Any?) {
         guard let button = statusItem?.button else { return }
-        panelController?.toggle(relativeTo: button)
+        panelController?.toggle(relativeTo: button, byIcon: sender != nil)
     }
 
     private func showWizard() {
@@ -256,8 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Date().timeIntervalSince(launchedAt) < Self.reopenGraceSeconds {
             return false
         }
-        NSApp.activate(ignoringOtherApps: true)
-        SettingsWindow.shared.show()
+        SettingsLink.shared.reopen()
         return false
     }
 
@@ -265,14 +272,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// VPN and restores the direct network first (DESIGN.md §21.5). A
     /// Helper that does not answer cannot hold the quit hostage: after
     /// 15 s the App quits anyway.
-    private var quitting = false
+    private var quitPhase: QuitRecovery.Phase = .idle
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // ⌘Q in the settings process closes Settings only; the VPN is the
         // menu-bar App's (§32.15).
         if AppRole.isSettings { return .terminateNow }
-        if quitting { return .terminateNow }
-        quitting = true
+        // Capture shutdown/logout AppleEvent reason synchronously before
+        // the AppleEvent stack unwinds.
+        let isSystemQuit = systemPoweringOff || QuitRecovery.isSystemLogoutOrShutdown()
+        let decision = QuitRecovery.shouldTerminateDecision(phase: &quitPhase, systemQuit: isSystemQuit && quitPhase != .idle)
+        guard decision == .terminateLater else { return decision }
         Observability.record(.disconnected, .quit)
         // Answer the click at once (DESIGN.md §23.8): the icon and any
         // window go now; the VPN wind-down below can take a while in the
@@ -280,9 +290,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem?.isVisible = false
         NSApp.windows.forEach { $0.orderOut(nil) }
         var replied = false
-        let reply = {
+        let reply = { [weak self] in
             guard !replied else { return }
             replied = true
+            self?.quitPhase = .exiting
             Observability.flush()
             // Nothing of ours outlives the App (DESIGN.md §23.11): a
             // command the 15 s cap cut short, an openssl or ping still
@@ -297,10 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        // Capture shutdown/logout AppleEvent reason and non-interactive quit
-        // flags synchronously before the AppleEvent stack unwinds.
-        let suppressRecoveryPrompt = systemPoweringOff
-            || QuitRecovery.isSystemLogoutOrShutdown()
+        let suppressRecoveryPrompt = isSystemQuit
             || QuitRecovery.consumeNonInteractiveQuit()
             || UpdateChecker.shared.installing
         // The 15 s cap is a run-loop timer in every mode, not a main-queue
@@ -317,18 +325,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // The service did not answer while the network was held: do not
             // quit silently and strand the Mac offline (DESIGN §140.1).
+            // Keep quitPhase = .awaitingForcedRecovery across the alert and
+            // admin password dialog so duplicate ⌘Q cannot re-enter (§153.3).
             cap.invalidate()
             self.statusItem?.isVisible = true
-            self.quitting = false
+            self.quitPhase = .awaitingForcedRecovery
             AppQuit.onRunLoop { [weak self] in
                 guard let self else { return }
                 QuitRecovery.offerForcedRecovery(
                     thenExit: reply,
                     onRestoreSucceeded: { [weak self] in
-                        self?.quitting = true
+                        self?.quitPhase = .exiting
                         self?.statusItem?.isVisible = false
                     },
-                    onCancel: {
+                    onCancel: { [weak self] in
+                        self?.quitPhase = .idle
                         AppQuit.onRunLoop { NSApp.reply(toApplicationShouldTerminate: false) }
                     }
                 )

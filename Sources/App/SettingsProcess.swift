@@ -24,7 +24,11 @@ final class SettingsLink {
     static let shared = SettingsLink()
 
     private var transport: SettingsTransport?
-    private var process: Process?
+    /// Set outside this file only by the tests.
+    var process: Process?
+    /// Closes the panel: it floats above every window and stayed over Settings
+    /// when `open -a` or a notification brought them forward (§174).
+    var beforeShow: () -> Void = {}
     private var healthSubscription: AnyCancellable?
     private var cancellables = Set<AnyCancellable>()
     private var pendingReplies: [String: (String?) -> Void] = [:]
@@ -44,6 +48,7 @@ final class SettingsLink {
     /// Opens Settings on `tab`: starts the settings process, or brings the
     /// running one forward.
     func show(tab: String?, egressRule: UInt32? = nil) {
+        beforeShow()
         if let process, process.isRunning {
             transport?.send(["type": "show", "tab": tab ?? "", "egressRule": egressRule.map(String.init) ?? ""])
             return
@@ -90,6 +95,14 @@ final class SettingsLink {
             NSLog("AlwaysConnect: settings process failed to start")
             if !HelperInstaller.isAppBundlePresent { Self.showAppMovedAlert() }
         }
+    }
+
+    /// The App was opened again (Finder, Spotlight). Open Settings come
+    /// forward by themselves: the App taking the focus first, with no window
+    /// of its own, pulled it off a sheet there (§165).
+    func reopen(activate: () -> Void = { NSApp.activate(ignoringOtherApps: true) }) {
+        if process?.isRunning != true { activate() }
+        show(tab: nil)
     }
 
     private static func showAppMovedAlert() {
@@ -172,6 +185,7 @@ final class SettingsLink {
         case "dropProtectionChanged": client.dropProtectionChanged()
         case "credentialsChanged": client.credentialsChanged()
         case "loginCertificateChanged": client.credentialsChanged(certificateChanged: true)
+        case "loginSettingsSaved": client.loginSettingsSaved()
         case "onDemandChanged": client.onDemandSettingsChanged()
         case "connect": reply(id, client.connectWithStoredCredentials(manual: true) ? "1" : "0"); return
         case "refreshStatus": client.refreshStatus()
@@ -198,6 +212,12 @@ final class SettingsLink {
             return
         case "observabilitySnapshot":
             client.fetchObservability("diag.snapshot", args: "{\"redact\":true}") { [weak self] json in self?.reply(id, json) }
+            return
+        case "observabilityPreFlows":
+            client.fetchObservability("pre-protection-flows") { [weak self] json in self?.reply(id, json) }
+            return
+        case "observabilityPreCheckup":
+            client.fetchObservability("pre-protection-checkup") { [weak self] json in self?.reply(id, json) }
             return
         case "hotkey": HotkeyManager.shared.apply(ProfileStore.loadAppSettings())
         case "approvalCard": ApprovalPrompt.shared.settingsChanged()

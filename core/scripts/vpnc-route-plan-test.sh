@@ -4,7 +4,8 @@ set -euo pipefail
 
 SOURCE=${1:?pass the dumped vpnc script}
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 export HOOK_TEST_LOG="$WORK/commands"
 if grep -En '(^|[[:space:]/])route[[:space:]]+-n|route-state' "$SOURCE"; then
     echo "the hook still writes its own routes or journal" >&2
@@ -64,3 +65,4 @@ grep -Fx 'routes connect 203.0.113.8 utun7 198.51.100.10' "$HOOK_TEST_LOG"
 : > "$HOOK_TEST_LOG"
 ALWAYSCONNECT_NO_ROUTES=1 "$WORK/hook" connect | grep -Fx 'AC_HOOK connect tun=utun7 gateway=203.0.113.5 dns=198.51.100.53,198.51.100.54'
 test ! -s "$HOOK_TEST_LOG"
+DONE=1

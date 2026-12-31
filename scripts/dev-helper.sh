@@ -268,11 +268,23 @@ prepare_network_fallback() {
     # App and service installs have already verified a root-private snapshot
     # in RootBootstrap. Manual sudo installs take and verify their own copy.
     if [ "${1:-}" != --verified-snapshot ]; then
-        local app
+        local app snap link target links_file
         app=$(cd "$(dirname "$src")/../../.." && pwd -P)
-        ditto "$app" "$fallback_stage/AlwaysConnect.app"
-        codesign --verify --strict --deep -R='certificate leaf exists' "$fallback_stage/AlwaysConnect.app"
-        src="$fallback_stage/AlwaysConnect.app/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
+        snap="$fallback_stage/AlwaysConnect.app"
+        ditto "$app" "$snap"
+        links_file="$fallback_stage/links.nul"
+        /usr/bin/find "$snap" -type l -print0 > "$links_file" || return 1
+        while IFS= read -r -d '' link; do
+            target=$(/usr/bin/readlink "$link") || return 1
+            case "$target" in
+                /*|..|../*|*/../*|*/..) echo "App 包含不安全的外部链接，已停止" >&2; return 1 ;;
+            esac
+        done < "$links_file"
+        /bin/rm -f "$links_file" || return 1
+        chown -R root:wheel "$snap" || return 1
+        /bin/chmod -R go-w "$snap" || return 1
+        codesign --verify --strict --deep -R='certificate leaf[subject.CN] exists' "$snap"
+        src="$snap/Contents/Library/LaunchDaemons/AlwaysConnectHelper"
     fi
     local resources
     resources="$(cd "$(dirname "$src")/../.." && pwd -P)/Resources"
@@ -584,7 +596,7 @@ recover)
     ;;
 status)
     launchctl print system/$LABEL 2>/dev/null | grep -E "^\s*(state|pid|last exit code) =" || echo "daemon not loaded"
-    for f in guard.json pf-state.json route-state route-ledger; do
+    for f in guard.json pf-release-token pf-state.json route-state route-ledger; do
         [ -e "$SUPPORT/$f" ] && echo "held: $SUPPORT/$f present" || true
     done
     ;;

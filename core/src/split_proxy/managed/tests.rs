@@ -514,12 +514,7 @@ fn idle_retire_and_try_acquire_are_mutually_exclusive() {
     // Window A: idle_watcher seals retirement before running terminate_now().
     // A concurrent Ready fast-path call to lease.try_acquire_stream() during
     // that exact window MUST observe None instead of binding to the dying lease.
-    let mgr = super::ManagedManager {
-        inner: Arc::new(std::sync::Mutex::new(super::ManagerInner::default())),
-        ready_cv: Arc::new(std::sync::Condvar::new()),
-        idle_cv: Arc::new(std::sync::Condvar::new()),
-        next_gen: std::sync::atomic::AtomicU64::new(1),
-    };
+    let mgr = super::ManagedManager::isolated_for_test();
     mgr.set_idle_release_for_test(Duration::from_millis(20));
 
     let entered_window = Arc::new(Barrier::new(2));
@@ -571,12 +566,7 @@ fn idle_watcher_never_misses_last_guard_drop_before_wait() {
     // immediately before calling `idle_cv.wait(st)`. Another thread drops the
     // last guard concurrently. Because `on_idle` serializes on ManagerInner,
     // the notification cannot be lost and retirement must complete promptly.
-    let mgr = super::ManagedManager {
-        inner: Arc::new(std::sync::Mutex::new(super::ManagerInner::default())),
-        ready_cv: Arc::new(std::sync::Condvar::new()),
-        idle_cv: Arc::new(std::sync::Condvar::new()),
-        next_gen: std::sync::atomic::AtomicU64::new(1),
-    };
+    let mgr = super::ManagedManager::isolated_for_test();
     mgr.set_idle_release_for_test(Duration::from_millis(30));
 
     let lease = super::process::GenerationLease::dummy_for_test();
@@ -663,4 +653,171 @@ fn route_via_same_route_rejects_same_index_node_or_credential_change() {
     assert!(!proxy_a.same_route(&proxy_b));
     assert!(!proxy_a.same_route(&native_0));
     assert!(!standby_a.same_route(&native_0));
+}
+
+#[test]
+fn sync_on_path_with_local_ip_revokes_live_entrance_when_same_network_local_ip_changes() {
+    use crate::split_proxy::{Routing, Table};
+    use std::collections::BTreeMap;
+
+    let mgr = super::ManagedManager::isolated_for_test();
+    let spec = ManagedSpec::Trojan(trojan::TrojanSpec {
+        host: "t.example".into(),
+        port: 443,
+        password: "pw".into(),
+        sni: Some("t.example".into()),
+        pin_sha256: None,
+        via_cisco: false,
+    });
+    let mut specs = BTreeMap::new();
+    specs.insert(0, spec.clone());
+    let routing = Routing::new(Table::default());
+
+    let lease = super::process::GenerationLease::dummy_for_test();
+    mgr.install_test_lease(0, spec.clone(), lease);
+
+    // First sync binds (en0, 192.168.127.1) + local IP .2 -> keeps live entrance.
+    mgr.sync_on_path_with_local_ip(
+        specs.clone(),
+        routing.clone(),
+        None,
+        Some(("en0", "192.168.127.1")),
+        Some("192.168.127.2"),
+        None,
+    );
+    assert!(
+        mgr.running_socks_for(&spec).is_some(),
+        "initial sync on same local IP must keep running managed entrance"
+    );
+
+    // Same interface + same gateway + SAME local IP -> still reuses live entrance.
+    mgr.sync_on_path_with_local_ip(
+        specs.clone(),
+        routing.clone(),
+        None,
+        Some(("en0", "192.168.127.1")),
+        Some("192.168.127.2"),
+        None,
+    );
+    assert!(
+        mgr.running_socks_for(&spec).is_some(),
+        "unchanged local IP must reuse live managed entrance"
+    );
+
+    // Same interface + same gateway + DIFFERENT local IP (DHCP renewal) ->
+    // MUST revoke the old-source-IP entrance so sockets do not hang until timeout.
+    mgr.sync_on_path_with_local_ip(
+        specs,
+        routing,
+        None,
+        Some(("en0", "192.168.127.1")),
+        Some("192.168.127.12"),
+        None,
+    );
+    assert!(
+        mgr.running_socks_for(&spec).is_none(),
+        "same-network local IP change must revoke stale-source-IP managed entrance"
+    );
+}
+
+/// R4-5 (review4-a): When `reconcile_worker` sees `fingerprints.is_empty()`
+/// while terminating a running generation whose child ignores SIGTERM briefly,
+/// it MUST drop `LockRank::SplitProxyManaged` (`inner`) BEFORE `terminate_now()`
+/// so concurrent disconnect/status/stream-drop callers are not blocked for 2 s.
+#[test]
+fn r4_5_empty_fingerprints_drops_manager_lock_before_terminating_child() {
+    use super::{configure_binary, reconcile_worker, GenerationLease, HostResolver, ManagedManager};
+    use crate::split_proxy::{Routing, Table};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake_bin = dir.path().join("fake-proxy");
+    // Dummy executable just to pass `resolve_verified_binary` (non-root mode).
+    std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    configure_binary(fake_bin, None, true);
+
+    // Spawn a real child that confirms `trap '' TERM` is armed before reconcile runs,
+    // so `terminate_now()` sleeps ~2 s before SIGKILL.
+    let ready_file = dir.path().join("term-trapped");
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        &format!(
+            "trap '' TERM; touch '{}'; while :; do sleep 0.2; done",
+            ready_file.display()
+        ),
+    ]);
+    let child = crate::child_io::spawn(&mut cmd).unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while !ready_file.exists() && Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready_file.exists(), "child armed SIGTERM trap");
+    let lease = GenerationLease::new(1, child);
+
+    let mgr = ManagedManager::isolated_for_test();
+    let mk_spec = |host: &str| {
+        ManagedSpec::Trojan(trojan::TrojanSpec {
+            host: host.into(),
+            port: 443,
+            password: "pw".into(),
+            sni: Some(host.into()),
+            pin_sha256: None,
+            via_cisco: false,
+        })
+    };
+    let spec = mk_spec("proxy.example");
+    mgr.install_test_lease(1, spec.clone(), lease);
+
+    // Replace with an unresolvable hostname while the SIGTERM-ignoring child is running.
+    let bad_spec = mk_spec("unresolvable.invalid");
+    let mut specs = BTreeMap::new();
+    specs.insert(1, bad_spec);
+    let routing = Routing::new(Table::default());
+    let empty_resolver: HostResolver = Arc::new(|_| Vec::new());
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let inner = Arc::clone(&mgr.inner);
+    let ready_cv = Arc::clone(&mgr.ready_cv);
+    let idle_cv = Arc::clone(&mgr.idle_cv);
+    let rev = {
+        let mut st = inner.lock().unwrap();
+        st.specs = specs.clone();
+        st.desired_rev += 1;
+        st.reconciling_rev = Some(st.desired_rev);
+        st.desired_rev
+    };
+    let worker = std::thread::spawn(move || {
+        reconcile_worker(
+            inner,
+            ready_cv,
+            idle_cv,
+            rev,
+            2,
+            specs,
+            routing,
+            Some(empty_resolver),
+            None,
+        );
+        let _ = done_tx.send(());
+    });
+
+    // Give the worker 150 ms to reach `fingerprints.is_empty()` and start `terminate_now()` (~2 s).
+    std::thread::sleep(Duration::from_millis(150));
+    let t0 = Instant::now();
+    let _count = mgr.running_process_count();
+    let lock_wait = t0.elapsed();
+    let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    let _ = worker.join();
+    assert!(
+        lock_wait < Duration::from_millis(400),
+        "R4-5: ManagerInner lock was held across terminate_now() for {lock_wait:?}"
+    );
 }

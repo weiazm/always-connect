@@ -111,7 +111,7 @@ mod macos {
             .filter(|ip| ip.parse::<Ipv4Addr>().is_ok_and(|v| !v.is_loopback())).take(1).collect();
         if dns.is_empty() { return Err("no DNS server on the runner".into()); }
         println!("network: {interface}, DNS {dns:?}");
-        Ok(Network { interface: Some(interface), gateway: None, dns, default_interface: None })
+        Ok(Network { interface: Some(interface), gateway: None, dns, default_interface: None, local_ip: None })
     }
 
     pub fn run() -> Result<(), String> {
@@ -293,8 +293,12 @@ mod macos {
             let _ = asked.recv_timeout(Duration::from_secs(2));
             let _ = asked.recv_timeout(Duration::from_secs(2));
 
-            // Switch proxy exit to wrong country YY and update egress to invalidate cache.
+            // Switch proxy exit to wrong country YY. After PRX-20 (§152.1),
+            // unchanged `update_egress` / `update_rules` are intentional no-ops
+            // that preserve cached egress verdicts; toggle egress off and back
+            // on to force a fresh probe for the simulated country flip.
             *country.lock().unwrap() = "YY".into();
+            session.update_egress(None);
             session.update_egress(Some(EgressConfig {
                 enabled: true,
                 prefetch: Some(0),
@@ -305,8 +309,6 @@ mod macos {
                 }],
                 ..Default::default()
             }));
-            // Force epoch bump via rule update.
-            session.update_rules(vec![format!("proxy:0 socks5 127.0.0.1 {socks}"), format!("via:0:domain:{SITE}")]);
             while asked.try_recv().is_ok() {}
 
             let mut blocked = TcpStream::connect_timeout(&SocketAddr::from((proxied[0], site.port())), Duration::from_secs(5))
@@ -498,7 +500,7 @@ mod macos {
                 }],
                 ..Default::default()
             };
-            session.update_egress(Some(egress_cfg));
+            session.update_egress(Some(egress_cfg.clone()));
             if probe_443 {
                 let mut ok_app = TcpStream::connect_timeout(&SocketAddr::from((proxied[0], site.port())), Duration::from_secs(5))
                     .map_err(|e| format!("hysteria2 egress allow connect: {e}"))?;
@@ -509,7 +511,11 @@ mod macos {
                 if &ok_back != b"hy2-egress!" { return Err("hysteria2 egress allow wrong bytes".into()); }
             }
             *hy_country.lock().unwrap() = "YY".into();
-            session.update_rules(lines);
+            // After PRX-20 (§152.1), unchanged `update_rules` is a no-op and
+            // intentionally preserves cached egress verdicts; toggle egress off
+            // and back on to force a fresh probe for the simulated country flip.
+            session.update_egress(None);
+            session.update_egress(Some(egress_cfg));
             let mut blocked = TcpStream::connect_timeout(&SocketAddr::from((proxied[0], site.port())), Duration::from_secs(5))
                 .map_err(|e| format!("hysteria2 egress block connect: {e}"))?;
             blocked.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

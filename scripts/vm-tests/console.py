@@ -4,6 +4,7 @@
 import argparse
 import ipaddress
 import json
+import math
 from pathlib import Path
 import re
 import socket
@@ -116,6 +117,12 @@ class Console:
             raise ValueError("Click outside the console")
         for buttons in (0, 1, 0):
             self.connection.sendall(struct.pack("!BBHH", 5, buttons, x, y))
+
+    def hold(self, x, y, seconds):
+        self.connection.sendall(struct.pack("!BBHH", 5, 0, x, y))
+        self.connection.sendall(struct.pack("!BBHH", 5, 1, x, y))
+        time.sleep(seconds)
+        self.connection.sendall(struct.pack("!BBHH", 5, 0, x, y))
 
     def move(self, x, y):
         self.connection.sendall(struct.pack("!BBHH", 5, 0, x, y))
@@ -242,26 +249,108 @@ def png(width, height, pixels):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def menu_bar_icon(pixels, width, height):
-    """The middle of the leftmost item on the right side of a 2x menu bar.
+# Upper 30x22 region of AlwaysConnect's 2x Retina menu-bar globe icon
+# (GlobeGeometry, 2x2-downsampled to 15x11 quantized contrast 0..9). That region
+# stays unchanged across all status badges (plain, green arc, orange key, red !,
+# amber dots) and dimmed states, while separating cleanly from system icons
+# (Spotlight, Control Center, clock) regardless of macOS menu-bar ordering.
+_GLOBE_TEMPLATE = tuple(
+    int(ch)
+    for row in (
+        "000257778861000",
+        "004752265488300",
+        "037301630028720",
+        "188877600017460",
+        "581147685116173",
+        "780063014866055",
+        "776360000178236",
+        "725840000064856",
+        "730785100360296",
+        "551714863630094",
+        "273700038977891",
+    )
+    for ch in row
+)
+_GLOBE_TEMPLATE_MEAN = sum(_GLOBE_TEMPLATE) / len(_GLOBE_TEMPLATE)
+_GLOBE_TEMPLATE_NORM = math.sqrt(sum((v - _GLOBE_TEMPLATE_MEAN) ** 2 for v in _GLOBE_TEMPLATE))
+_GLOBE_MIN_NCC = 0.55
 
-    The App has the only third-party icon in the guest, and new items go to the
-    left. The clock is the rightmost: it grows by a digit at ten o'clock and
-    pushes everything left of it along, so no fixed place is right all day.
+
+def _globe_match_score(brightness, width, height, bg, start):
+    """Best normalized cross-correlation of a 2x menu-bar cluster with AlwaysConnect's globe."""
+    best = -1.0
+    n = len(_GLOBE_TEMPLATE)
+    for dy in (-2, -1, 0, 1, 2):
+        for dx in (-2, -1, 0, 1, 2):
+            sx, sy = start + dx, 14 + dy
+            vals = []
+            for gy in range(11):
+                py = sy + gy * 2
+                for gx in range(15):
+                    px = sx + gx * 2
+                    tot = 0.0
+                    for oy in (0, 1):
+                        yy = py + oy
+                        if 0 <= yy < height:
+                            for ox in (0, 1):
+                                xx = px + ox
+                                if 0 <= xx < width:
+                                    tot += abs(bg - brightness(xx, yy))
+                    vals.append(tot * 0.25)
+            mean = sum(vals) / n
+            num = 0.0
+            den = 0.0
+            for v, t in zip(vals, _GLOBE_TEMPLATE):
+                dv = v - mean
+                num += dv * (t - _GLOBE_TEMPLATE_MEAN)
+                den += dv * dv
+            if den > 1e-6:
+                score = num / (math.sqrt(den) * _GLOBE_TEMPLATE_NORM)
+                if score > best:
+                    best = score
+    return best
+
+
+def menu_bar_icon(pixels, width, height):
+    """Locate AlwaysConnect's globe icon on the right side of a 2x menu bar.
+
+    macOS does not guarantee that our icon stays leftmost (e.g. Spotlight can
+    appear to its left on a fresh boot), and the clock shifts everything left at
+    ten o'clock. Scan every icon-sized cluster on the right half of the bar and
+    pick the one matching our GlobeGeometry fingerprint.
     """
     top, bottom = 12, min(46, height)
+    if bottom <= top or width < 64:
+        return None
     brightness = lambda x, y: sum(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
+    right_start = int(width * 0.55)
+    bg_samples = sorted(brightness(x, top) for x in range(right_start, width, 4))
+    bg = bg_samples[len(bg_samples) // 2] if bg_samples else 690
+
+    clusters = []
     start = None
-    for x in range(int(width * 0.55), width):
+    last = 0
+    for x in range(right_start, width):
         column = [brightness(x, y) for y in range(top, bottom)]
         if max(column) - min(column) > 120:
             start = x if start is None else start
             last = x
         elif start is not None and x - last > 16:
             if 20 <= last - start <= 80:
-                return (start + last) / 2 / width, (top + bottom) / 2 / height
-            return None
-    return None
+                clusters.append((start, last))
+            start = None
+    if start is not None and 20 <= last - start <= 80:
+        clusters.append((start, last))
+
+    best = None
+    for s, e in clusters:
+        score = _globe_match_score(brightness, width, height, bg, s)
+        if score >= _GLOBE_MIN_NCC and (best is None or score > best[0]):
+            best = (score, s, e)
+    if best is None:
+        return None
+    _, s, e = best
+    return (s + e) / 2 / width, (top + bottom) / 2 / height
 
 
 def menu_button(guest):

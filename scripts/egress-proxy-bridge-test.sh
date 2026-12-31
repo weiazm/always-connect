@@ -7,7 +7,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 LIB="$ROOT/core/target/release/libalwaysconnect_core.a"
 (cd "$ROOT/core" && cargo build --release --quiet)
 cd "$WORK"
@@ -139,3 +140,4 @@ assert all(t == ("protected.example.invalid", 443) for t in socks_targets)
 assert len(names) == 6 and all(n == "protected.example.invalid" for n in names)
 print("PASS Swift EgressProbe + Rust OneShotBridge + SOCKS5 + TLS full cross-language chain")
 PY
+DONE=1

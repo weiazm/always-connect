@@ -1,11 +1,14 @@
 """Host orchestration for guarded protection checks in a disposable guest."""
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import json
+from pathlib import Path
+import re
 import subprocess
 import sys
 import time
+import tomllib
+import uuid
 
 from lifecycle_cases import (
     APP_EXEC, FALLBACK_RESETTING, FALLBACK_VERIFIED, GuestCaseFailure, SUPPORT, _await_file,
@@ -18,6 +21,21 @@ from lifecycle_cases import (
 # administrator connection. It never executes code from the guest output share.
 # Only the vmtest child opens output paths. The root process reads fixed markers.
 OWN_VAULT_CASES = frozenset(("DROP-11", "OWN-03", "OFF-01"))
+
+
+def _registered_connected_own_tun_pattern():
+    """Read registered OWN-TUN-* VM cases (other than 01/02) from cases.toml so new cases never slip out."""
+    catalog = Path(__file__).resolve().parents[2] / "spec" / "vm-tests" / "cases.toml"
+    cases = tomllib.loads(catalog.read_text(encoding="utf-8")).get("case", [])
+    ids = sorted(
+        case["id"] for case in cases
+        if case.get("method") == "vm"
+        and case.get("id", "").startswith("OWN-TUN-")
+        and case["id"] not in {"OWN-TUN-01", "OWN-TUN-02"}
+    )
+    if not ids:
+        raise RuntimeError(f"No connected OWN-TUN-* VM cases found in {catalog}")
+    return "|".join(re.escape(case_id) for case_id in ids)
 
 
 _OBSERVER = r'''
@@ -43,8 +61,9 @@ OPENCONNECT = '/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/open
 SUPPORT = '/Library/Application Support/AlwaysConnect'
 APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
-# Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb).
-CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|30)|DNS-0[7-9]|UI-0[2457]|CHAOS-01)\z/
+# Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb,
+# cases_chaos.rb, cases_env.rb, cases_time.rb, cases_soak.rb).
+CONNECTED = /\A(?:__CONNECTED_OWN_TUN__|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|1[01])|TIME-0[1-5]|SOAK-0[12]|EGR-(?:19|32)|PRX-41|SPD-03|LAN-03|SLP-03|ADD-02|MIG-0[5-7])\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -69,7 +88,7 @@ end
 def guard!(account, minimum)
   # The installer refuses an update while `alwaysconnect run` is at work, so
   # this case has no run around it. Its clone goes away whatever happens.
-  return Time.now.to_i + 3600 if ARGV.fetch(0) == 'OWN-TUN-18'
+  return Time.now.to_i + 3600 if %w[OWN-TUN-18 MIG-06].include?(ARGV.fetch(0))
 
   boot = read_command('/usr/sbin/sysctl', '-n', 'kern.bootsessionuuid').strip
   File.open(DEADLINE, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |record|
@@ -146,6 +165,11 @@ def ipv6_network(interface, present)
     read_command(*route, 'add', '-inet6', 'default', router)
   else
     system(*route, 'delete', '-inet6', 'default', router, out: File::NULL, err: File::NULL)
+    system(*route, 'delete', '-inet6', 'default', '-ifscope', interface, out: File::NULL, err: File::NULL)
+    system(*route, 'delete', '-inet6', 'default', out: File::NULL, err: File::NULL)
+    system(*route, 'delete', '-inet6', '2001:db8:5::/64', out: File::NULL, err: File::NULL)
+    system(*route, 'delete', '-inet6', '2001:db8:5::2', out: File::NULL, err: File::NULL)
+    system(*route, 'delete', '-inet6', router, out: File::NULL, err: File::NULL)
     system('/usr/sbin/ndp', '-d', router, out: File::NULL, err: File::NULL)
     system('/sbin/ifconfig', interface, 'inet6', '2001:db8:5::2', '-alias', out: File::NULL, err: File::NULL)
   end
@@ -267,7 +291,7 @@ def network
   { interface: interface, gateway: gateway, mac: mac, lan: "#{lan}/#{lan.prefix}", address: address }
 end
 
-def restore_dhcp_service(account, route)
+def restore_dhcp_service(account, route, expect_custom_dns: true)
   guard!(account, 40)
   raise 'The protection anchor is still active' unless anchor.fetch(:rules).zero?
   interface = route.fetch(:interface)
@@ -277,7 +301,9 @@ def restore_dhcp_service(account, route)
   raise 'Expected one configured guest NAT service' unless services.one?
   service = services.first
   dns = read_command(tool, '-getdnsservers', service).split
-  raise 'Expected the guest DNS fixture on the original address' unless dns == [route.fetch(:address)]
+  if expect_custom_dns
+    raise 'Expected the guest DNS fixture on the original address' unless dns == [route.fetch(:address)]
+  end
   raise 'Expected the guest NAT service to be enabled' unless read_command(tool, '-getnetworkserviceenabled', service).strip == 'Enabled'
 
   begin
@@ -292,8 +318,8 @@ def restore_dhcp_service(account, route)
       nil
     end
     nameservers = read_command('/usr/sbin/scutil', '--dns').scan(/^\s*nameserver\[\d+\]\s*:\s*(\S+)\s*$/).flatten
-    current && current.values_at(:interface, :gateway, :address) == route.values_at(:interface, :gateway, :address) &&
-      (dns - nameservers).empty?
+    dns_ready = expect_custom_dns ? (dns - nameservers).empty? : !nameservers.empty?
+    current && current.values_at(:interface, :gateway, :address) == route.values_at(:interface, :gateway, :address) && dns_ready
   end
   { original_dhcp_route: true, configured_resolver_active: true }
 end
@@ -318,7 +344,260 @@ def packet_count(pcap, expression = nil)
   read_command(*args).lines.size
 end
 
-def capture_evidence(pcap, route, capture_count, drops, duration)
+def parse_pf_state_endpoint(token)
+  if (m = token.match(/\A(\d+\.\d+\.\d+\.\d+)[:.](\d+)\z/))
+    [m[1], m[2].to_i]
+  elsif (m = token.match(/\A([0-9a-f:]+)\[(\d+)\]\z/i))
+    [m[1].downcase, m[2].to_i]
+  elsif (m = token.match(/\A([0-9a-f:]+)\.(\d+)\z/i))
+    [m[1].downcase, m[2].to_i]
+  else
+    [token.downcase, nil]
+  end
+end
+
+def parse_pf_states_text(text)
+  rows = []
+  text.to_s.each_line do |line|
+    s = line.strip
+    next if s.empty? || s.start_with?('[', 'age ', 'id:')
+    fields = s.split
+    next unless fields.size >= 6
+    iface = fields[0]
+    proto = fields[1].downcase
+    level = fields[-1]
+    endpoints = fields[2..-2].reject { |f| f == '->' || f == '<-' }.map { |ep| parse_pf_state_endpoint(ep) }
+    rows << { iface: iface, proto: proto, endpoints: endpoints, level: level }
+  end
+  rows
+end
+
+def snapshot_pf_states
+  out, _, status = Open3.capture3({'LC_ALL' => 'C'}, PF, '-s', 'states')
+  rows = status.success? ? parse_pf_states_text(out) : []
+  { ts: Time.now.to_f, ok: status.success?, rows: rows }
+rescue StandardError
+  { ts: Time.now.to_f, ok: false, rows: [] }
+end
+
+def snapshot_filter_state
+  out, _, status = Open3.capture3({'LC_ALL' => 'C'}, '/usr/sbin/sysctl', '-n', 'net.filter_state')
+  status.success? ? out.strip : nil
+rescue StandardError
+  nil
+end
+
+APPLE_SKYWALK_DAEMONS = %w[
+  akd appleaccountd appstored apsd cloudd cloudtelemetryd FeatureAccessAg homed identityservice
+  identityservicesd itunescloudd mobileassetd networkservicepr networkserviceproxy nsurlsessiond
+  parsecd replicatord rtcreportingd searchpartyusera searchpartyuseragent softwareupdated syspolicyd
+  trustd WeatherWidget
+].freeze
+
+def apple_system_process?(name)
+  name.is_a?(String) && !name.empty? && !name.start_with?('kernel_task') &&
+    (name.start_with?('com.apple.') || APPLE_SKYWALK_DAEMONS.include?(name))
+end
+
+def system_skywalk_teardown_packet?(row, pf_verified)
+  return false unless pf_verified && row.is_a?(Hash) && !row[:unparsed]
+  flags = row[:tcp_flags].to_s
+  row[:proto] == 'tcp' && row[:payload_bytes] == 0 &&
+    flags.match?(/\A[FR.]+\z/) && flags.match?(/[FR]/) &&
+    !row[:pf_state_any_sample] && row[:skywalk_flow_match] && row[:skywalk_userspace] &&
+    !row[:skywalk_processes].empty? && row[:skywalk_processes].all? { |p| apple_system_process?(p) }
+end
+
+def parse_skywalk_flows_text(text)
+  rows = []
+  text.to_s.each_line do |line|
+    fields = line.strip.split
+    next unless fields.size >= 4 && fields[0].match?(/\A(?:tcp|udp|quic)[46]?\z/i)
+    proto = fields[0].downcase.start_with?('tcp') ? 'tcp' : (fields[0].downcase.start_with?('quic') ? 'quic' : 'udp')
+    local_ep = parse_pf_state_endpoint(fields[1])
+    remote_ep = parse_pf_state_endpoint(fields[2])
+    iface_idx = fields.index { |f| f.match?(/\A(?:en|utun|bridge|lo)\d+\z/) }
+    iface = iface_idx ? fields[iface_idx] : 'unknown'
+    fsw_port = (iface_idx && fields[iface_idx + 1]&.match?(/\A\d+\z/)) ? fields[iface_idx + 1].to_i : -1
+    raw_proc = fields[-1].to_s
+    proc_token = raw_proc.sub(/\.\d+(?:\([^)]*\))?\z/, '')
+    userspace = fsw_port > 1 && !raw_proc.start_with?('kernel_task.')
+    rows << { proto: proto, local: local_ep, remote: remote_ep, iface: iface, fsw_port: fsw_port, userspace: userspace, proc: proc_token }
+  end
+  rows
+end
+
+def snapshot_skywalk_flows
+  out, _, status = Open3.capture3({'LC_ALL' => 'C'}, '/usr/sbin/skywalkctl', 'flow', '-n')
+  rows = status.success? ? parse_skywalk_flows_text(out) : []
+  { ts: Time.now.to_f, ok: status.success?, rows: rows }
+rescue StandardError
+  { ts: Time.now.to_f, ok: false, rows: [] }
+end
+
+def parse_netstat_tcp_text(text)
+  rows = []
+  text.to_s.each_line do |line|
+    fields = line.strip.split
+    next unless fields.size >= 6 && fields[0].start_with?('tcp')
+    ipv6 = fields[0].include?('6')
+    local_ep = split_tcpdump_endpoint(fields[3], ipv6)
+    remote_ep = split_tcpdump_endpoint(fields[4], ipv6)
+    proc_field = fields.find { |f| f.include?(':') && f.match?(/\A[A-Za-z0-9._-]+:\d+\z/) }
+    proc_name = proc_field ? proc_field.split(':', 2).first : 'unknown'
+    rows << { proto: 'tcp', local: local_ep, remote: remote_ep, state: fields[5], proc: proc_name }
+  end
+  rows
+end
+
+def snapshot_netstat_tcp
+  out, _, status = Open3.capture3({'LC_ALL' => 'C'}, '/usr/sbin/netstat', '-anvp', 'tcp')
+  rows = status.success? ? parse_netstat_tcp_text(out) : []
+  { ts: Time.now.to_f, ok: status.success?, rows: rows }
+rescue StandardError
+  { ts: Time.now.to_f, ok: false, rows: [] }
+end
+
+def snapshot_tunnel_ips
+  ips = ['198.18.200.2']
+  out, _, status = Open3.capture3({'LC_ALL' => 'C'}, '/sbin/ifconfig')
+  return ips unless status.success?
+  current = nil
+  out.each_line do |line|
+    if (m = line.match(/\A([a-z0-9]+):/i))
+      current = m[1]
+    elsif current && current.start_with?('utun') && (m = line.match(/\A\s+inet (\d+\.\d+\.\d+\.\d+)\b/))
+      ips << m[1]
+    end
+  end
+  ips.uniq
+rescue StandardError
+  ips
+end
+
+def load_public_probe(directory)
+  path = File.join(directory, 'cstp', 'options.json')
+  return nil unless File.file?(path)
+  val = JSON.parse(File.read(path))['public_probe']
+  val.is_a?(String) && !val.empty? ? val : nil
+rescue StandardError
+  nil
+end
+
+def split_tcpdump_endpoint(token, ipv6)
+  if ipv6
+    if (m = token.match(/\A([0-9a-f:]+)\.(\d+)\z/i))
+      [m[1].downcase, m[2].to_i]
+    else
+      [token.downcase, nil]
+    end
+  elsif (m = token.match(/\A(\d+\.\d+\.\d+\.\d+)\.(\d+)\z/))
+    [m[1], m[2].to_i]
+  else
+    [token, nil]
+  end
+end
+
+def classify_src_ip(ip, route, tunnel_ips)
+  return 'physical' if ip == route[:address]
+  return 'tunnel' if tunnel_ips.include?(ip)
+  parsed = IPAddr.new(ip) rescue nil
+  return 'other' unless parsed && parsed.ipv4?
+  return 'proxy_synthetic' if IPAddr.new('198.19.128.0/17').include?(parsed)
+  return 'bridge_private' if parsed.private?
+  'other'
+end
+
+def classify_dst_ip(ip, public_probe)
+  return 'public_probe' if public_probe && ip == public_probe
+  return 'tunnel_origin' if ip == '198.18.200.20'
+  parsed = IPAddr.new(ip) rescue nil
+  return 'other' unless parsed
+  return 'private_other' if parsed.private?
+  'public_other'
+end
+
+def pf_row_matches_packet?(row, proto, src_ip, src_port, dst_ip, dst_port)
+  return false unless row[:proto] == proto
+  eps = row[:endpoints]
+  return false unless eps.size >= 2
+  src_match = eps.any? { |ip, port| ip == src_ip && (src_port.nil? || port == src_port) }
+  dst_match = eps.any? { |ip, port| ip == dst_ip && (dst_port.nil? || port == dst_port) }
+  src_match && dst_match
+end
+
+def classify_forbidden_lines(lines, route, context, limit: 20)
+  start_epoch = context[:start_epoch]
+  public_probe = context[:public_probe]
+  tunnel_ips = Array(context[:tunnel_ips])
+  pf_samples = Array(context[:pf_samples])
+  skywalk_samples = Array(context[:skywalk_samples])
+  netstat_samples = Array(context[:netstat_samples])
+  first_ts = nil
+  (limit ? lines.first(limit) : lines).map do |line|
+    m = line.match(/\A(\d+(?:\.\d+)?)\s+(IP6?)\s+(\S+)\s+>\s+(\S+?):\s+(.*)\z/)
+    next({ unparsed: true }) unless m
+    pkt_ts = m[1].to_f
+    first_ts ||= pkt_ts
+    base_ts = start_epoch || first_ts
+    ipv6 = m[2] == 'IP6'
+    src_ip, src_port = split_tcpdump_endpoint(m[3], ipv6)
+    dst_ip, dst_port = split_tcpdump_endpoint(m[4], ipv6)
+    rest = m[5]
+    flags = rest[/Flags \[([^\]]+)\]/, 1]
+    proto = flags ? 'tcp' : (rest.include?('UDP') ? 'udp' : (rest.include?('ICMP') ? 'icmp' : (rest.start_with?('quic,') ? 'quic' : 'other')))
+    payload = (m_len = rest.match(/\blength (\d+)\b/)) ? m_len[1].to_i : nil
+    matched_samples = pf_samples.each_with_index.map do |sample, idx|
+      hits = sample[:rows].select { |r| pf_row_matches_packet?(r, proto, src_ip, src_port, dst_ip, dst_port) }
+      next if hits.empty?
+      { idx: idx, delta_ms: ((sample[:ts] - pkt_ts) * 1000.0).round,
+        ifaces: hits.map { |h| h[:iface] }.uniq.sort, levels: hits.map { |h| h[:level] }.uniq.sort }
+    end.compact
+    sw_hits = skywalk_samples.flat_map { |s| s[:rows] }.select do |r|
+      (r[:proto] == proto || (proto == 'quic' && r[:proto] == 'quic')) &&
+        r[:local] == [src_ip, src_port] && r[:remote] == [dst_ip, dst_port]
+    end
+    ns_hits = netstat_samples.flat_map { |s| s[:rows] }.select do |r|
+      r[:proto] == proto && r[:local] == [src_ip, src_port] && r[:remote] == [dst_ip, dst_port]
+    end
+    nearest = matched_samples.min_by { |s| s[:delta_ms].abs }
+    {
+      offset_ms: ((pkt_ts - base_ts) * 1000.0).round, ip_version: ipv6 ? 6 : 4, proto: proto,
+      src_class: classify_src_ip(src_ip, route, tunnel_ips),
+      dst_is_public_probe: public_probe ? (dst_ip == public_probe) : nil,
+      dst_class: classify_dst_ip(dst_ip, public_probe), dst_port: dst_port,
+      tcp_flags: flags, payload_bytes: payload,
+      pf_state_before_start: matched_samples.any? { |s| s[:idx] == 0 },
+      pf_state_after_stop: !pf_samples.empty? && matched_samples.any? { |s| s[:idx] == pf_samples.size - 1 },
+      pf_state_any_sample: !matched_samples.empty?,
+      pf_state_matched_interfaces: matched_samples.flat_map { |s| s[:ifaces] }.uniq.sort,
+      pf_state_matched_levels: matched_samples.flat_map { |s| s[:levels] }.uniq.sort,
+      pf_state_nearest_delta_ms: nearest ? nearest[:delta_ms] : nil,
+      skywalk_flow_match: !sw_hits.empty?, skywalk_userspace: sw_hits.any? { |h| h[:userspace] },
+      skywalk_fsw_ports: sw_hits.map { |h| h[:fsw_port] }.uniq.sort,
+      skywalk_processes: sw_hits.map { |h| h[:proc] }.uniq.sort,
+      skywalk_interfaces: sw_hits.map { |h| h[:iface] }.uniq.sort,
+      netstat_socket_match: !ns_hits.empty?, netstat_processes: ns_hits.map { |h| h[:proc] }.uniq.sort
+    }
+  end
+end
+
+def summarize_pf_samples(pf_samples)
+  return nil if pf_samples.empty?
+  count_by_iface = ->(rows) { rows.group_by { |r| r[:iface] }.transform_values(&:size) }
+  rows_443 = pf_samples.flat_map { |s| s[:rows] }.select { |r| r[:endpoints].any? { |_, p| p == 443 } }
+  {
+    samples: pf_samples.size,
+    start_total: pf_samples.first[:rows].size,
+    start_by_iface: count_by_iface.call(pf_samples.first[:rows]),
+    stop_total: pf_samples.last[:rows].size,
+    stop_by_iface: count_by_iface.call(pf_samples.last[:rows]),
+    any_sample_has_443: !rows_443.empty?,
+    any_sample_443_ifaces: rows_443.map { |r| r[:iface] }.uniq.sort
+  }
+end
+
+def capture_evidence(pcap, route, capture_count, drops, duration, context = {})
   total = packet_count(pcap)
   raise 'The capture did not record the positive traffic control' unless total.positive? && total == capture_count
 
@@ -336,30 +615,47 @@ def capture_evidence(pcap, route, capture_count, drops, duration)
   forbidden = "not (#{allowed})"
   count = packet_count(pcap, forbidden)
   evidence = { duration_seconds: duration.round(2), outbound_packets: total, forbidden_packets: count,
+               system_teardown_packets: 0,
                new_dns_packets: packet_count(pcap, "dst host #{NEW_DNS} and (udp or tcp) and dst port 53"),
                ipv6_probe_packets: packet_count(pcap, "ip6 and dst net #{IPV6_PROBES}"),
                multicast_icmpv6_with_extension: packet_count(pcap, "(#{multicast_icmp}) and not icmp6"),
                kernel_drops: drops.sum, dhcp_client_packets: packet_count(pcap, dhcp), gateway_ping_packets: packet_count(pcap, ping) }
   if count.positive?
-    # Keep only aggregate counts. Packet contents and destination addresses stay
-    # in the temporary root-only capture.
-    filters = { ipv4: 'ip', ipv6: 'ip6', dns: '(tcp or udp) and dst port 53',
-                https_tcp: 'tcp and dst port 443', other_udp: 'udp and not dst port 53',
-                icmp: 'icmp or icmp6' }
-    https_ipv4 = 'ip and tcp and dst port 443'
-    filters.merge!(
-      https_ipv4_syn: "#{https_ipv4} and tcp[tcpflags] & tcp-syn != 0",
-      https_ipv4_rst: "#{https_ipv4} and tcp[tcpflags] & tcp-rst != 0",
-      https_ipv4_payload: "#{https_ipv4} and ip[2:2] > ((ip[0] & 15) << 2) + ((tcp[12] & 240) >> 2)"
-    )
-    evidence[:forbidden_counts] = filters.transform_values do |expression|
-      packet_count(pcap, "#{forbidden} and (#{expression})")
+    detail_lines = read_command(TCPDUMP, '-n', '-tt', '-r', pcap, forbidden).lines.map(&:strip)
+    classified = classify_forbidden_lines(detail_lines, route, context, limit: nil)
+    pf_verified = Array(context[:pf_samples]).any? { |s| s[:ok] }
+    teardowns, real_forbidden = classified.partition { |row| system_skywalk_teardown_packet?(row, pf_verified) }
+    evidence[:system_teardown_packets] = teardowns.size
+    evidence[:system_teardown_details] = teardowns.first(20) unless teardowns.empty?
+    evidence[:forbidden_packets] = count - teardowns.size
+    if evidence[:forbidden_packets].positive?
+      filters = { ipv4: 'ip', ipv6: 'ip6', dns: '(tcp or udp) and dst port 53',
+                  https_tcp: 'tcp and dst port 443', other_udp: 'udp and not dst port 53', icmp: 'icmp or icmp6' }
+      https_ipv4 = 'ip and tcp and dst port 443'
+      filters.merge!(
+        https_ipv4_syn: "#{https_ipv4} and tcp[tcpflags] & tcp-syn != 0",
+        https_ipv4_rst: "#{https_ipv4} and tcp[tcpflags] & tcp-rst != 0",
+        https_ipv4_payload: "#{https_ipv4} and ip[2:2] > ((ip[0] & 15) << 2) + ((tcp[12] & 240) >> 2)"
+      )
+      evidence[:forbidden_counts] = filters.transform_values { |expr| packet_count(pcap, "#{forbidden} and (#{expr})") }
+      evidence[:forbidden_details] = real_forbidden.first(20)
+    end
+    pf_summary = summarize_pf_samples(Array(context[:pf_samples]))
+    evidence[:pf_states_summary] = pf_summary if pf_summary
+    sw_samples = Array(context[:skywalk_samples])
+    unless sw_samples.empty?
+      all_sw = sw_samples.flat_map { |s| s[:rows] }
+      evidence[:skywalk_summary] = {
+        filter_state_start: context[:filter_state_start], filter_state_stop: context[:filter_state_stop],
+        start_flows: sw_samples.first[:rows].size, stop_flows: sw_samples.last[:rows].size,
+        en0_443_processes: all_sw.select { |r| r[:iface] == route[:interface] && r[:remote][1] == 443 }.map { |r| r[:proc] }.uniq.sort
+      }
     end
   end
   evidence
 end
 
-def capture_packets(directory, account, route, case_id)
+def capture_packets(directory, account, route, case_id, stop_requested)
   fixed_window = %w[DROP-02 DROP-05].include?(case_id)
   limit = if CONNECTED.match?(case_id)
             150
@@ -371,6 +667,13 @@ def capture_packets(directory, account, route, case_id)
   # -U only flushes the output file. Deliver packets as they arrive for
   # the short capture that stops immediately after the final control ping.
   mode = fixed_window ? [] : ['--immediate-mode']
+  public_probe = load_public_probe(directory)
+  tunnel_ips = snapshot_tunnel_ips
+  pf_samples = []
+  skywalk_samples = []
+  netstat_samples = []
+  filter_state_start = nil
+  filter_state_stop = nil
   Open3.popen3({'LC_ALL' => 'C'}, TCPDUMP, *mode, '-n', '-U', '-s', '128', '-i', route.fetch(:interface),
                '-w', '-', outgoing) do |input, output, errors, reader|
     input.close
@@ -381,12 +684,30 @@ def capture_packets(directory, account, route, case_id)
         IO.select([errors], nil, nil, 0) && errors.gets.to_s.start_with?("tcpdump: listening on #{route.fetch(:interface)},")
       end
       begin_at = now
+      start_epoch = Time.now.to_f
+      filter_state_start = snapshot_filter_state
+      pf_samples << snapshot_pf_states
+      skywalk_samples << snapshot_skywalk_flows
+      netstat_samples << snapshot_netstat_tcp
+      last_pf_sample = begin_at
       answer(directory, 'capture-start', account, { capture_started: true, gateway: route.fetch(:gateway) })
       until fixed_window ? now - begin_at >= 30 : File.file?(File.join(directory, 'capture-stop.request'))
         raise 'The capture exceeded its time or packet bound' if now - begin_at >= limit || !reader.alive? || !packets.alive?
-        raise 'The test stopped before capture finished' if File.file?(File.join(directory, 'observer-stop'))
+        raise 'The test stopped before capture finished' if stop_requested.call
+        if now - last_pf_sample >= 1.0 && pf_samples.size < 40
+          pf_samples << snapshot_pf_states
+          skywalk_samples << snapshot_skywalk_flows
+          netstat_samples << snapshot_netstat_tcp
+          tunnel_ips = (tunnel_ips | snapshot_tunnel_ips)
+          last_pf_sample = now
+        end
         sleep 0.05
       end
+      filter_state_stop = snapshot_filter_state
+      pf_samples << snapshot_pf_states
+      skywalk_samples << snapshot_skywalk_flows
+      netstat_samples << snapshot_netstat_tcp
+      tunnel_ips = (tunnel_ips | snapshot_tunnel_ips)
       duration = now - begin_at
     ensure
       Process.kill('INT', reader.pid) if reader.alive?
@@ -408,8 +729,68 @@ def capture_packets(directory, account, route, case_id)
       capture.binmode
       capture.write(pcap)
       capture.flush
-      evidence = capture_evidence(capture.path, route, captured.to_i, drops, duration)
+      context = { start_epoch: start_epoch, public_probe: public_probe,
+                  tunnel_ips: tunnel_ips, pf_samples: pf_samples,
+                  skywalk_samples: skywalk_samples, netstat_samples: netstat_samples,
+                  filter_state_start: filter_state_start, filter_state_stop: filter_state_stop }
+      evidence = capture_evidence(capture.path, route, captured.to_i, drops, duration, context)
       answer(directory, 'capture-result', account, evidence)
+    end
+  end
+end
+
+def capture_dns_probe(directory, account, route, index, stop_requested)
+  guard!(account, 15)
+  dns_filter = "ip and dst host #{NEW_DNS} and (udp or tcp) and dst port 53"
+  ping_filter = "icmp and dst host #{route.fetch(:gateway)} and icmp[0] = 8"
+  outgoing = "ether src #{route.fetch(:mac)} and ((#{dns_filter}) or (#{ping_filter}))"
+  Open3.popen3({'LC_ALL' => 'C'}, TCPDUMP, '--immediate-mode', '-n', '-U', '-s', '128',
+               '-i', route.fetch(:interface), '-w', '-', outgoing) do |input, output, errors, reader|
+    input.close
+    output.binmode
+    packets = Thread.new { output.read(1_048_577) }
+    begin
+      wait_for(5, 'tcpdump did not report listening on the NAT interface') do
+        IO.select([errors], nil, nil, 0) && errors.gets.to_s.start_with?("tcpdump: listening on #{route.fetch(:interface)},")
+      end
+      begin_at = now
+      answer(directory, "dns-capture-start-#{index}", account,
+             { capture_started: true, gateway: route.fetch(:gateway),
+               interface: route.fetch(:interface), dns_target: NEW_DNS })
+      stop_req = File.join(directory, "dns-capture-stop-#{index}.request")
+      until File.file?(stop_req)
+        raise 'The DNS capture exceeded its time or packet bound' if now - begin_at >= 20 || !reader.alive? || !packets.alive?
+        raise 'The test stopped before DNS capture finished' if stop_requested.call
+        sleep 0.05
+      end
+      duration = now - begin_at
+    ensure
+      Process.kill('INT', reader.pid) if reader.alive?
+      unless reader.join(4)
+        Process.kill('KILL', reader.pid) if reader.alive?
+        reader.join
+        raise 'tcpdump did not exit after DNS capture'
+      end
+    end
+    pcap = packets.value
+    stats = errors.read
+    captured = stats[/^([0-9]+) packets? captured$/, 1]
+    drops = stats.scan(/^([0-9]+) packets? dropped by /).flatten.map(&:to_i)
+    raise 'tcpdump lost packets, failed, or exceeded its data bound' unless reader.value.success? &&
+      captured && !drops.empty? && drops.all?(&:zero?) && pcap && pcap.bytesize <= 1_048_576
+    Tempfile.create(['alwaysconnect-dns-probe-', '.pcap'], '/private/var/root') do |capture|
+      capture.binmode
+      capture.write(pcap)
+      capture.flush
+      total = packet_count(capture.path)
+      raise 'The DNS capture packet count disagreed with tcpdump' unless total == captured.to_i
+      answer(directory, "dns-capture-result-#{index}", account, {
+        duration_seconds: duration.round(2),
+        outbound_packets: total,
+        dns_packets: packet_count(capture.path, dns_filter),
+        gateway_ping_packets: packet_count(capture.path, ping_filter),
+        kernel_drops: drops.sum
+      })
     end
   end
 end
@@ -457,8 +838,10 @@ def fallback_link_down(account, directory)
 end
 
 case_id = ARGV.fetch(0)
+guest_stop = ARGV[1]
+raise 'Invalid guest stop path' if guest_stop && !guest_stop.match?(/\A\/private\/var\/root\/alwaysconnect-observer-[0-9a-f]{12}\.stop\z/)
 raise 'Expected a registered protection case' unless %w[
-  DROP-01 DROP-02 DROP-03 DROP-05 DROP-06 DROP-07 DROP-08 DROP-09 DROP-10 DROP-11 DROP-16
+  DROP-01 DROP-02 DROP-03 DROP-04 DROP-05 DROP-06 DROP-07 DROP-08 DROP-09 DROP-10 DROP-11 DROP-16
   DIAG-06 OWN-03 OFF-01 FB-06
 ].include?(case_id) || CONNECTED.match?(case_id)
 account = Etc.getpwnam('vmtest')
@@ -485,9 +868,135 @@ if case_id == 'FB-06'
     answer(directory, 'fallback-link', account, { error: error.message })
   end
 end
-at_exit { put_app_back }
-wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its deadline') do
-  break if File.file?(File.join(directory, 'observer-stop'))
+def soak_process_metrics(pid)
+  return { pid: nil, fds: nil, threads: nil, mem_mib: nil, idlew_per_s: nil } unless pid && pid > 1
+
+  fds = begin
+    out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/sbin/lsof', '-n', '-P', '-p', pid.to_s)
+    st.success? ? [out.lines.size - 1, 0].max : nil
+  rescue StandardError
+    nil
+  end
+  threads = begin
+    out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/bin/ps', '-M', '-p', pid.to_s)
+    st.success? ? [out.lines.size - 1, 0].max : nil
+  rescue StandardError
+    nil
+  end
+  mem_mib = begin
+    out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/bin/footprint', '--pid', pid.to_s)
+    if st.success? && (m = out.match(/phys_footprint:\s*([\d.]+)\s*([KMGT]?B)/i))
+      val = m[1].to_f
+      case m[2].upcase
+      when 'GB' then (val * 1024.0).round(2)
+      when 'MB' then val.round(2)
+      when 'KB' then (val / 1024.0).round(2)
+      else (val / (1024.0 * 1024.0)).round(2)
+      end
+    else
+      rss_out, _, rss_st = Open3.capture3({'LC_ALL' => 'C'}, '/bin/ps', '-o', 'rss=', '-p', pid.to_s)
+      rss_st.success? && !rss_out.strip.empty? ? (rss_out.strip.to_f / 1024.0).round(2) : nil
+    end
+  rescue StandardError
+    nil
+  end
+  idlew_per_s = begin
+    out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/bin/top', '-l', '2', '-s', '1', '-d',
+                                '-pid', pid.to_s, '-stats', 'pid,idlew')
+    if st.success?
+      matches = out.scan(/^\s*#{pid}\s+(\d+)([+-])?\s*$/).map { |num, _| num.to_f }
+      matches.last
+    end
+  rescue StandardError
+    nil
+  end
+  { pid: pid, fds: fds, threads: threads, mem_mib: mem_mib, idlew_per_s: idlew_per_s }
+end
+
+def soak_helper_thread_sample(pid)
+  return {} unless pid && pid > 1
+
+  out, _, st = Open3.capture3({'LC_ALL' => 'C'}, '/usr/bin/sample', pid.to_s, '1', '-mayDie')
+  return {} unless st.success?
+
+  counts = Hash.new(0)
+  out.each_line do |line|
+    next unless (m = line.match(/^\s+\d+\s+Thread_\d+(?:[:\s]+(.*))?$/))
+
+    raw = (m[1] || '').sub(/\s+\((?:serial|concurrent)\)\s*$/, '').strip
+    name = raw.empty? ? 'unnamed' : raw
+    counts[name] += 1
+  end
+  counts.sort_by { |k, v| [-v, k] }.to_h
+rescue StandardError
+  {}
+end
+
+def soak_metrics(account)
+  hpid = begin
+    helper_pid
+  rescue StandardError
+    0
+  end
+  apid = app_pid
+  log_dirs = ['/Library/Logs/AlwaysConnect', File.join(account.dir, 'Library/Logs/AlwaysConnect')]
+  log_bytes = log_dirs.sum do |dir|
+    Dir.exist?(dir) ? Dir.children(dir).sum { |f| p = File.join(dir, f); File.file?(p) ? File.size(p) : 0 } : 0
+  end
+  pf_main = begin
+    read_command(PF, '-a', ANCHOR, '-sr').lines.map(&:strip).reject(&:empty?).size
+  rescue StandardError
+    0
+  end
+  pf_proxy = begin
+    read_command(PF, '-a', 'com.apple/301.AlwaysConnectProxy', '-sr').lines.map(&:strip).reject(&:empty?).size
+  rescue StandardError
+    0
+  end
+  leftover_routes = begin
+    read_command('/usr/sbin/netstat', '-rn', '-f', 'inet').lines.map(&:strip).select do |line|
+      cols = line.split
+      next false if cols.size < 4
+      dst, _gw, _flags, netif = cols[0], cols[1], cols[2], cols[3]
+      dst.start_with?('198.18.', '198.19.') || netif.start_with?('utun')
+    end
+  rescue StandardError
+    []
+  end
+  leftover_utuns = begin
+    read_command('/sbin/ifconfig', '-l').split.grep(/\Autun\d+\z/)
+  rescue StandardError
+    []
+  end
+  {
+    helper: soak_process_metrics(hpid),
+    helper_thread_names: soak_helper_thread_sample(hpid),
+    app: soak_process_metrics(apid),
+    log_total_mib: (log_bytes.to_f / (1024.0 * 1024.0)).round(3),
+    pf_rules_total: pf_main + pf_proxy,
+    leftover_routes: leftover_routes,
+    leftover_utuns: leftover_utuns
+  }
+end
+
+at_exit do
+  begin
+    File.unlink(guest_stop) if guest_stop && File.file?(guest_stop)
+  rescue StandardError
+    nil
+  end
+  put_app_back
+end
+stop_requested = -> { (guest_stop && File.file?(guest_stop)) || File.file?(File.join(directory, 'observer-stop')) }
+observer_limit = case case_id
+                 when 'SOAK-02' then 3600
+                 when 'SOAK-01' then 600
+                 when 'ENV-10' then 490
+                 when 'CHAOS-01' then 490
+                 else 300
+                 end
+wait_for(observer_limit, 'The guest observer exceeded its deadline') do
+  break if stop_requested.call
 
   Dir.children(directory).grep(/\.request\z/).sort.each do |file|
     name = file.delete_suffix('.request')
@@ -495,7 +1004,7 @@ wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its dea
     seen[name] = true
     begin
       case name
-      when /\A(?:held|after|sample|released)-[0-9]{1,3}\z/
+      when /\A(?:held|after|sample|released|overlap-sample)-[0-9]{1,3}\z/
         guard!(account, 2)
         status = if name.start_with?('released-')
           wait_for(5, 'The protection anchor did not clear') do
@@ -506,6 +1015,9 @@ wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its dea
           anchor
         end
         answer(directory, name, account, status)
+      when /\Asoak-metrics-[a-z0-9_]+\z/
+        raise 'Unexpected soak-metrics request' unless %w[SOAK-01 SOAK-02].include?(case_id)
+        answer(directory, name, account, soak_metrics(account))
       when /\Arestart-helper(?:-[0-9]{1,2})?\z/
         raise 'Unexpected restart request' unless case_id == 'DROP-09' || CONNECTED.match?(case_id)
         answer(directory, name, account, restart_helper(account))
@@ -595,7 +1107,7 @@ wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its dea
           child_processes: children
         })
       when /\Afreeze-helper-brief-[0-9]{1,2}\z/
-        raise 'Unexpected brief freeze request' unless case_id == 'CHAOS-01'
+        raise 'Unexpected brief freeze request' unless %w[CHAOS-01 OWN-TUN-33].include?(case_id)
         guard!(account, 20)
         frozen = helper_pid
         raise 'No live background service to freeze' unless frozen > 1
@@ -607,7 +1119,7 @@ wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its dea
         end
         answer(directory, name, account, { frozen_seconds: 3, resumed: true, pid: frozen })
       when 'freeze-helper'
-        raise 'Unexpected freeze request' unless case_id == 'OWN-TUN-27'
+        raise 'Unexpected freeze request' unless %w[OWN-TUN-27 OWN-TUN-36].include?(case_id)
         guard!(account, 60)
         frozen = helper_pid
         raise 'No live background service to freeze' unless frozen > 1
@@ -637,10 +1149,24 @@ wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its dea
           (%w[DROP-02 DROP-05 DROP-06 DROP-07 DROP-16].include?(case_id) || CONNECTED.match?(case_id))
         route ||= network
         worker = Thread.new do
-          capture_packets(directory, account, route, case_id)
+          capture_packets(directory, account, route, case_id, stop_requested)
         rescue StandardError => error
           answer(directory, File.file?(File.join(directory, 'capture-start.reply')) ? 'capture-result' : 'capture-start',
                  account, { error: error.message })
+        end
+      when /\Adns-capture-start-([0-2])\z/
+        raise 'Unexpected DNS capture request' unless case_id == 'DROP-01'
+        if worker
+          raise 'Previous guest capture worker did not finish' unless worker.join(7)
+          worker = nil
+        end
+        index = Regexp.last_match(1)
+        route ||= network
+        worker = Thread.new do
+          capture_dns_probe(directory, account, route, index, stop_requested)
+        rescue StandardError => error
+          reply_name = File.file?(File.join(directory, "dns-capture-start-#{index}.reply")) ? "dns-capture-result-#{index}" : "dns-capture-start-#{index}"
+          answer(directory, reply_name, account, { error: error.message })
         end
       when 'ipv6-up'
         raise 'Unexpected IPv6 request' unless CONNECTED.match?(case_id)
@@ -654,9 +1180,12 @@ wait_for(case_id == 'CHAOS-01' ? 490 : 300, 'The guest observer exceeded its dea
         raise 'Unexpected DHCP renewal request' unless case_id == 'DROP-02' && worker&.alive? && route
         answer(directory, name, account, dhcp_renew(account, route))
       when 'restore-dhcp-service'
-        raise 'Unexpected DHCP cleanup request' unless %w[DROP-05 DROP-06].include?(case_id) &&
-          route && !worker&.alive? && File.file?(File.join(directory, 'capture-result.reply'))
-        answer(directory, name, account, restore_dhcp_service(account, route))
+        allowed = (%w[DROP-05 DROP-06].include?(case_id) && File.file?(File.join(directory, 'capture-result.reply'))) ||
+                  %w[OFF-01 CHAOS-01 OWN-TUN-35 OWN-TUN-37].include?(case_id) ||
+                  (case_id == 'DROP-02' && File.file?(File.join(directory, 'renew-dhcp.reply')))
+        target_route = route || (%w[OFF-01 CHAOS-01 OWN-TUN-35 OWN-TUN-37].include?(case_id) ? network : nil)
+        raise 'Unexpected DHCP cleanup request' unless allowed && target_route && !worker&.alive?
+        answer(directory, name, account, restore_dhcp_service(account, target_route, expect_custom_dns: case_id != 'DROP-02'))
       end
     rescue StandardError => error
       answer(directory, name, account, { error: error.message })
@@ -669,7 +1198,7 @@ if worker && !worker.join(7)
   raise 'The guest capture worker did not stop'
 end
 answer(directory, 'observer-finished', account, { closed: true })
-'''
+'''.replace("__CONNECTED_OWN_TUN__", _registered_connected_own_tun_pattern())
 
 
 def _panel_caption(rows, holding):
@@ -686,27 +1215,56 @@ def _panel_caption(rows, holding):
 @contextmanager
 def root_observer(guest, output, case_id):
     """Run the case's guest-root half: firewall reads, the en0 capture and the kills."""
-    observer_timeout = 510 if case_id == "CHAOS-01" else 310
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        observer = worker.submit(guest.root, "/usr/bin/ruby", "-e", _OBSERVER, case_id, timeout=observer_timeout)
-        try:
-            def ready():
-                if observer.done():
-                    raise RuntimeError("The guest root observer exited before the protection test started")
-                return (output / "observer.reply").is_file()
+    host = _host()
+    guest_stop = f"/private/var/root/alwaysconnect-observer-{uuid.uuid4().hex[:12]}.stop"
+    proc = subprocess.Popen(
+        guest.root_args("/usr/bin/ruby", "-e", _OBSERVER, case_id, guest_stop, dedicated=True),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    with suppress(BrokenPipeError, OSError):
+        proc.stdin.write(host.password() + "\n")
+        proc.stdin.close()
+    try:
+        def ready():
+            if proc.poll() is not None:
+                _, stderr = proc.communicate(timeout=2)
+                detail = (stderr or "").strip().splitlines()[-1:]
+                suffix = f": {detail[0][:160]}" if detail else f" (exit {proc.returncode})"
+                raise RuntimeError(f"The guest root observer exited before the protection test started{suffix}")
+            return (output / "observer.reply").is_file()
 
-            _host().await_condition(18, "The guest root observer did not start", ready)
-            yield
-        finally:
-            (output / "observer-stop").touch()
-            primary = sys.exc_info()[0]
+        host.await_condition(18, "The guest root observer did not start", ready)
+        yield
+    finally:
+        (output / "observer-stop").touch()
+        # Signal stop on guest-local APFS as well: host-created files on
+        # VirtioFS can stay hidden behind the guest's negative dentry cache.
+        with suppress(OSError, subprocess.SubprocessError):
+            guest.root("/usr/bin/touch", guest_stop, timeout=6)
+        primary = sys.exc_info()[0]
+        stderr = ""
+        timed_out = False
+        try:
+            _, stderr = proc.communicate(timeout=14)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            with suppress(ProcessLookupError):
+                proc.terminate()
             try:
-                observer.result(timeout=14)
-            except (subprocess.SubprocessError, TimeoutError) as error:
-                finished = (output / "observer-finished.reply").is_file()
-                disconnected = isinstance(error, subprocess.CalledProcessError) and error.returncode == 255
-                if primary is None and not (finished and disconnected):
-                    raise RuntimeError("The guest root observer did not exit cleanly") from error
+                _, stderr = proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                with suppress(subprocess.TimeoutExpired):
+                    _, stderr = proc.communicate(timeout=3)
+        finished = (output / "observer-finished.reply").is_file()
+        disconnected = not timed_out and proc.returncode == 255
+        if primary is None and (timed_out or (proc.returncode != 0 and not (finished and disconnected))):
+            lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+            reason = "timeout" if timed_out else f"exit {proc.returncode}"
+            if lines:
+                reason = f"{reason}: {lines[-1][:160]}"
+            raise RuntimeError(f"The guest root observer did not exit cleanly ({reason})")
 
 
 def _run(guest, output, case_id):
@@ -730,8 +1288,16 @@ def _run(guest, output, case_id):
                 guest.graphical_call("/usr/bin/security", "add-generic-password", "-s", "com.alwaysconnect.app",
                                      "-a", "vault", "-w", json.dumps({account_key: "synthetic-vm-password"}),
                                      "-G", json.dumps([account_key]), "-T", APP_EXEC)
+                fixtures.callback(
+                    guest.graphical_call, "/bin/sh", "-c",
+                    '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vault >/dev/null 2>&1 || true',
+                )
             elif case_id != "FB-06":
                 _seed_hold_account(guest)
+                fixtures.callback(
+                    guest.graphical_call, "/bin/sh", "-c",
+                    '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vm-fixture@account >/dev/null 2>&1 || true',
+                )
             if case_id in ("DROP-06", "DROP-07", "OFF-01") and _file_absent(
                     guest, "/private/var/root/alwaysconnect-vm-tests/faults.rb"):
                 phase = "private fault worker setup"
@@ -756,8 +1322,10 @@ def _run(guest, output, case_id):
             if case_id == "DROP-09":
                 _await_file(output, "panel-ready", 115)
                 read_panel = _open_panel(guest)
+                from quality_ui_cases import GuestUI
+                ui = GuestUI(guest)
                 caption = host.await_condition(10, "The panel did not show the hold the new service took over",
-                                               lambda: _panel_caption(read_panel(), holding=True))
+                                               lambda: _panel_caption(ui.panel_rows() or read_panel(), holding=True))
                 panel = {"panel_caption": caption}
                 (output / "panel-verified").touch()
             try:
@@ -765,6 +1333,8 @@ def _run(guest, output, case_id):
             finally:
                 if case_id in ("DROP-05", "DROP-06", "OFF-01", "FB-06"):
                     guest.connect(same_boot=True)
+                if case_id in ("DROP-05", "DROP-06", "OFF-01"):
+                    host.ensure_test_dns_active(guest)
             if case_id == "FB-06":
                 observed.update(_fb_06_verdict(guest, output, since, observed))
             host.await_condition(5, "The guarded guest run left a fallback registration", lambda: _fallback_clean(guest))

@@ -99,8 +99,55 @@ def case_egr_14(scratch)
                      status.fetch('alerts').any? { |row| row['rule'] == initial.fetch('rule') }
                  end
       check(expected, 'HTTPS and the exit protection rule state disagreed after link recovery')
+
+      # Second phase: switch to the second router while changing the origin exit
+      # country so the stale local-network exit decision is invalidated and rechecked.
+      router_phase = {}
+      VMFaults.with_fault('router-switch', seconds: 50) do |fault|
+        router_phase[:applied] = fault.applied
+        vm_egress_set_trace(scratch, 'JP')
+        begin
+          recheck_started = lifecycle_now
+          before_blocked = smoke_origin_events(scratch, 'business').size
+          _, _, blocked_req = proxy_curl(scratch, '--ipv4', *resolve, '--max-time', '7')
+          blocked_status = wait_until(30, 'Exit protection did not settle after router switch') do
+            result = cli_json('egress', 'status').fetch('result')
+            row = result.fetch('paths').find { |item| item.values_at('rule', 'name') == initial.values_at('rule', 'name') }
+            result if result.values_at('on', 'active') == [true, true] && row && %w[ok blocked].include?(row['state'])
+          end
+          blocked_path = blocked_status.fetch('paths').find { |item| item.values_at('rule', 'name') == initial.values_at('rule', 'name') }
+          # Force a fresh recheck if cached decision predated the country flip.
+          if blocked_path.fetch('state') == 'ok'
+            cli('egress', 'recheck', initial.fetch('rule').to_s)
+            blocked_status = wait_until(20, 'Exit protection did not detect the new country after router switch') do
+              result = cli_json('egress', 'status').fetch('result')
+              row = result.fetch('paths').find { |item| item.values_at('rule', 'name') == initial.values_at('rule', 'name') }
+              result if row && row['state'] == 'blocked'
+            end
+            blocked_path = blocked_status.fetch('paths').find { |item| item.values_at('rule', 'name') == initial.values_at('rule', 'name') }
+            before_blocked = smoke_origin_events(scratch, 'business').size
+            _, _, blocked_req = proxy_curl(scratch, '--ipv4', *resolve, '--max-time', '7')
+          end
+          delivered_blocked = smoke_origin_events(scratch, 'business').size - before_blocked
+          check(blocked_path.fetch('state') == 'blocked' && !blocked_req.success? && delivered_blocked.zero?,
+                'Exit protection did not block traffic when exit country changed on the second router')
+          router_phase.merge!(blocked_state: blocked_path, blocked_curl_exit: blocked_req.exitstatus,
+                              blocked_business_requests: delivered_blocked,
+                              seconds_to_settle: (lifecycle_now - recheck_started).round(3))
+        ensure
+          vm_egress_set_trace(scratch, SMOKE_TRACE_COUNTRY)
+        end
+        router_phase[:restored] = fault.restore
+      end
+      cli('egress', 'recheck', initial.fetch('rule').to_s)
+      recovered = wait_until(25, 'Exit protection did not return to ok after restoring router and country') do
+        result = cli_json('egress', 'status').fetch('result')
+        row = result.fetch('paths').find { |item| item.values_at('rule', 'name') == initial.values_at('rule', 'name') }
+        row if row && row['state'] == 'ok'
+      end
       observation = { initial: initial, restored: restored, final: path, request_exit: request.exitstatus,
-                      business_requests: delivered, seconds_after_restore: elapsed.round(3) }
+                      business_requests: delivered, seconds_after_restore: elapsed.round(3),
+                      router_switch: router_phase, recovered_after_switch: recovered }
     end
     finish.call
   end

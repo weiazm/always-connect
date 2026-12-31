@@ -20,6 +20,8 @@ struct PanelView: View {
     var onOpenSettings: (String?) -> Void = { SettingsWindow.shared.show(tab: $0) }
     /// Close the panel (a link opened in the browser).
     var onClose: () -> Void = {}
+    /// Reports whether any inline two-step confirmation row is visible (§152.3).
+    var onConfirmationChange: (Bool) -> Void = { _ in }
     /// Sample data only (the README picture): nothing of this Mac is read,
     /// no network, keychain or connection state.
     var preview: PanelPreview?
@@ -38,6 +40,9 @@ struct PanelView: View {
     @State private var siteCount = DirectSites.sites(ProfileStore.loadAppSettings()).count
     /// Other VPNs / proxies seen at panel open (§27.2).
     @State private var neighbors: [NeighborNotice] = []
+    /// Throttle panel-open pre-protection residual re-checks to ~5 s and only
+    /// while user apps have residuals (§163).
+    @State private var lastPreFlowsRefresh: Date = .distantPast
     private let activityTimer = Timer.publish(every: 2, tolerance: 0.4, on: .main, in: .common).autoconnect()
     /// Latencies only while the panel shows them: at once, then every 2 s.
     private let healthTimer = Timer.publish(every: 1, tolerance: 0.2, on: .main, in: .common).autoconnect()
@@ -54,6 +59,7 @@ struct PanelView: View {
     @StateObject private var quality = NetworkQuality()
     @ObservedObject private var proxyHealth = ProxyHealth.shared
     @State private var settings = ProfileStore.loadAppSettings()
+    @State private var pointerOnRows = false
     /// The 出口保护 switch asked for a reconnect: the change waits here.
     @State private var egressSwitch: (change: EgressRuleChange, on: Bool)?
 
@@ -75,6 +81,7 @@ struct PanelView: View {
                 }
             }
             networkResetConfirm
+            quitConfirm
             Divider()
             // One quiet toolbar row: Settings (server, account, network),
             // diagnostics, the way back to the direct network (always
@@ -88,47 +95,39 @@ struct PanelView: View {
                     DiagnosticsExporter.export(manager: manager)
                 }
                 .help("导出诊断信息（不含密码与账号）")
-                PanelToolButton(title: resettingNetwork ? "恢复中…" : "恢复网络",
-                                symbol: "arrow.uturn.backward.circle") {
-                    showConfirmReset = true
-                }
-                .disabled(resettingNetwork)
+                PanelToolButton(title: (resettingNetwork || manager.resettingNetwork) ? "恢复中…" : "恢复网络",
+                                symbol: "arrow.uturn.backward.circle",
+                                action: tapReset)
+                .background(track("tool.恢复网络"))
+                .disabled(resettingNetwork || manager.resettingNetwork)
                 .help("上不了网、被 AlwaysConnect 卡住时：断开 Cisco，清掉 AlwaysConnect 改过的路由、DNS 和防火墙设置，回到直连")
                 Spacer(minLength: 0)
                 // Quit = VPN off, direct network, nothing of ours left
                 // running (DESIGN.md §21.5); confirm only when that
                 // actually ends a connection.
-                PanelToolButton(title: "退出", symbol: "power") {
-                    if manager.switchIsOn {
-                        showConfirmQuit = true
-                    } else {
-                        ActionDispatcher.ui("app.quit")
-                    }
-                }
+                PanelToolButton(title: "退出", symbol: "power", action: tapQuit)
+                .background(track("tool.退出"))
                 .help("断开 Cisco、恢复直连网络，并退出 AlwaysConnect")
             }
-            if showConfirmQuit {
-                HStack {
-                    Text("退出会断开 Cisco，网络恢复直连")
-                        .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button("断开并退出") {
-                        showConfirmQuit = false
-                        ActionDispatcher.ui("app.quit")
-                    }
-                    Button("取消") { showConfirmQuit = false }
-                }
-            }
+            .background(track("toolbar"))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .frame(width: 340, alignment: .leading)
+        .coordinateSpace(name: "panel")
         .toggleStyle(.always)
         .onAppear {
             if let preview {
                 speed.showPreview(preview.speed)
                 if let sample = preview.quality { quality.showPreview(sample) }
+                preview.onActions?(["恢复网络": tapReset, "退出": tapQuit,
+                                    "鼠标移到行上": { pointerOnRows = true }, "鼠标离开行": { pointerOnRows = false },
+                                    "断开": { beginConfirm { showConfirmDisconnect = true } },
+                                    "出口确认": { beginConfirm { egressStopConfirmation = 1 } },
+                                    "取消退出": { showConfirmQuit = false },
+                                    "取消恢复": { showConfirmReset = false },
+                                    "取消断开": { showConfirmDisconnect = false },
+                                    "取消出口": { egressStopConfirmation = nil; egressSwitch = nil }])
                 return
             }
             settings = ProfileStore.loadAppSettings()
@@ -138,6 +137,8 @@ struct PanelView: View {
             // Also refreshes the split status (正在直连, proxied totals).
             speed.start()
             manager.refreshEgress()
+            lastPreFlowsRefresh = Date()
+            manager.refreshPreProtectionFlows()
             quality.load(qualityInput)
             checkHealth()
             let active = manager.state != .disconnected
@@ -162,8 +163,24 @@ struct PanelView: View {
             selectedServer = profile.server
         }
         .onReceive(activityTimer) { _ in manager.expireGatewayPreparation() }
+        .onReceive(activityTimer) { _ in
+            // While the panel is open and user-quittable apps still have
+            // pre-protection residuals, re-check every ~5 s so quitting &
+            // reopening them clears the line promptly; zero polling for
+            // system-only, unknown, clear, or after panel close (§163).
+            if preview == nil,
+               let pre = manager.preProtectionFlows,
+               pre.status == "detected",
+               pre.userFlowCount > 0,
+               Date().timeIntervalSince(lastPreFlowsRefresh) >= 4.8 {
+                lastPreFlowsRefresh = Date()
+                manager.refreshPreProtectionFlows()
+            }
+        }
         .onReceive(healthTimer) { _ in if preview == nil { checkHealth() } }
         .onChange(of: manager.showsConnected) { quality.reset(); checkHealth() }
+        .onChange(of: preview?.quality?.headline) { if let sample = preview?.quality { quality.showPreview(sample) } }
+        .onChange(of: hasActiveConfirmation) { _, active in onConfirmationChange(active) }
         .onDisappear { speed.stop() }
     }
 
@@ -212,14 +229,17 @@ struct PanelView: View {
                     Text("断开后网络恢复直连")
                         .font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
+                        .background(track("disconnect.text"))
                     Spacer()
                     Button("确认断开") {
                         showConfirmDisconnect = false
                         onStop()
                     }
+                    .background(track("disconnect.确认断开"))
                     Button("取消") {
                         showConfirmDisconnect = false
                     }
+                    .background(track("disconnect.取消"))
                 }
                 .id(Self.disconnectQuestion)
             }
@@ -247,12 +267,12 @@ struct PanelView: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let error = manager.lastError, manager.stoppedLogin == nil {
+            if let error = manager.lastError, manager.stoppedLogin == nil, error != manager.loginProtectionNotice {
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if manager.serverDisconnectedStop, !manager.detail.isEmpty {
+            } else if (manager.serverDisconnectedStop || manager.localNetworkRecoveryUnconfirmed), !manager.detail.isEmpty {
                 Text(manager.detail)
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -264,13 +284,13 @@ struct PanelView: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if manager.authRefused, manager.state == .disconnected {
-                Text("上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复")
+            if let notice = manager.authRefusedNotice {
+                Text(notice)
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if manager.helperUnresponsive {
+            if manager.helperUnresponsive, !manager.resettingNetwork, !resettingNetwork {
                 // The restore got no answer (DESIGN.md §25.5): the way
                 // out that needs no background service at all.
                 VStack(alignment: .leading, spacing: 6) {
@@ -302,6 +322,13 @@ struct PanelView: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let notice = preview?.preProtectionNotice ?? manager.preProtectionNotice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let warning = manager.splitWarning, manager.showsConnected {
                 Text(warning)
                     .font(.caption)
@@ -309,7 +336,12 @@ struct PanelView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !manager.helperAvailable, preview == nil {
-                if manager.helperUnavailableReason == .disabledInLoginItems {
+                if manager.resettingNetwork || resettingNetwork {
+                    Label("正在恢复网络…", systemImage: "arrow.uturn.backward.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if manager.helperUnavailableReason == .disabledInLoginItems {
                     HStack {
                         Text("后台服务已在系统设置的「登录项与扩展」中被关闭，系统不让启动")
                             .font(.caption)
@@ -409,6 +441,27 @@ struct PanelView: View {
         return "正在直连：" + activity.entries.joined(separator: "、")
     }
 
+    private var hasActiveConfirmation: Bool {
+        showConfirmDisconnect || showConfirmReset || showConfirmQuit
+            || egressSwitch != nil || egressStopConfirmation != nil
+    }
+    private func beginConfirm(_ show: () -> Void) { onConfirmationChange(true); show() }
+    private func tapReset() { beginConfirm { showConfirmReset = true } }
+    private func tapQuit() {
+        if manager.switchIsOn { beginConfirm { showConfirmQuit = true } } else { ActionDispatcher.ui("app.quit") }
+    }
+
+    @ViewBuilder private func track(_ id: String) -> some View {
+        if let onLayout = preview?.onLayout {
+            GeometryReader { proxy in
+                let rect = proxy.frame(in: .named("panel"))
+                Color.clear
+                    .onAppear { onLayout(id, rect) }
+                    .onChange(of: rect) { _, newRect in onLayout(id, newRect) }
+            }
+        }
+    }
+
     /// The way back when the Mac has no network because of us (DESIGN.md
     /// §24.6): always there, works offline, asks once for the Mac password.
     /// The button itself is in the bottom toolbar (§45.4); its confirm
@@ -419,9 +472,11 @@ struct PanelView: View {
                 Text("会断开 Cisco，并清掉 AlwaysConnect 改过的路由、DNS 和防火墙设置，回到直连。需要输入一次开机密码。")
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
+                    .background(track("reset.text"))
                 HStack {
                     Spacer()
                     Button("取消") { showConfirmReset = false }
+                        .background(track("reset.取消"))
                     Button("恢复网络") {
                         showConfirmReset = false
                         resettingNetwork = true
@@ -433,6 +488,7 @@ struct PanelView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .background(track("reset.恢复网络"))
                 }
             }
         }
@@ -441,6 +497,30 @@ struct PanelView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Inline quit confirmation above the bottom divider so clicking 退出
+    /// while the toolbar height is locked never pushes the toolbar up or
+    /// places confirmation buttons under the cursor (DESIGN §152.3).
+    @ViewBuilder private var quitConfirm: some View {
+        if showConfirmQuit {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("退出会断开 Cisco，网络恢复直连")
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background(track("quit.text"))
+                HStack {
+                    Spacer()
+                    Button("取消") { showConfirmQuit = false }
+                        .background(track("quit.取消"))
+                    Button("断开并退出") {
+                        showConfirmQuit = false
+                        ActionDispatcher.ui("app.quit")
+                    }
+                    .background(track("quit.断开并退出"))
+                }
+            }
         }
     }
 
@@ -454,6 +534,7 @@ struct PanelView: View {
         // Those carry their own way back to the direct network (§132, §136.4).
         guard !manager.loginPausesNetwork, manager.stoppedLogin == nil, !manager.serverDisconnectedStop else { return false }
         return manager.gatewayTrustFailed || manager.state == .reconnecting || manager.networkHeld
+            || manager.localNetworkRecoveryUnconfirmed
             || !manager.hasCredentials
             || (manager.state == .disconnected && manager.loginProtectionNotice != nil)
     }
@@ -510,12 +591,13 @@ struct PanelView: View {
         let ciscoOn = manager.switchIsOn
         return VStack(alignment: .leading, spacing: 5) {
             VStack(spacing: 0) {
-                egressRow
+                egressRow.background(track("row.出口保护"))
                 Divider().padding(.leading, 41)
                 directRow(resting: !ciscoOn)
                 Divider().padding(.leading, 41)
                 dropRow(resting: !ciscoOn)
             }
+            .onHover { pointerOnRows = $0 }
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.045)))
             if !ciscoOn {
                 Text("分流直连和断线保护跟着 Cisco，连上后生效")
@@ -543,7 +625,8 @@ struct PanelView: View {
 
     /// Held, dropped or refused: the card's edge says it too.
     private var cardAlarm: Bool {
-        manager.gatewayTrustFailed || manager.cutOff || manager.panelConnectionState == .reconnecting || (manager.networkHeld && manager.panelConnectionState == .disconnected)
+        manager.gatewayTrustFailed || manager.cutOff || manager.panelConnectionState == .reconnecting
+            || ((manager.networkHeld || manager.localNetworkRecoveryUnconfirmed) && manager.panelConnectionState == .disconnected)
     }
 
     /// Cisco: the globe and the server menu on the left, the state under
@@ -563,7 +646,7 @@ struct PanelView: View {
             if manager.loginStopped { return (header.subtitle, .orange) }
             let tint: Color = red && manager.panelConnectionState != .connecting ? .red : (manager.panelConnectionState == .disconnected ? .secondary : .orange)
             if manager.state == .disconnected && !red && manager.panelConnectionState == .disconnected && manager.loginProtectionNotice == nil {
-                return (manager.hasCredentials ? "Cisco 未连接" : header.subtitle, tint)
+                return (manager.isDisconnecting ? "正在断开…" : (manager.hasCredentials ? "Cisco 未连接" : header.subtitle), tint)
             }
             return (StatusLook.line(header.look.headline, header.subtitle), tint)
         }()
@@ -619,7 +702,7 @@ struct PanelView: View {
                 } else if manager.networkHeld || manager.state == .reconnecting || manager.gatewayTrustFailed {
                     onStop()  // never trapped: no confirm (§24.6)
                 } else {
-                    showConfirmDisconnect = true
+                    beginConfirm { showConfirmDisconnect = true }
                 }
             }), width: 42, height: 25)
             .accessibilityLabel("Cisco")
@@ -682,11 +765,7 @@ struct PanelView: View {
         let neutral = tint == .secondary
         return HStack(alignment: .firstTextBaseline, spacing: 5) {
             Circle().fill(neutral ? Color.secondary.opacity(0.6) : tint).frame(width: 6, height: 6)
-            Text(caption)
-                .font(.system(size: 11.5))
-                .foregroundStyle(neutral ? Color.secondary : tint)
-                .lineLimit(lines)
-                .fixedSize(horizontal: false, vertical: true)
+            StateText(caption: caption, color: neutral ? Color.secondary : tint, most: lines, held: pointerOnRows)
         }
     }
 
@@ -776,7 +855,7 @@ struct PanelView: View {
             return
         }
         if change.needsReconnect(connected: manager.showsConnected) {
-            egressSwitch = (change, on)
+            beginConfirm { egressSwitch = (change, on) }
         } else {
             applyEgressSwitch(on: on, expected: change.before)
         }
@@ -835,10 +914,13 @@ struct PanelView: View {
         if let id = egressStopConfirmation {
             VStack(alignment: .leading, spacing: 6) {
                 Text(EgressRuleChange.reconnectCaption).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    .background(track("egressStop.text"))
                 HStack {
                     Spacer()
                     Button("取消") { egressStopConfirmation = nil }
+                        .background(track("egressStop.取消"))
                     Button("关闭并重连") { egressStopConfirmation = nil; disableEgressGroup(id) }
+                        .background(track("egressStop.关闭并重连"))
                 }
             }
         }
@@ -860,7 +942,7 @@ struct PanelView: View {
     private func askToDisableEgressGroup(_ id: UInt32) {
         let config = ProfileStore.loadAppSettings().egressProtection ?? EgressProtection()
         let change = EgressRuleChange(config: config) { $0.disableGroup(id) }
-        if change.needsReconnect(connected: manager.showsConnected) { egressStopConfirmation = id }
+        if change.needsReconnect(connected: manager.showsConnected) { beginConfirm { egressStopConfirmation = id } }
         else { disableEgressGroup(id) }
     }
 
@@ -902,7 +984,17 @@ struct PanelView: View {
     /// One button, labelled with what it does next.
     @ViewBuilder private var primaryButton: some View {
         let red = manager.gatewayTrustFailed || manager.state == .reconnecting || manager.networkHeld
-        if red {
+        if manager.localNetworkRecoveryUnconfirmed
+            || (manager.state == .disconnected && manager.loginProtectionNotice == ProtectedLoginNotice.previousSessionDidNotStop) {
+            // Recovery after disconnect was not confirmed (or previous stop timed out):
+            // keep a prominent red escape hatch matching the "可点「恢复网络」" notice.
+            Button { beginConfirm { showConfirmReset = true } } label: {
+                Text("恢复网络").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .controlSize(.large)
+        } else if red {
             // Never trapped behind drop protection: one click, no
             // confirm, back to the direct network.
             Button { showConfirmDisconnect = false; onStop() } label: {
@@ -920,6 +1012,7 @@ struct PanelView: View {
                 .frame(maxWidth: .infinity)
         } else if manager.state == .disconnected, let notice = manager.loginProtectionNotice {
             let preparing = notice == ProtectedLoginNotice.preparingGateway
+                || notice == ProtectedLoginNotice.previousSessionStopping
             Button(preparing ? "取消连接" : "取消连接并恢复直连") {
                 showConfirmDisconnect = false
                 onStop()
@@ -932,7 +1025,7 @@ struct PanelView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
         } else {
-            Button { showConfirmDisconnect = true } label: {
+            Button { beginConfirm { showConfirmDisconnect = true } } label: {
                 Text(manager.showsConnected ? "断开 Cisco" : "取消连接").frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
@@ -951,190 +1044,32 @@ struct PanelView: View {
     }
 }
 
-/// The menu-bar panel's window (DESIGN.md §32.16): a borderless panel
-/// with the popover material under the icon, not an NSPopover. Measured
-/// with the same SwiftUI content: an NSPopover costs ~130 MB of graphics
-/// memory for as long as it shows (animated or not), this ~7 MB.
-final class MenuPanel: NSPanel {
-    init() {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 340, height: 200),
-                   styleMask: [.borderless], backing: .buffered, defer: true)
-        isFloatingPanel = true
-        level = .statusBar
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
-        backgroundColor = .clear
-        isOpaque = false
-        hasShadow = true
-        isReleasedWhenClosed = false
-        hidesOnDeactivate = false
-        animationBehavior = .utilityWindow
-    }
-
-    // Key, so native controls draw active (an inactive window draws them
-    // grey, which read as "off", §21.14).
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-
-    override func cancelOperation(_ sender: Any?) { close() }
-}
-
-/// Tells the panel when its SwiftUI content wants another size (a
-/// confirm row appeared), so the window follows with its top fixed.
-final class PanelHostingView<Content: View>: NSHostingView<Content> {
-    var onResize: (() -> Void)?
-    private var pending = false
-
-    override func invalidateIntrinsicContentSize() {
-        super.invalidateIntrinsicContentSize()
-        guard !pending else { return }
-        pending = true
-        DispatchQueue.main.async { [weak self] in
-            self?.pending = false
-            self?.onResize?()
-        }
-    }
-}
-
-final class PanelController: NSObject, NSWindowDelegate {
-    private var panel: MenuPanel?
-    private weak var anchor: NSStatusBarButton?
-    private var outsideClicks: Any?
-    /// When a click elsewhere last closed the panel. A click on the icon counts
-    /// as elsewhere and closes it first; the icon's own action follows within
-    /// a moment and opened it again (§132).
-    private var clickedAwayAt = -TimeInterval.infinity
-    private let manager: HelperClient
-
-    init(manager: HelperClient) {
-        self.manager = manager
-    }
-
-    var isShown: Bool { panel?.isVisible ?? false }
-
-    func toggle(relativeTo button: NSStatusBarButton) {
-        if isShown {
-            panel?.close()
-            return
-        }
-        let clickedAway = ProcessInfo.processInfo.systemUptime - clickedAwayAt
-        clickedAwayAt = -.infinity
-        if clickedAway < 0.3 { return }
-        ApprovalPrompt.shared.panelOpened()
-        // Fresh profile on every open: Settings may have changed it
-        // since launch, and the panel must not show stale values.
-        // Re-attach too: re-registers for pushes after a Helper
-        // restart and corrects availability.
-        manager.refreshStatus()
-        UpdateChecker.shared.checkOnPanelOpen()
-        GeoUpdater.shared.checkIfDue()
-        let view = PanelView(
-            manager: manager,
-            profile: ProfileStore.loadProfile(),
-            onStart: { [weak self] in self?.startTapped() },
-            onStop: { ActionDispatcher.ui("disconnect") },
-            onOpenSettings: { [weak self] tab in
-                self?.panel?.close()
-                SettingsWindow.shared.show(tab: tab)
-            },
-            onClose: { [weak self] in self?.panel?.close() }
-        )
-        let panel = MenuPanel()
-        let effect = NSVisualEffectView()
-        effect.material = .popover
-        effect.state = .active
-        effect.blendingMode = .behindWindow
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 12
-        effect.layer?.masksToBounds = true
-        let host = PanelHostingView(rootView: view)
-        host.sizingOptions = .intrinsicContentSize
-        host.onResize = { [weak self, weak host] in
-            guard let self, let host, let panel = self.panel else { return }
-            self.place(panel, size: host.fittingSize)
-        }
-        // A window kept inside the screen wins over the content's height.
-        host.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(100), for: .vertical)
-        host.translatesAutoresizingMaskIntoConstraints = false
-        effect.addSubview(host)
-        NSLayoutConstraint.activate([
-            host.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-            host.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-            host.topAnchor.constraint(equalTo: effect.topAnchor),
-            host.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
-        ])
-        panel.contentView = effect
-        panel.delegate = self
-        self.panel = panel
-        anchor = button
-        effect.layoutSubtreeIfNeeded()
-        place(panel, size: host.fittingSize)
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
-        // A click anywhere else closes it, as a popover's would.
-        outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.closeForClickElsewhere()
-        }
-    }
-
-    private func closeForClickElsewhere() {
-        guard isShown else { return }
-        clickedAwayAt = ProcessInfo.processInfo.systemUptime
-        panel?.close()
-    }
-
-    private func place(_ panel: NSPanel, size: NSSize) {
-        guard let button = anchor, let window = button.window else { return }
-        let icon = window.convertToScreen(button.convert(button.bounds, to: nil))
-        let frame = Self.frame(size: size, under: icon, in: (window.screen ?? NSScreen.main)?.visibleFrame ?? icon)
-        let old = panel.frame
-        guard abs(frame.minX - old.minX) > 0.5 || abs(frame.minY - old.minY) > 0.5
-                || abs(frame.width - old.width) > 0.5 || abs(frame.height - old.height) > 0.5 else { return }
-        panel.setFrame(frame, display: true)
-    }
-
-    /// Under the menu-bar icon, top edge fixed (the panel grows and shrinks
-    /// downwards as rows appear) and never past the screen: what does not fit
-    /// scrolls inside.
-    static func frame(size: NSSize, under icon: NSRect, in bounds: NSRect) -> NSRect {
-        let x = min(max(icon.midX - size.width / 2, bounds.minX + 6), bounds.maxX - size.width - 6)
-        let top = min(icon.minY - 4, bounds.maxY)
-        let height = min(size.height, top - bounds.minY - 6)
-        return NSRect(x: x.rounded(), y: (top - height).rounded(), width: size.width, height: height)
-    }
-
-    func windowDidResignKey(_ notification: Notification) {
-        // A menu or sheet of the panel itself takes key briefly; anything
-        // else (another app, the desktop) closes it.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let panel = self.panel, panel.isVisible, !panel.isKeyWindow else { return }
-            if NSApp.keyWindow == nil || NSApp.keyWindow?.parent === panel { return }
-            self.closeForClickElsewhere()
-        }
-    }
-
-    /// Closed = gone (DESIGN.md §32.1): its SwiftUI tree, timers and
-    /// polls go with it; the next open builds a fresh one.
-    func windowWillClose(_ notification: Notification) {
-        guard let closing = notification.object as? MenuPanel, closing === panel else { return }
-        if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
-        outsideClicks = nil
-        closing.delegate = nil
-        DispatchQueue.main.async { [weak self] in
-            closing.contentView = nil
-            if self?.panel === closing { self?.panel = nil }
-            ApprovalPrompt.shared.panelClosed()
-            MemoryRelief.soon()  // what the panel used goes back (§45.5)
-        }
-    }
-
-    private func startTapped() {
-        // Credentials come from the Keychain; without them the panel
-        // switch is disabled, so this guard is a second line only.
-        ActionDispatcher.ui("connect")
-    }
-}
-
 /// What the README picture shows (offscreen render, sample data only).
+/// A state line above the rows. While the pointer rests on them it keeps the
+/// lines it has, longer or shorter: a second line pushed every row 14 pt down
+/// under the click (§174).
+private struct StateText: View {
+    var caption: String
+    var color: Color
+    var most: Int
+    var held: Bool
+    @State private var height: CGFloat = 14
+
+    var body: some View {
+        Text(caption)
+            .font(.system(size: 11.5))
+            .foregroundStyle(color)
+            .lineLimit(held ? max(1, Int((height / 14).rounded())) : most)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(GeometryReader { box in
+                Color.clear.onChange(of: box.size.height, initial: true) { _, now in
+                    if !held { height = now }
+                }
+            })
+            .frame(height: held ? height : nil, alignment: .top)
+    }
+}
+
 struct PanelPreview {
     var speed: PanelSpeed.Totals
     var quality: NetVerdict?
@@ -1142,6 +1077,9 @@ struct PanelPreview {
     var update: UpdateChecker.Available? = nil
     var updateInstalling: Bool? = nil
     var updateInstallStep: UpdateChecker.InstallStep? = nil
+    var preProtectionNotice: String? = nil
+    var onLayout: ((String, CGRect) -> Void)? = nil
+    var onActions: (([String: () -> Void]) -> Void)? = nil
 }
 
 /// One of Cisco's options in the panel's list (design C): icon, name, the
@@ -1163,7 +1101,7 @@ struct PanelOptionRow: View {
 
     var body: some View {
         let lit = isOn && !resting
-        HStack(spacing: 9) {
+        HStack(spacing: 0) {
             Button(action: open) {
                 HStack(spacing: 9) {
                     ZStack {
@@ -1188,6 +1126,12 @@ struct PanelOptionRow: View {
                         }
                     }
                 }
+                // The whole row counts, up to its edges: a click above or below
+                // the words did nothing (§174).
+                .padding(.leading, 10)
+                .padding(.trailing, resting ? 10 : 9)
+                .padding(.vertical, 7)
+                .frame(minHeight: 35)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1197,11 +1141,9 @@ struct PanelOptionRow: View {
                 AlwaysSwitchTrack(isOn: Binding(get: { isOn }, set: toggle), width: 32, height: 19)
                     .disabled(!enabled)
                     .accessibilityLabel(title)
+                    .padding(.trailing, 10)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .frame(minHeight: 35)
         .help(help)
     }
 }

@@ -40,6 +40,7 @@ struct State {
     commands: Vec<String>,
     removed_dns: Vec<String>,
     refuse: Option<String>,
+    refuse_dns: bool,
     /// Where a next hop leads while the physical network has no address.
     astray: Option<String>,
 }
@@ -178,8 +179,9 @@ impl Kernel for Fake {
     }
 
     fn remove_dns(&self, tunnel: &str) -> bool {
-        self.state.borrow_mut().removed_dns.push(tunnel.into());
-        true
+        let mut state = self.state.borrow_mut();
+        state.removed_dns.push(tunnel.into());
+        !state.refuse_dns
     }
 }
 
@@ -534,6 +536,7 @@ fn sanitized_summary_counts_routes_and_pending_cleanup_without_addresses() {
         physical: Some(Physical {
             interface: "en0".into(),
             router: "192.0.2.1".parse().unwrap(),
+            local: None,
         }),
         gateway: Some("203.0.113.5".parse().unwrap()),
         gateway_owners: vec![],
@@ -594,6 +597,7 @@ fn configured_router_outside_a_slash32_subnet_is_accepted_while_table_and_ledger
         Some(Physical {
             interface: "en0".into(),
             router: "192.0.2.1".parse().unwrap(),
+            local: None,
         }),
         "configd-supplied router must not be rejected for being outside a /32 card subnet"
     );
@@ -602,6 +606,7 @@ fn configured_router_outside_a_slash32_subnet_is_accepted_while_table_and_ledger
     let preferred = Physical {
         interface: "en0".into(),
         router: "192.0.2.1".parse().unwrap(),
+        local: None,
     };
     let inferred = choose_physical(&table, Some(&preferred), &attached, vec![], |services, _| {
         (!services.is_empty()).then_some(0)
@@ -610,4 +615,419 @@ fn configured_router_outside_a_slash32_subnet_is_accepted_while_table_and_ledger
         inferred, None,
         "table and ledger fallbacks must still reject off-subnet routers"
     );
+}
+
+#[test]
+fn observation_rows_and_observed_gateway_ownership_checks() {
+    let dir = Fixture::new();
+    assert!(observation_rows(&dir.0).is_empty());
+
+    let owner_path = Physical::parse("en0", "192.0.2.1").unwrap();
+    let session = Session {
+        tunnel: Some(Tunnel {
+            name: "utun7".into(),
+            index: 12,
+            address: "198.51.100.10".parse().unwrap(),
+        }),
+        physical: Some(owner_path.clone()),
+        gateway: Some("203.0.113.5".parse().unwrap()),
+        gateway_owners: vec![owner_path],
+        dns_tunnels: vec!["utun7".into()],
+    };
+    let ledger = format!(
+        "boot current-boot\n{TUNNEL_ROW}{}\n203.0.113.10 192.0.2.1\n",
+        serde_json::to_string(&session).unwrap()
+    );
+    fs::write(dir.0.join(LEDGER), ledger).unwrap();
+
+    let rows = observation_rows(&dir.0);
+    assert_eq!(rows.len(), 2, "must skip boot header line");
+    assert!(observed_gateway_is_owned(&rows, "203.0.113.5", "en0", "192.0.2.1"));
+    assert!(!observed_gateway_is_owned(&rows, "203.0.113.6", "en0", "192.0.2.1"));
+    assert!(!observed_gateway_is_owned(&rows, "203.0.113.5", "en1", "192.0.2.1"));
+    assert!(!observed_gateway_is_owned(&rows, "203.0.113.5", "en0", "192.0.2.2"));
+    assert!(!observed_gateway_is_owned(&rows, "bad-ip", "en0", "192.0.2.1"));
+    assert!(!observed_gateway_is_owned(&rows, "203.0.113.5", "en0", "bad-via"));
+    assert!(!observed_gateway_is_owned(&[], "203.0.113.5", "en0", "192.0.2.1"));
+}
+
+#[test]
+fn system_remove_dns_and_route_command_stubs_verify_darwin_invocations() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Fixture::new();
+    let scutil_in = dir.0.join("scutil.in");
+    let scutil_fail = dir.0.join("scutil.fail");
+    let scutil_stub = dir.0.join("scutil");
+    fs::write(
+        &scutil_stub,
+        format!(
+            "#!/bin/sh\ncat > '{}'\nif [ -f '{}' ]; then exit 1; fi\nexit 0\n",
+            scutil_in.display(),
+            scutil_fail.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&scutil_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let route_err = dir.0.join("route.err");
+    let route_stub = dir.0.join("route");
+    fs::write(
+        &route_stub,
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then echo 'route: writing to routing socket: File exists' >&2; exit 0; fi\nprintf 'add host 203.0.113.5: gateway 192.0.2.1\\n'\nexit 0\n",
+            route_err.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&route_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _guard = crate::child_io::TestToolGuard::install(dir.0.clone());
+    assert!(System.remove_dns("utun9"));
+    assert_eq!(
+        fs::read_to_string(&scutil_in).unwrap(),
+        "open\nremove State:/Network/Service/utun9/IPv4\nremove State:/Network/Service/utun9/DNS\nclose\n"
+    );
+    fs::write(&scutil_fail, "fail").unwrap();
+    assert!(!System.remove_dns("utun9"));
+
+    assert!(System.route(&["-n", "add", "-host", "203.0.113.5", "192.0.2.1"]));
+    fs::write(&route_err, "err").unwrap();
+    assert!(!System.route(&["-n", "add", "-host", "203.0.113.5", "192.0.2.1"]));
+}
+
+#[test]
+fn high_risk_route_owner_guards_prevent_leaks_and_orphan_defaults() {
+    // 1. Tunnel name & Physical parsing guards.
+    assert!(is_tunnel("utun0") && is_tunnel("utun12"));
+    for bad in ["", "utun", "utun1a", "en0", "tun0"] {
+        assert!(!is_tunnel(bad), "{bad} is not a valid utun name");
+    }
+    assert!(Physical::parse("utun0", "192.0.2.1").is_none());
+    for bad_gw in ["0.0.0.0", "127.0.0.1", "169.254.1.1", "224.0.0.1", "bad"] {
+        assert!(Physical::parse("en0", bad_gw).is_none(), "{bad_gw} must be rejected");
+    }
+
+    // 2. Physical identity_matches checks (interface, router, local IP).
+    let p_a = Physical::parse("en0", "192.0.2.1").unwrap().with_local(Some("192.0.2.10".parse().unwrap()));
+    let p_b = Physical::parse("en0", "192.0.2.1").unwrap().with_local(Some("192.0.2.11".parse().unwrap()));
+    let p_legacy = Physical::parse("en0", "192.0.2.1").unwrap();
+    let p_other_if = Physical::parse("en1", "192.0.2.1").unwrap().with_local(Some("192.0.2.10".parse().unwrap()));
+    let p_other_gw = Physical::parse("en0", "192.0.2.2").unwrap().with_local(Some("192.0.2.10".parse().unwrap()));
+    assert!(p_a.identity_matches(&p_a));
+    assert!(!p_a.identity_matches(&p_b));
+    assert!(!p_legacy.identity_matches(&p_a), "legacy record with None local must refresh once");
+    assert!(p_a.identity_matches(&p_legacy), "unknown current local does not force refresh");
+    assert!(!p_a.identity_matches(&p_other_if));
+    assert!(!p_a.identity_matches(&p_other_gw));
+
+    // 3. tunnel_route flag and gateway checks.
+    let tun = Tunnel { name: "utun7".into(), index: 7, address: "198.51.100.44".parse().unwrap() };
+    let parse_row = |line: &str| {
+        let text = format!("Destination Gateway Flags Netif Expire\n{line}\n");
+        let tbl = Table::parse(&text).unwrap();
+        let row = tbl.default_route(None).unwrap().unwrap();
+        tunnel_route(row, &tun)
+    };
+    assert!(parse_row("default link#7 USc utun7"));
+    assert!(parse_row("default 198.51.100.44 UGScg utun7"));
+    assert!(!parse_row("default 198.51.100.99 UGScg utun7"), "mismatched gateway address must fail");
+    assert!(!parse_row("default link#7 Uc utun7"), "missing S flag must fail");
+    assert!(!parse_row("default link#7 UScR utun7"), "reject flag R must fail");
+    assert!(!parse_row("default link#7 UScB utun7"), "blackhole flag B must fail");
+    assert!(!parse_row("default link#7 UScD utun7"), "dynamic flag D must fail");
+
+    // 4. clear_old_dns: respects keep, skips non-tunnel, skips live foreign tunnel, propagates failure.
+    let dir = Fixture::new();
+    let fake = Fake::new(&dir);
+    let owned = fake.tunnel("utun7", 107, "198.51.100.44");
+    let _foreign_live = fake.tunnel("utun8", 108, "198.51.100.45");
+    let mut session = Session {
+        tunnel: Some(owned),
+        physical: Some(Physical::parse("en0", "192.0.2.1").unwrap()),
+        gateway: Some("203.0.113.5".parse().unwrap()),
+        gateway_owners: vec![],
+        dns_tunnels: vec!["utun7".into(), "utun8".into(), "utun9".into(), "not-tun".into()],
+    };
+    let owner = dir.owner(&fake);
+    owner.clear_old_dns(&mut session, Some("utun7")).unwrap();
+    // utun7 kept, utun8 live foreign (skipped), utun9 dead (removed), not-tun skipped.
+    assert_eq!(fake.state.borrow().removed_dns, vec!["utun9"]);
+    assert_eq!(session.dns_tunnels, vec!["utun7"]);
+
+    fake.state.borrow_mut().refuse_dns = true;
+    assert!(owner.clear_old_dns(&mut session, None).is_err(), "remove_dns failure must return Err");
+
+    // 5. install_defaults refuses non-swappable global default (another utun) and foreign ifscope default.
+    let dir2 = Fixture::new();
+    let fake2 = Fake::new(&dir2);
+    let t2 = fake2.tunnel("utun7", 107, "198.51.100.44");
+    fake2.put("default", None, "198.51.100.99", "UGScg", "utun9");
+    let s2 = Session::new(t2.clone(), Physical::parse("en0", "192.0.2.1").unwrap(), "203.0.113.5".parse().unwrap(), vec![]);
+    dir2.owner(&fake2).save(Some(&s2)).unwrap();
+    assert!(dir2.owner(&fake2).install_defaults(&s2).is_err(), "must not overwrite foreign VPN default");
+
+    let dir3 = Fixture::new();
+    let fake3 = Fake::new(&dir3);
+    let t3 = fake3.tunnel("utun7", 107, "198.51.100.44");
+    fake3.put("default", Some("utun7"), "198.51.100.99", "UGScI", "utun7");
+    let s3 = Session::new(t3, Physical::parse("en0", "192.0.2.1").unwrap(), "203.0.113.5".parse().unwrap(), vec![]);
+    dir3.owner(&fake3).save(Some(&s3)).unwrap();
+    assert!(dir3.owner(&fake3).install_defaults(&s3).is_err(), "must not clobber foreign ifscope default");
+
+    // 6. recover_missing_default restores physical default when absent and no-ops when present.
+    let dir4 = Fixture::new();
+    let fake4 = Fake::new(&dir4);
+    dir4.owner(&fake4).save(Some(&s2)).unwrap();
+    fake4.state.borrow_mut().rows.remove(&("default".into(), None));
+    dir4.owner(&fake4).recover_missing_default().unwrap();
+    assert_eq!(fake4.row("default", None).unwrap().2, "en0");
+    let cmds_after = fake4.state.borrow().commands.len();
+    dir4.owner(&fake4).recover_missing_default().unwrap();
+    assert_eq!(fake4.state.borrow().commands.len(), cmds_after, "present default must not trigger route add");
+
+    // 7. restore_at_start with no_routes=true.
+    let dir5 = Fixture::new();
+    assert_eq!(restore_at_start(&dir5.0, Some("B1"), true), "none");
+    fs::write(dir5.0.join(LEDGER), "boot B1\n203.0.113.9 192.0.2.1\n").unwrap();
+    assert_eq!(restore_at_start(&dir5.0, None, true), "pending");
+    assert_eq!(restore_at_start(&dir5.0, Some(""), true), "pending");
+    assert_eq!(restore_at_start(&dir5.0, Some("B1"), true), "restored");
+    assert!(!dir5.0.join(LEDGER).exists());
+    fs::write(dir5.0.join(LEDGER), "boot B0\n203.0.113.9 192.0.2.1\n").unwrap();
+    assert_eq!(restore_at_start(&dir5.0, Some("B1"), true), "dropped");
+    assert!(!dir5.0.join(LEDGER).exists());
+}
+
+#[test]
+fn round2_route_owner_check_paths_and_high_risk_mutants_killed() {
+    use crate::route_health::Role;
+    use std::sync::{Arc, Mutex};
+
+    // 1. direct_gateway checks interface & router match.
+    let p = Physical::parse("en0", "192.0.2.1").unwrap();
+    let s = Session::new(
+        Tunnel { name: "utun7".into(), index: 7, address: "198.51.100.44".parse().unwrap() },
+        p.clone(),
+        "203.0.113.5".parse().unwrap(),
+        vec![p],
+    );
+    let rows = vec![
+        "boot B1".into(),
+        format!("{TUNNEL_ROW}{}", serde_json::to_string(&s).unwrap()),
+    ];
+    assert_eq!(direct_gateway(&rows, "192.0.2.1", Some("en0")).unwrap(), Some("203.0.113.5".parse().unwrap()));
+    assert!(direct_gateway(&rows, "192.0.2.2", Some("en0")).is_err());
+    assert!(direct_gateway(&rows, "192.0.2.1", Some("en1")).is_err());
+
+    // 2. reconcile Connect: retires old gateway when gateway changes; rejects when live old tunnel differs.
+    let dir = Fixture::new();
+    let fake = Fake::new(&dir);
+    let t1 = fake.tunnel("utun7", 107, "198.51.100.44");
+    fake.connect(&dir, t1).unwrap();
+    let t2 = fake.tunnel("utun8", 108, "198.51.100.45");
+    // While utun7 is still live, connecting utun8 must fail!
+    assert!(dir.owner(&fake).reconcile(Desired::Connect {
+        tunnel: t2.clone(),
+        gateway: "203.0.113.99".parse().unwrap(),
+    }).is_err());
+    // Once utun7 is gone, connecting to a DIFFERENT gateway retires old gateway 203.0.113.5.
+    fake.state.borrow_mut().identities.remove("utun7");
+    fake.state.borrow_mut().rows.retain(|_, row| row.2 != "utun7");
+    dir.owner(&fake).reconcile(Desired::Connect {
+        tunnel: t2,
+        gateway: "203.0.113.99".parse().unwrap(),
+    }).unwrap();
+    assert!(fake.row("203.0.113.5", None).is_none(), "old gateway must be retired on gateway change");
+    assert!(fake.row("203.0.113.99", None).is_some());
+
+    // 3. follow & restore_tunnel guards.
+    let dir_empty = Fixture::new();
+    assert!(!follow(&dir_empty.0, "", "en0", "192.0.2.1", false));
+    assert!(follow(&dir_empty.0, "B1", "en0", "192.0.2.1", false));
+    assert!(!follow(&dir_empty.0, "B1", "en0", "192.0.2.1", true));
+    assert!(restore_tunnel(&dir_empty.0, "B1", false));
+    assert!(restore_tunnel(&dir_empty.0, "", true));
+    fs::write(dir_empty.0.join("route-state"), "AC_BOOT=B1\n").unwrap();
+    assert!(!restore_tunnel(&dir_empty.0, "", false));
+    assert!(!follow(&dir_empty.0, "B1", "utun0", "192.0.2.1", false));
+    assert_eq!(restore_at_start(&dir_empty.0, Some("B1"), true), "restored");
+
+    // 4. legacy_session edge cases & sanitized_summary corrupt tunnel row.
+    assert!(legacy_session("AC_BOOT=B1\n", "").is_none());
+    let bad_idx = legacy_session("AC_BOOT=B1\nAC_SCOPED_TUN=utun5\nAC_SCOPED_INDEX=0\nAC_SCOPED_ADDR=10.0.0.2\n", "B1").unwrap();
+    assert!(bad_idx.tunnel.is_none(), "AC_SCOPED_INDEX=0 must be ignored");
+    let dir_bad = Fixture::new();
+    fs::write(dir_bad.0.join(LEDGER), format!("boot B1\n{TUNNEL_ROW}{{not-json\n")).unwrap();
+    let bad_sum = sanitized_summary(&dir_bad.0, "B1");
+    assert!(bad_sum.ledger_present && !bad_sum.boot_matched && bad_sum.pending_cleanup == 1);
+
+    // 5. check_paths: exercises Fix::Change(default & host), Fix::Refresh(delete+add fallback), Fix::Delete, Fix::Ours, and exact PathCheckOutcome counts.
+    let dir_cp = Fixture::new();
+    let direct = direct_routes::DirectRoutes::new(dir_cp.0.join("direct-routes"), "B1".into(), false);
+    let cmds = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let fixed_dns = Arc::new(Mutex::new(false));
+    let fixed_def = Arc::new(Mutex::new(false));
+    let fixed_direct = Arc::new(Mutex::new(false));
+    let fixed_proxy = Arc::new(Mutex::new(false));
+
+    direct.test_local_ip_hook(Box::new(|_| Some("198.51.100.10".parse().unwrap())));
+    let fd_h = fixed_dns.clone();
+    direct.test_ifa_health_hook(Box::new(move |ip, _, _| {
+        if ip == Ipv4Addr::new(192, 0, 2, 53) && !*fd_h.lock().unwrap() {
+            local_addr::RouteIfaHealth::StaleIfa { observed: Ipv4Addr::new(198, 51, 100, 2) }
+        } else {
+            local_addr::RouteIfaHealth::Healthy
+        }
+    }));
+    let cmds_w = cmds.clone();
+    let fd_w = fixed_dns.clone();
+    let fdef_w = fixed_def.clone();
+    let fdir_w = fixed_direct.clone();
+    let fpx_w = fixed_proxy.clone();
+    let fdef_r = fixed_def.clone();
+    let fdir_r = fixed_direct.clone();
+    let fpx_r = fixed_proxy.clone();
+    direct.test_route_table(
+        Box::new(move |args| {
+            cmds_w.lock().unwrap().push(args.iter().map(|s| (*s).to_owned()).collect());
+            match args {
+                ["-n", "change", "default", "198.51.100.1"] => { *fdef_w.lock().unwrap() = true; 0 }
+                // Refresh fallback: `change` keeps stale IFA, `add` after `delete` fixes it!
+                ["-n", "add", "-host", "192.0.2.53", ..] => { *fd_w.lock().unwrap() = true; 0 }
+                ["-n", "change", "-host", "203.0.113.77", "198.51.100.1", ..] => { *fdir_w.lock().unwrap() = true; 0 }
+                ["-n", "change", "-host", "203.0.113.88", "198.51.100.1", ..]
+                | ["-n", "delete", "-host", "203.0.113.88"] => { *fpx_w.lock().unwrap() = true; 0 }
+                _ => 0,
+            }
+        }),
+        Box::new(move || {
+            let def_gw = if *fdef_r.lock().unwrap() { "198.51.100.1" } else { "192.0.2.1" };
+            let dir_gw = if *fdir_r.lock().unwrap() { "198.51.100.1" } else { "192.0.2.1" };
+            let px_gw = if *fpx_r.lock().unwrap() { "198.51.100.1" } else { "192.0.2.1" };
+            let text = format!(
+                "Destination Gateway Flags Netif Expire\n\
+                 default {def_gw} UGScg en0\n\
+                 192.0.2.53 198.51.100.1 UGHS en0\n\
+                 203.0.113.77 {dir_gw} UGHS en0\n\
+                 203.0.113.88 {px_gw} UGHS en0\n"
+            );
+            crate::network_check::Output { ok: true, text }
+        }),
+    );
+    direct.test_attached_networks(vec![(0xC633_6400, 0xC633_64FF)]); // 198.51.100.0/24
+    // Track 203.0.113.77 as ours so check_paths produces Fix::Ours for it!
+    assert!(direct.add(&["203.0.113.77".into()], "192.0.2.1"));
+    cmds.lock().unwrap().clear();
+
+    let out = check_paths(
+        &direct,
+        &dir_cp.0,
+        "B1",
+        &[
+            (Role::Gateway, Ipv4Addr::new(192, 0, 2, 53)),
+            (Role::Proxy, Ipv4Addr::new(203, 0, 113, 88)),
+        ],
+        Some("198.51.100.1"),
+        "en0",
+        "换网",
+        true,
+    );
+    assert!(out.healthy, "all fixes succeeded: {out:?}");
+    assert!(out.repaired >= 3, "expected default + dns refresh + direct/proxy repairs, got {out:?}");
+    assert_eq!(out.failed, 0);
+    let recorded = cmds.lock().unwrap();
+    assert!(recorded.iter().any(|c| c.starts_with(&["-n".into(), "change".into(), "default".into(), "198.51.100.1".into()])), "must repair default route: {recorded:?}");
+    assert!(recorded.iter().any(|c| c.starts_with(&["-n".into(), "delete".into(), "-host".into(), "192.0.2.53".into()])),
+        "stale refresh must fall back to delete+add: {recorded:?}");
+    assert!(recorded.iter().any(|c| c.starts_with(&["-n".into(), "add".into(), "-host".into(), "192.0.2.53".into()])),
+        "stale refresh fallback must re-add: {recorded:?}");
+}
+
+#[test]
+fn round2_check_paths_direct_moves_and_failure_accounting_mutants_killed() {
+    use crate::direct_routes::DirectRoutes;
+    use crate::network_check::Output;
+    use crate::route_health::Role;
+
+    // 1. direct_moves > 0 with unreadable table during repoint_via accounts failed += direct_moves and healthy=false.
+    let dir = tempfile::tempdir().unwrap();
+    let direct = DirectRoutes::new(dir.path().join(LEDGER), "B1".into(), false);
+    let added = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reads_after_arm = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let added_r = std::sync::Arc::clone(&added);
+    let added_w = std::sync::Arc::clone(&added);
+    let reads_r = std::sync::Arc::clone(&reads_after_arm);
+    let armed_r = std::sync::Arc::clone(&armed);
+    direct.test_attached_networks(vec![(
+        u32::from(Ipv4Addr::new(198, 51, 100, 0)),
+        u32::from(Ipv4Addr::new(198, 51, 100, 255)),
+    )]);
+    direct.test_route_table(
+        Box::new(move |args| {
+            if args.contains(&"add") {
+                added_w.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            0
+        }),
+        Box::new(move || {
+            if armed_r.load(std::sync::atomic::Ordering::SeqCst) {
+                let n = reads_r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n >= 1 {
+                    return Output { ok: false, text: String::new() };
+                }
+            }
+            Output {
+                ok: true,
+                text: if added_r.load(std::sync::atomic::Ordering::SeqCst) {
+                    "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n203.0.113.77 192.0.2.1 UGHS en0\n".into()
+                } else {
+                    "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n".into()
+                },
+            }
+        }),
+    );
+    assert!(direct.add_via(&["203.0.113.77".into()], "192.0.2.1", Some("en0")));
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out_fail = check_paths(
+        &direct,
+        dir.path(),
+        "B1",
+        &[(Role::Proxy, Ipv4Addr::new(203, 0, 113, 77))],
+        Some("198.51.100.1"),
+        "en0",
+        "换网",
+        false,
+    );
+    assert!(!out_fail.healthy, "failing repoint_via must stay unhealthy: {out_fail:?}");
+    assert_eq!(out_fail.repaired, 0);
+    assert_eq!(out_fail.failed, 1);
+
+    // 2. Fix::Delete failure increments failed += 1 and keeps healthy=false.
+    let dir2 = tempfile::tempdir().unwrap();
+    let direct2 = DirectRoutes::new(dir2.path().join(LEDGER), "B1".into(), false);
+    direct2.test_attached_networks(vec![(
+        u32::from(Ipv4Addr::new(198, 51, 100, 0)),
+        u32::from(Ipv4Addr::new(198, 51, 100, 255)),
+    )]);
+    direct2.test_commands(
+        Box::new(|_| 1),
+        Output {
+            ok: true,
+            text: "Destination Gateway Flags Netif Expire\ndefault 198.51.100.1 UGScg en0\n192.0.2.53 192.0.2.1 UGHS en0\n".into(),
+        },
+    );
+    let out_del_fail = check_paths(
+        &direct2,
+        dir2.path(),
+        "B1",
+        &[(Role::Dns, Ipv4Addr::new(192, 0, 2, 53))],
+        Some("198.51.100.1"),
+        "en0",
+        "换网",
+        false,
+    );
+    assert!(!out_del_fail.healthy);
+    assert_eq!(out_del_fail.repaired, 0);
+    assert_eq!(out_del_fail.failed, 1);
 }

@@ -8,13 +8,23 @@
 # Verification level: CI harness.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# install.sh compares versions with osascript -l JavaScript; the sandbox still blocks Apple events.
+# lib-test-identity.sh needs `security` for a throwaway signing keychain: its search list follows
+# HOME, which is a scratch directory below, and it names no other keychain.
+TEST_JAIL_ARGS=(--allow-tool /usr/bin/osascript --allow-tool /usr/bin/security)
+. "$ROOT/scripts/test-jail.sh"
 WORK=$(mktemp -d)
+export TMPDIR="$WORK/tmp"
+mkdir -p "$TMPDIR"
 SERVER=""
 # shellcheck source=scripts/lib-test-identity.sh
 . "$ROOT/scripts/lib-test-identity.sh"
-# The scratch defaults suite's emptied plist file stays behind otherwise.
-SUITE_PLIST="$HOME/Library/Preferences/com.alwaysconnect.update-install-test.plist"
-trap '[ -n "$SERVER" ] && kill $SERVER 2>/dev/null; test_identity_cleanup; defaults delete com.alwaysconnect.update-install-test >/dev/null 2>&1 || true; rm -f "$SUITE_PLIST"; rm -rf "$WORK"' EXIT
+export AC_TEST_SUITE="$WORK/update-install"
+# The signing keychain's search list and the App's update cache follow the home.
+export HOME="$WORK/home" CFFIXED_USER_HOME="$WORK/home"
+mkdir -p "$HOME/Library/Preferences" "$HOME/Library/Caches"
+DONE=0
+trap 'rc=$?; [ -n "$SERVER" ] && kill $SERVER 2>/dev/null; test_identity_cleanup; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 FAILS=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
@@ -294,7 +304,7 @@ cli_ended
 
 # 8 the App's "更新" button: UpdateChecker + the Rust decision + install.sh
 (cd "$ROOT/core" && cargo build --release --quiet)
-swiftc -O -parse-as-library "$ROOT/Sources/Shared/PrivatePipe.swift" "$ROOT/Sources/App/UpdateChecker.swift" "$ROOT/Sources/App/AppQuit.swift" "$ROOT/core/scripts/UpdateInstallTest.swift" \
+swiftc -O -D ALWAYSCONNECT_TEST_ENV -parse-as-library "$ROOT/Sources/Shared/PrivatePipe.swift" "$ROOT/Sources/Shared/TestEnvOverrides.swift" "$ROOT/Sources/App/UpdateChecker.swift" "$ROOT/Sources/App/AppQuit.swift" "$ROOT/core/scripts/UpdateInstallTest.swift" \
     "$ROOT/core/target/release/libalwaysconnect_core.a" -o "$WORK/apptest" 2>&1 | grep -v "built for newer" || true
 run releases.json --version v0.1.0 --allow-downgrade
 set +e
@@ -350,3 +360,4 @@ if ls -d "${TMPDIR:-/tmp}"/alwaysconnect-install.* >/dev/null 2>&1; then
 else pass no-scratch-left; fi
 
 [ "$FAILS" = 0 ] && echo "install-test: all passed" || { echo "install-test: $FAILS failed"; exit 1; }
+DONE=1

@@ -499,7 +499,7 @@ fn evaluate(w: &Window, req: &Request, router_found: bool) -> Verdict {
 
 /// One site's recent failure, with what to do when the reason says it.
 fn note_with_fix(failure: &str) -> String {
-    let fix = if failure.contains("DNS 未返回有效应答") {
+    let fix = if ["代理 DNS 未返回有效应答", "自定义 DNS 未返回有效应答"].iter().any(|of_proxy| failure.contains(of_proxy)) {
         "；一直这样可以到 设置 → 分流代理 给这个代理换个 DNS"
     } else if failure.contains("拒绝了用户名或密码") {
         "；到 设置 → 分流代理 检查这个代理的用户名和密码"

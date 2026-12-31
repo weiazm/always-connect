@@ -25,6 +25,7 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(test)]
 use std::sync::Mutex;
 
 pub fn is_network(value: &str) -> bool {
@@ -63,33 +64,58 @@ fn gateway_entry(entry: &str, own: &HashSet<std::net::Ipv4Addr>) -> bool {
         .iter().any(|(a,b)|lo>=*a &&hi<=*b)
 }
 
+/// Pure filter for attached physical IPv4 interfaces: keeps only physical cards
+/// that are UP and excludes 169.254.0.0/16 link-local addresses.
+pub(crate) fn attached_interfaces_from(
+    entries: &[(String, bool, Ipv4Addr, Ipv4Addr)],
+) -> Vec<(String, (u32, u32))> {
+    let mut out = Vec::new();
+    for (name, is_up, addr, mask) in entries {
+        if !crate::physical_path::is_physical(name) || !*is_up {
+            continue;
+        }
+        let a = u32::from(*addr);
+        let m = u32::from(*mask);
+        if a >> 16 == 0xA9FE {
+            continue;
+        }
+        out.push((name.clone(), (a & m, (a & m) | !m)));
+    }
+    out
+}
+
 /// The IPv4 networks of every physical interface (physical_path) that is
 /// up, 169.254 left out (no network yet).
 pub fn attached_interfaces() -> Vec<(String, (u32, u32))> {
-    let mut out = Vec::new();
+    let mut entries = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return out;
+        return Vec::new();
     }
     let mut cursor = list;
     while !cursor.is_null() {
         let e = unsafe { &*cursor };
         cursor = e.ifa_next;
-        let name = unsafe { std::ffi::CStr::from_ptr(e.ifa_name) }.to_string_lossy().into_owned();
-        if !crate::physical_path::is_physical(&name) || e.ifa_flags & libc::IFF_UP as u32 == 0 || e.ifa_addr.is_null() || e.ifa_netmask.is_null()
+        if e.ifa_addr.is_null()
+            || e.ifa_netmask.is_null()
             || unsafe { (*e.ifa_addr).sa_family } as i32 != libc::AF_INET
         {
             continue;
         }
-        let a = u32::from_be(unsafe { (*(e.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr });
-        let m = u32::from_be(unsafe { (*(e.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr });
-        if a >> 16 == 0xA9FE {
-            continue;
-        }
-        out.push((name, (a & m, (a & m) | !m)));
+        let name = unsafe { std::ffi::CStr::from_ptr(e.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        let is_up = e.ifa_flags & libc::IFF_UP as u32 != 0;
+        let a = Ipv4Addr::from(u32::from_be(unsafe {
+            (*(e.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr
+        }));
+        let m = Ipv4Addr::from(u32::from_be(unsafe {
+            (*(e.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr
+        }));
+        entries.push((name, is_up, a, m));
     }
     unsafe { libc::freeifaddrs(list) };
-    out
+    attached_interfaces_from(&entries)
 }
 
 pub fn attached_networks() -> Vec<(u32, u32)> {
@@ -190,7 +216,7 @@ fn acknowledged(args: &[&str], success: bool, stdout: &[u8], stderr: &[u8]) -> b
     };
     let gateway = match tail {
         [] => String::new(),
-        [via] => format!(": gateway {via}"),
+        [via] | [via, "-ifa", _] => format!(": gateway {via}"),
         ["-interface", via, flags @ ..] if flags.iter().all(|flag| matches!(*flag, "-reject" | "-proto1" | "-proto2")) =>
             format!(": gateway {via}"),
         _ => return false,
@@ -208,7 +234,7 @@ pub(crate) fn route(args: &[&str]) -> i32 {
 }
 
 pub(crate) fn route_in_scope(args: &[&str], scope: crate::network_log::RouteScope) -> i32 {
-    let mut command = Command::new("/sbin/route");
+    let mut command = Command::new(crate::child_io::system_tool("/sbin/route"));
     command.args(args).env("LC_ALL", "C");
     let output = crate::child_io::run_bounded(&mut command, None, std::time::Duration::from_secs(2));
     let accepted = output.as_ref().is_ok_and(|o| acknowledged(args, o.status.success(), &o.stdout, &o.stderr));
@@ -297,14 +323,14 @@ fn undo_with(journal: &Path, no_routes: bool, remove: &dyn Fn(&str)->bool) -> Cl
 fn undo(journal:&Path,no_routes:bool)->Cleanup {
     let text=match fs::read_to_string(journal){Ok(text)=>text,Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Cleanup::default(),Err(_)=>return Cleanup{retired:0,pending:1}};
     let boot=text.lines().find_map(|line|line.strip_prefix("boot ")).unwrap_or("").to_owned();
-    undo_with_routes(journal,&DirectRoutes::new(journal.to_owned(),boot,no_routes))
+    undo_with_routes(journal,&DirectRoutes::new_recovery(journal.to_owned(),boot,no_routes))
 }
 fn undo_with_routes(journal:&Path,recovery:&DirectRoutes)->Cleanup {
     let no_routes=recovery.skip_routes();
     let text=match fs::read_to_string(journal){Ok(text)=>text,Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Cleanup::default(),Err(_)=>return Cleanup{retired:0,pending:1}};
     let rows:Vec<_>=text.lines().filter_map(DirectRoutes::row).map(|(kind,entry,gateway)|(kind.to_owned(),entry.to_owned(),gateway.to_owned())).collect();
     let active:Vec<_>=rows.iter().filter(|(kind,_,_)|kind=="active").map(|(_,entry,gateway)|{
-        recovery.state.lock().unwrap().active.insert(entry.clone(),OwnedRoute{gateway:gateway.clone(),owned:true,pending:None});entry.clone()
+        recovery.state.lock().unwrap().active.insert(entry.clone(),OwnedRoute{gateway:gateway.clone(),interface:None,local_ip:None,owned:true,pending:None});entry.clone()
     }).collect();
     let _=recovery.remove(&active);
     // Interrupted install/retirement records have spent their mutation
@@ -365,6 +391,8 @@ pub fn undo_at_start(journal: &Path, boot: Option<&str>, no_routes: bool) -> Str
 #[derive(Clone)]
 struct OwnedRoute {
     gateway: String,
+    interface: Option<String>,
+    local_ip: Option<String>,
     owned: bool,
     // Change was acknowledged, but a complete readback is still pending.
     // Only this running owner remembers the acknowledgement.
@@ -377,20 +405,32 @@ impl OwnedRoute {
 struct RouteState { active:HashMap<String,OwnedRoute>, retired:HashSet<String>, dirty:bool }
 
 pub struct DirectRoutes {
-    journal:PathBuf, boot:String, no_routes:bool, state:Mutex<RouteState>,
+    journal:PathBuf, boot:String, no_routes:bool, state:crate::lock_order::OrderedMutex<RouteState>,
     #[cfg(test)]
     test_system:Mutex<Option<(Box<dyn Fn(&[&str])->i32+Send+Sync>,Box<dyn Fn()->crate::network_check::Output+Send+Sync>)>>,
     #[cfg(test)]
     writes_left:Mutex<Option<usize>>,
     #[cfg(test)]
     test_attached:Mutex<Option<Vec<(u32,u32)>>>,
+    #[cfg(test)]
+    test_local_ip:Mutex<Option<Box<dyn Fn(&str)->Option<Ipv4Addr>+Send+Sync>>>,
+    #[cfg(test)]
+    test_ifa_health:Mutex<Option<Box<dyn Fn(Ipv4Addr,Option<Ipv4Addr>,&str)->crate::route_owner::local_addr::RouteIfaHealth+Send+Sync>>>,
 }
 impl DirectRoutes {
     pub(crate) fn location(&self) -> (&Path, &str) { (&self.journal, &self.boot) }
     pub fn new(journal:PathBuf,boot:String,no_routes:bool)->Self {
-        Self {journal,boot,no_routes,state:Mutex::new(RouteState::default()),
+        Self::with_rank(journal, boot, no_routes, crate::lock_order::LockRank::DirectRoutesState)
+    }
+    fn new_recovery(journal:PathBuf,boot:String,no_routes:bool)->Self {
+        Self::with_rank(journal, boot, no_routes, crate::lock_order::LockRank::DirectRoutesRecoveryState)
+    }
+    fn with_rank(journal:PathBuf,boot:String,no_routes:bool,rank:crate::lock_order::LockRank)->Self {
+        Self {journal,boot,no_routes,state:crate::lock_order::OrderedMutex::new(rank, RouteState::default()),
             #[cfg(test)] test_system:Mutex::new(None), #[cfg(test)] writes_left:Mutex::new(None),
-            #[cfg(test)] test_attached:Mutex::new(None)}
+            #[cfg(test)] test_attached:Mutex::new(None),
+            #[cfg(test)] test_local_ip:Mutex::new(None),
+            #[cfg(test)] test_ifa_health:Mutex::new(None)}
     }
     fn skip_routes(&self)->bool {
         #[cfg(test)] if self.test_system.lock().unwrap().is_some(){return false;}
@@ -415,6 +455,61 @@ impl DirectRoutes {
     pub(crate) fn kernel_table(&self) -> crate::network_check::Output { self.table() }
     pub(crate) fn kernel_command(&self, args: &[&str]) -> bool { self.command(args) == 0 }
     pub(crate) fn kernel_attached(&self) -> Vec<(u32, u32)> { self.attached() }
+    pub(crate) fn kernel_local_ip(&self, interface: &str, router: Option<&str>) -> Option<Ipv4Addr> {
+        #[cfg(test)]
+        if let Some(f) = &*self.test_local_ip.lock().unwrap() { return f(interface); }
+        #[cfg(test)]
+        if self.test_system.lock().unwrap().is_some() { return None; }
+        let router_ip = router.and_then(|r| r.parse::<Ipv4Addr>().ok());
+        crate::route_owner::local_addr::interface_ipv4_for_router(interface, router_ip)
+    }
+    pub(crate) fn kernel_route_ifa_stale(&self, ip: Ipv4Addr, interface: &str, router: Option<&str>) -> bool {
+        #[cfg(test)]
+        if let Some(f) = &*self.test_ifa_health.lock().unwrap() {
+            let expected = self.kernel_local_ip(interface, router);
+            return f(ip, expected, interface).needs_refresh();
+        }
+        #[cfg(test)]
+        if self.test_system.lock().unwrap().is_some() { return false; }
+        let _ = router;
+        crate::route_owner::local_addr::check_route_ifa(ip, None, interface).needs_refresh()
+    }
+    fn ifa_snapshot(&self, interface: Option<&str>) -> Option<(Vec<Ipv4Addr>, crate::route_owner::local_addr::RouteIfaSnapshot)> {
+        if self.skip_routes() { return None; }
+        let iface = interface?;
+        #[cfg(test)]
+        if self.test_system.lock().unwrap().is_some() || self.test_ifa_health.lock().unwrap().is_some() {
+            return None;
+        }
+        let live_ips = crate::route_owner::local_addr::interface_ipv4s(iface);
+        let dump = crate::route_owner::local_addr::dump_route_ifas()?;
+        Some((live_ips, dump))
+    }
+    fn route_ifa_healthy_with_snapshot(
+        &self,
+        entry: &str,
+        #[cfg_attr(not(test), allow(unused_variables))] expected: Option<Ipv4Addr>,
+        interface: Option<&str>,
+        snapshot: Option<&(Vec<Ipv4Addr>, crate::route_owner::local_addr::RouteIfaSnapshot)>,
+    ) -> bool {
+        if self.skip_routes() { return true; }
+        let Some(iface) = interface else { return true; };
+        #[cfg(test)]
+        if let Some(f) = &*self.test_ifa_health.lock().unwrap() {
+            let Some(ip) = crate::route_owner::local_addr::probe_target_ip(entry) else { return true; };
+            return !f(ip, expected, iface).needs_refresh();
+        }
+        #[cfg(test)]
+        if self.test_system.lock().unwrap().is_some() { return true; }
+        if let Some((live_ips, dump)) = snapshot {
+            return !crate::route_owner::local_addr::check_entry_from_snapshot(entry, iface, live_ips, dump).needs_refresh();
+        }
+        true
+    }
+    #[cfg(test)]
+    pub(crate) fn test_local_ip_hook(&self, f: Box<dyn Fn(&str)->Option<Ipv4Addr>+Send+Sync>) { *self.test_local_ip.lock().unwrap() = Some(f); }
+    #[cfg(test)]
+    pub(crate) fn test_ifa_health_hook(&self, f: Box<dyn Fn(Ipv4Addr,Option<Ipv4Addr>,&str)->crate::route_owner::local_addr::RouteIfaHealth+Send+Sync>) { *self.test_ifa_health.lock().unwrap() = Some(f); }
     #[cfg(test)]
     pub(crate) fn test_attached_networks(&self,networks:Vec<(u32,u32)>){*self.test_attached.lock().unwrap()=Some(networks);}
     #[cfg(test)]
@@ -472,7 +567,12 @@ impl DirectRoutes {
                 if state.retired.contains(entry){continue;}
                 if let Some(active)=state.active.get(entry) {
                     if let Some(next) = &active.pending { rendered.push(format!("install {entry} {next}")); }
-                    else if active.owned { rendered.push(format!("{entry} {}", active.gateway)); }
+                    else if active.owned {
+                        match (&active.interface, &active.local_ip) {
+                            (Some(iface), Some(local)) => rendered.push(format!("{entry} {} {iface} {local}", active.gateway)),
+                            _ => rendered.push(format!("{entry} {}", active.gateway)),
+                        }
+                    }
                     continue;
                 }
             }
@@ -509,6 +609,9 @@ impl DirectRoutes {
                 && (!is_network(e) || e.ends_with("/32"))))
             .cloned().map(|e|(e,gateway.to_owned())).collect();
         if fresh.is_empty(){return true;}if ipv4(gateway).is_none(){return false;}
+        let cur_local = interface.and_then(|iface| self.kernel_local_ip(iface, Some(gateway)));
+        let cur_local_s = cur_local.map(|ip| ip.to_string());
+        let iface_s = interface.map(str::to_owned);
         let mut ok = true;
         let mut attached = None;
         for group in fresh.chunks(32) {
@@ -516,8 +619,15 @@ impl DirectRoutes {
             if self.intent(group,"install").is_err(){return false;}
             let mut conflicts = Vec::new();
             for (entry, _) in group {
-                if self.skip_routes() || self.command(&["-n", "add", kind(entry), entry, gateway]) == 0 {
-                    state.active.insert(entry.clone(), OwnedRoute { gateway: gateway.into(), owned: true, pending: None });
+                let added = self.skip_routes() || match &cur_local_s {
+                    Some(lip) => self.command(&["-n", "add", kind(entry), entry, gateway, "-ifa", lip]) == 0,
+                    None => self.command(&["-n", "add", kind(entry), entry, gateway]) == 0,
+                };
+                if added {
+                    state.active.insert(entry.clone(), OwnedRoute {
+                        gateway: gateway.into(), interface: iface_s.clone(), local_ip: cur_local_s.clone(),
+                        owned: true, pending: None,
+                    });
                 } else {
                     conflicts.push(entry);
                 }
@@ -525,6 +635,7 @@ impl DirectRoutes {
             if !conflicts.is_empty() {
                 let output = self.table();
                 let table = output.ok.then(|| Table::parse(&output.text)).flatten();
+                let ifa_snap = self.ifa_snapshot(interface);
                 let attached = attached.get_or_insert_with(|| self.attached());
                 let mut moved = Vec::new();
                 for entry in conflicts {
@@ -533,21 +644,62 @@ impl DirectRoutes {
                         crate::network_guard::log(&format!("[route] add conflict destination={entry} result={observed:?}"));
                     }
                     match observed {
-                        Conflict::Borrow => { state.active.insert(entry.clone(), OwnedRoute { gateway: gateway.into(), owned: false, pending: None }); }
+                        Conflict::Borrow => {
+                            if self.route_ifa_healthy_with_snapshot(entry, cur_local, interface, ifa_snap.as_ref()) {
+                                state.active.insert(entry.clone(), OwnedRoute {
+                                    gateway: gateway.into(), interface: iface_s.clone(), local_ip: cur_local_s.clone(),
+                                    owned: false, pending: None,
+                                });
+                            } else {
+                                let changed = match &cur_local_s {
+                                    Some(lip) => self.command(&["-n", "change", kind(entry), entry, gateway, "-ifa", lip]) == 0,
+                                    None => self.command(&["-n", "change", kind(entry), entry, gateway]) == 0,
+                                };
+                                if changed { moved.push(entry); } else { ok = false; }
+                            }
+                        }
                         // The journal already holds this entry's install intent.
-                        Conflict::TakeOver => if self.command(&["-n", "change", kind(entry), entry, gateway]) == 0 { moved.push(entry); } else { ok = false; },
+                        Conflict::TakeOver => {
+                            let changed = match &cur_local_s {
+                                Some(lip) => self.command(&["-n", "change", kind(entry), entry, gateway, "-ifa", lip]) == 0,
+                                None => self.command(&["-n", "change", kind(entry), entry, gateway]) == 0,
+                            };
+                            if changed { moved.push(entry); } else { ok = false; }
+                        }
                         Conflict::Foreign => ok = false,
                     }
                 }
                 if !moved.is_empty() {
+                    // XNU can silently keep stale `rt_ifa` after `route change -ifa`.
+                    // Recheck with one NET_RT_DUMP snapshot and fall back to delete+add
+                    // (matching `repoint_entries`) before confirming ownership.
+                    if !self.skip_routes() {
+                        let check_ifa = self.ifa_snapshot(interface);
+                        for &entry in &moved {
+                            if !self.route_ifa_healthy_with_snapshot(entry, cur_local, interface, check_ifa.as_ref()) {
+                                let _ = self.command(&["-n", "delete", kind(entry), entry]);
+                                let _ = match &cur_local_s {
+                                    Some(lip) => self.command(&["-n", "add", kind(entry), entry, gateway, "-ifa", lip]),
+                                    None => self.command(&["-n", "add", kind(entry), entry, gateway]),
+                                };
+                            }
+                        }
+                    }
                     let output = self.table();
                     let table = output.ok.then(|| Table::parse(&output.text)).flatten();
+                    let after_ifa = (!self.skip_routes()).then(|| self.ifa_snapshot(interface)).flatten();
                     for entry in moved {
                         // Acknowledged: ours from now on. An unconfirmed readback
                         // keeps the install intent until the next drift check.
-                        let confirmed = table.as_ref().is_some_and(|t| t.path(entry, gateway, interface) == RoutePath::Matches);
-                        state.active.insert(entry.clone(), OwnedRoute { gateway: gateway.into(), owned: true,
-                            pending: (!confirmed).then(|| gateway.to_owned()) });
+                        let table_ok = self.skip_routes()
+                            || table.as_ref().is_some_and(|t| t.path(entry, gateway, interface) == RoutePath::Matches);
+                        let ifa_ok = self.skip_routes()
+                            || self.route_ifa_healthy_with_snapshot(entry, cur_local, interface, after_ifa.as_ref());
+                        let confirmed = table_ok && ifa_ok;
+                        state.active.insert(entry.clone(), OwnedRoute {
+                            gateway: gateway.into(), interface: iface_s.clone(), local_ip: cur_local_s.clone(),
+                            owned: true, pending: (!confirmed).then(|| gateway.to_owned()),
+                        });
                         ok &= confirmed;
                     }
                 }
@@ -580,9 +732,18 @@ impl DirectRoutes {
         if state.active.is_empty() || self.skip_routes() { return Some(Vec::new()); }
         let output = self.table();
         let table = output.ok.then(|| Table::parse(&output.text)).flatten()?;
-        Some(state.active.iter().filter(|(entry, tracked)| tracked.pending.is_some() || tracked.gateway != gateway ||
-            table.path(entry, gateway, Some(interface)) != RoutePath::Matches)
-            .map(|(entry, _)| entry.clone()).collect())
+        let cur_local = self.kernel_local_ip(interface, Some(gateway));
+        let cur_local_s = cur_local.map(|ip| ip.to_string());
+        // One NET_RT_DUMP snapshot for the entire direct-route set: O(1) per entry, zero sockets.
+        let ifa_snap = self.ifa_snapshot(Some(interface));
+        Some(state.active.iter().filter(|(entry, tracked)| {
+            tracked.pending.is_some()
+                || tracked.gateway != gateway
+                || tracked.interface.as_deref().is_some_and(|iface| iface != interface)
+                || (cur_local_s.is_some() && tracked.local_ip.as_deref() != cur_local_s.as_deref())
+                || table.path(entry, gateway, Some(interface)) != RoutePath::Matches
+                || !self.route_ifa_healthy_with_snapshot(entry, cur_local, Some(interface), ifa_snap.as_ref())
+        }).map(|(entry, _)| entry.clone()).collect())
     }
 
     /// Recheck ownership immediately before each mutation. Record only a
@@ -602,6 +763,9 @@ impl DirectRoutes {
         }
         if ipv4(gateway).is_none() || !self.flush(&mut state) { return false; }
         let Some(own) = assigned_ipv4() else { return false; };
+        let cur_local = interface.and_then(|iface| self.kernel_local_ip(iface, Some(gateway)));
+        let cur_local_s = cur_local.map(|ip| ip.to_string());
+        let iface_s = interface.map(str::to_owned);
         let mut ok = true;
         let mut astray = Vec::new();
         for chunk in entries.chunks(32) {
@@ -636,7 +800,15 @@ impl DirectRoutes {
                         state.retired.insert(entry.clone());
                     }
                     Some(true) => {
-                        if !self.skip_routes() { self.command(&["-n", "change", kind(entry), entry, gateway]); }
+                        if !self.skip_routes() {
+                            // Prefer in-place `-ifa` replacement; batch-check via
+                            // NET_RT_DUMP after the chunk and fall back to delete+add
+                            // only for entries where the kernel kept stale `rt_ifa`.
+                            match &cur_local_s {
+                                Some(lip) => { self.command(&["-n", "change", kind(entry), entry, gateway, "-ifa", lip]); }
+                                None => { self.command(&["-n", "change", kind(entry), entry, gateway]); }
+                            }
+                        }
                         moved.push(entry);
                     }
                     None if before.as_ref().is_some_and(|table| table.is_some()) => {
@@ -647,12 +819,32 @@ impl DirectRoutes {
                 }
             }
             if !moved.is_empty() {
+                if !self.skip_routes() {
+                    let mid_ifa = self.ifa_snapshot(interface);
+                    let mut fell_back = false;
+                    for entry in &moved {
+                        if !self.route_ifa_healthy_with_snapshot(entry, cur_local, interface, mid_ifa.as_ref()) {
+                            delete_with(entry, &|args| self.command(args));
+                            match &cur_local_s {
+                                Some(lip) => { self.command(&["-n", "add", kind(entry), entry, gateway, "-ifa", lip]); }
+                                None => { self.command(&["-n", "add", kind(entry), entry, gateway]); }
+                            }
+                            fell_back = true;
+                        }
+                    }
+                    let _ = fell_back;
+                }
                 let snapshot = (!self.skip_routes()).then(|| self.table());
                 let table = snapshot.as_ref().filter(|s| s.ok).and_then(|s| Table::parse(&s.text));
+                let after_ifa = self.ifa_snapshot(interface);
                 for entry in moved {
                     let tracked = state.active.get_mut(entry).unwrap();
-                    if self.skip_routes() || table.as_ref().is_some_and(|t| t.path(entry, gateway, interface) == RoutePath::Matches) {
+                    let table_ok = self.skip_routes() || table.as_ref().is_some_and(|t| t.path(entry, gateway, interface) == RoutePath::Matches);
+                    let ifa_ok = self.skip_routes() || self.route_ifa_healthy_with_snapshot(entry, cur_local, interface, after_ifa.as_ref());
+                    if table_ok && ifa_ok {
                         tracked.gateway = gateway.into();
+                        tracked.interface = iface_s.clone();
+                        tracked.local_ip = cur_local_s.clone();
                         tracked.pending = None;
                     } else if let Some(table) = &table {
                         // Still on the old router, or on another card than the
@@ -1097,5 +1289,57 @@ mod tests {
             local_vm_networks_from(&entries, &routed),
             vec!["10.211.55.0/24", "192.168.64.0/24", "172.16.88.0/24", "198.19.249.0/24"]
         );
+        // Zero mask is skipped, /8 private mask is capped to /16, duplicate CIDRs collapse.
+        let edge = vec![
+            ("bridge104".into(), ip("10.20.30.1"), ip("0.0.0.0")),
+            ("bridge105".into(), ip("10.20.30.1"), ip("255.0.0.0")),
+            ("bridge106".into(), ip("10.20.40.1"), ip("255.255.0.0")),
+            ("bridge107".into(), ip("127.0.0.1"), ip("255.0.0.0")),
+        ];
+        assert_eq!(local_vm_networks_from(&edge, &HashSet::new()), vec!["10.20.0.0/16"]);
+    }
+
+    #[test]
+    fn route_acknowledgement_enforces_exact_darwin_format() {
+        assert!(acknowledged(
+            &["-n", "change", "default", "192.168.1.1"],
+            true,
+            b"change net default: gateway 192.168.1.1\n",
+            b"",
+        ));
+        assert!(acknowledged(
+            &["-n", "add", "-net", "10.0.0.0/8", "-interface", "utun5", "-proto1"],
+            true,
+            b"add net 10.0.0.0: gateway utun5\n",
+            b"",
+        ));
+        assert!(acknowledged(
+            &["-n", "delete", "-host", "198.51.100.7"],
+            true,
+            b"delete host 198.51.100.7\n",
+            b"",
+        ));
+        // Non-empty stderr, non-zero exit, unknown flag, or mismatched output must be rejected.
+        assert!(!acknowledged(
+            &["-n", "add", "-host", "198.51.100.7", "192.168.1.1"],
+            true,
+            b"add host 198.51.100.7: gateway 192.168.1.1\n",
+            b"route: writing to routing socket: File exists\n",
+        ));
+        assert!(!acknowledged(
+            &["-n", "add", "-net", "10.0.0.0/8", "-interface", "utun5", "-badflag"],
+            true,
+            b"add net 10.0.0.0/8: gateway utun5\n",
+            b"",
+        ));
+        assert!(!acknowledged(
+            &["-n", "flush"],
+            true,
+            b"flush\n",
+            b"",
+        ));
     }
 }
+
+#[cfg(test)]
+mod r2_tests;

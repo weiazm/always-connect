@@ -108,6 +108,8 @@ final class SessionTickets {
         return machine.state["session"] as? UInt64 ?? 0
     }
     func isCurrent(_ session: UInt64) -> Bool { machine.send(["kind": "session_current", "session": session]) }
+    /// Nothing was started or stopped since the App launched.
+    var untouched: Bool { machine.state["session"] as? UInt64 ?? 0 == 0 }
     /// True once per App run, before any intent: the session was left by the App's predecessor.
     func claimOrphaned() -> Bool { machine.send(["kind": "claim_orphaned_own_session"]) }
 }
@@ -160,6 +162,10 @@ final class OnDemandController {
         send(["kind": "service_recovered"])
     }
     func permitsConnection() -> Bool { send(["kind": "permit"]) }
+    /// A connection is due once the rules are evaluated or a disconnect ended.
+    var connectionPending: Bool {
+        machine.state["pending_auto"] as? Bool == true || machine.state["pending_resume"] as? Bool == true
+    }
     private func encode<T: Encodable>(_ value: T) -> Any {
         guard let data = try? JSONEncoder().encode(value),
               let json = try? JSONSerialization.jsonObject(with: data) else { return NSNull() }

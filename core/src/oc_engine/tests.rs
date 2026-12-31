@@ -1204,3 +1204,287 @@ fn vm_networks_are_allowed_only_while_connected_with_local_lan_on() {
     drop(engine);
     std::fs::remove_dir_all(support).unwrap();
 }
+
+#[test]
+fn clocks_hook_fields_check_json_and_approval_backoff_boundaries() {
+    // 1. Sleep-inclusive and awake-only clocks return realistic monotonic ms (> 1).
+    let s1 = sleep_clock_ms();
+    let a1 = awake_clock_ms();
+    std::thread::sleep(Duration::from_millis(5));
+    let s2 = sleep_clock_ms();
+    let a2 = awake_clock_ms();
+    assert!(s1 > 1 && s2 >= s1 && s2 - s1 < 60_000, "sleep_clock_ms: {s1} -> {s2}");
+    assert!(a1 > 1 && a2 >= a1 && a2 - a1 < 60_000, "awake_clock_ms: {a1} -> {a2}");
+
+    // 2. handle_hook populates tunnel_dns, tunnel_dns_domains, physical_if (ignoring empty),
+    // and physical_gateway (ignoring non-IPv4), and check/split JSON return structured output.
+    let (engine, support) = split_engine("hook-and-check");
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.physical_if = "en0".into();
+        c.config.login_port = None;
+        c.physical_gateway = None;
+        engine.shared.handle_hook(
+            &mut c,
+            "connect tun=utun9 gateway=198.51.100.7 phys= dns=10.0.0.53,10.0.0.54 dnsdomains=corp.example,int.example physgw=not-an-ip",
+        );
+        assert_eq!(c.config.physical_if, "en0", "empty phys= must not overwrite physical_if");
+        assert_eq!(c.tunnel_dns, vec!["10.0.0.53".to_string(), "10.0.0.54".to_string()]);
+        assert_eq!(c.tunnel_dns_domains, vec!["corp.example".to_string(), "int.example".to_string()]);
+        assert_eq!(c.physical_gateway, None, "non-IPv4 physgw must be ignored");
+
+        engine.shared.handle_hook(
+            &mut c,
+            "connect tun=utun9 gateway=198.51.100.7 phys=en1 dns=10.0.0.53 dnsdomains=corp.example physgw=192.168.1.1",
+        );
+        assert_eq!(c.config.physical_if, "en1");
+        assert_eq!(c.physical_gateway.as_deref(), Some("192.168.1.1"));
+    }
+    let check_json = engine.run_network_check();
+    let parsed: serde_json::Value = serde_json::from_str(&check_json).expect("valid JSON array");
+    assert!(parsed.is_array() && !parsed.as_array().unwrap().is_empty());
+
+    // 3. reinitiate_expired_approval formats seconds (< 90s) vs minutes (>= 90s) and caps at QUIET_INTERVAL.
+    let details = Arc::new(Mutex::new(Vec::<String>::new()));
+    let details_out = details.clone();
+    let (e2, s_dir) = split_engine_with_hooks(
+        "approval-backoff",
+        Hooks {
+            state: Box::new(move |_, d| details_out.lock().unwrap().push(d.into())),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+    );
+    let fake_now = Arc::new(std::sync::atomic::AtomicU64::new(10_000_000));
+    let fake_now_c = fake_now.clone();
+    e2.set_test_clock(Arc::new(move || fake_now_c.load(std::sync::atomic::Ordering::SeqCst)));
+    {
+        let mut c = e2.shared.core.lock().unwrap();
+        c.config.push_backoff = vec![20.0, 180.0];
+        c.unanswered_since_ms = Some(e2.shared.now_ms());
+        e2.shared.reinitiate_expired_approval(&mut c);
+        assert_eq!(c.expired_approvals, 1);
+        assert!(details.lock().unwrap().last().unwrap().contains("秒后重新发起批准"));
+        e2.shared.reinitiate_expired_approval(&mut c);
+        assert_eq!(c.expired_approvals, 2);
+        assert!(details.lock().unwrap().last().unwrap().contains("分钟后重新发起批准"));
+        // After QUIET_AFTER, delay switches to QUIET_INTERVAL (minutes).
+        fake_now.fetch_add((QUIET_AFTER as u64 + 10) * 1000, std::sync::atomic::Ordering::SeqCst);
+        c.config.push_backoff = vec![10.0];
+        e2.shared.reinitiate_expired_approval(&mut c);
+        assert!(details.lock().unwrap().last().unwrap().contains("分钟后重新发起批准"));
+    }
+
+    engine.stop(false, false);
+    assert!(!dns_event(&engine, 0, "barrier.example", false));
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+    e2.stop(false, false);
+    assert!(!dns_event(&e2, 0, "barrier.example", false));
+    drop(e2);
+    std::fs::remove_dir_all(s_dir).unwrap();
+}
+
+#[test]
+fn abandoned_engine_late_manual_stop_does_not_clobber_new_route_ledger() {
+    // Review #2: after forced timeout calls stop() + kill_child() (abandoning a
+    // wedged engine) or a newer engine takes over NetworkGuard, a late
+    // finish_manual_stop from the old engine must not wipe a freshly written
+    // route-ledger belonging to the restored network or new session.
+    let (engine, support) = split_engine_with_hooks(
+        "abandoned-late-stop",
+        Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+    );
+    let ledger = support.join(crate::route_owner::LEDGER);
+    // Simulate a route-ledger entry (no kernel tunnel/gateway ops needed so
+    // non-abandoned restore_tunnel deletes it even without root) plus a
+    // manual-disconnect marker owned by a newer stop/session.
+    let new_ledger = "boot B1\ntunnel {\"tunnel\":null,\"physical\":null,\"gateway\":null,\"gateway_owners\":[],\"dns_tunnels\":[]}\n";
+    std::fs::write(&ledger, new_ledger).unwrap();
+    let manual_flag = support.join("manual-disconnect");
+    std::fs::write(&manual_flag, "1").unwrap();
+    // Mark this engine as stopping and forcefully abandoned via kill_child().
+    engine.shared.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+    engine.kill_child();
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        c.config.boot_session = "B1".into();
+        c.config.no_routes = false;
+        c.config.test_active = false;
+        engine.shared.finish_manual_stop(&mut c);
+    }
+    assert!(
+        ledger.exists(),
+        "late finish_manual_stop from an abandoned engine must not touch route-ledger"
+    );
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap(), new_ledger);
+    assert!(
+        manual_flag.exists(),
+        "late finish_manual_stop from an abandoned engine must not remove manual-disconnect flag"
+    );
+    drop(engine);
+    std::fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn normal_disconnect_restores_routes_even_when_guard_holds_earlier_prelogin_record() {
+    // Review2-a #1: when cold-login preparation (or restart adoption) holds an
+    // earlier own:<gen> record (e.g. own:1) and the newly created engine holds
+    // own:2, a normal disconnect BEFORE the engine overwrites guard.record must
+    // NOT misclassify own:1 as a "newer owner" and skip route/ledger cleanup.
+    let support = std::env::temp_dir().join(format!(
+        "ac-prelogin-normal-stop-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&support);
+    std::fs::create_dir_all(&support).unwrap();
+    let pfctl = support.join("pfctl");
+    std::fs::write(
+        &pfctl,
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+           -E) echo 'Token : 1001' >&2 ;;\n\
+           '-s info') echo 'Status: Enabled' ;;\n\
+           '-s rules') echo 'anchor \"com.apple/300.AlwaysConnect\" all' ;;\n\
+           '-s Interfaces -v') echo 'en0' ;;\n\
+           '-a com.apple -s Anchors') echo '  com.apple/300.AlwaysConnect' ;;\n\
+           *'-s rules') echo 'block drop out quick all' ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&pfctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let guard = Arc::new(network_guard::Guard::new(network_guard::Settings {
+        support_dir: support.clone(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(pfctl.to_string_lossy().into_owned()),
+    }));
+    guard.owner_attached();
+
+    // 1. Pre-login preparation installs login PF under earlier holder own:1.
+    let pre_holder = guard.new_own_holder();
+    let login_inputs = network_guard::Inputs {
+        physical_if: "en0".into(),
+        gateway_ips: vec!["198.51.100.7".into()],
+        login_port: Some(443),
+        ..network_guard::Inputs::default()
+    };
+    guard.install_login(&pre_holder, &login_inputs).unwrap();
+
+    // 2. Engine created with newer holder own:2; normal disconnect lands before
+    //    engine overwrites guard.record.
+    let mut cfg = Config::default();
+    cfg.support_dir = support.to_string_lossy().into_owned();
+    cfg.boot_session = "B1".into();
+    cfg.no_routes = false;
+    cfg.test_active = false;
+    let engine = Engine::new(
+        cfg,
+        Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+        Arc::clone(&guard),
+    );
+    assert!(
+        !guard.has_other_active_owner_locked(&engine.shared.holder),
+        "earlier pre-login holder ({pre_holder}) must NOT look like a newer owner to {}",
+        engine.shared.holder
+    );
+    let ledger = support.join(crate::route_owner::LEDGER);
+    let ledger_body = "boot B1\ntunnel {\"tunnel\":null,\"physical\":null,\"gateway\":null,\"gateway_owners\":[],\"dns_tunnels\":[]}\n";
+    std::fs::write(&ledger, ledger_body).unwrap();
+    let manual_flag = support.join("manual-disconnect");
+    std::fs::write(&manual_flag, "1").unwrap();
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        engine.shared.finish_manual_stop(&mut c);
+    }
+    // RouteOwner::restore invokes macOS `/usr/sbin/netstat -rn -f inet`, so
+    // only macOS can confirm route-ledger removal; manual-disconnect removal
+    // still proves across all platforms that finish_manual_stop was not
+    // skipped by the earlier pre-login record.
+    #[cfg(target_os = "macos")]
+    assert!(
+        !ledger.exists(),
+        "normal disconnect with earlier pre-login record must restore/remove route-ledger"
+    );
+    assert!(
+        !manual_flag.exists(),
+        "normal disconnect with earlier pre-login record must remove manual-disconnect flag"
+    );
+
+    // 3. Conversely, once a strictly newer owner (own:3) takes over, a late
+    //    finish_manual_stop from own:2 MUST still be blocked.
+    let newer_holder = guard.new_own_holder();
+    guard.install_login(&newer_holder, &login_inputs).unwrap();
+    assert!(
+        guard.has_other_active_owner_locked(&engine.shared.holder),
+        "strictly newer holder ({newer_holder}) must block late cleanup from {}",
+        engine.shared.holder
+    );
+    std::fs::write(&ledger, ledger_body).unwrap();
+    std::fs::write(&manual_flag, "1").unwrap();
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        engine.shared.finish_manual_stop(&mut c);
+    }
+    assert!(
+        ledger.exists(),
+        "late finish_manual_stop after strictly newer owner took over must not touch route-ledger"
+    );
+    assert!(
+        manual_flag.exists(),
+        "late finish_manual_stop after strictly newer owner took over must not remove manual-disconnect flag"
+    );
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&support);
+}
+
+#[test]
+fn restore_routes_keeping_guard_cleans_ledger_without_dropping_pf() {
+    // R2-9A (DESIGN §156): restoring leftover routes/DNS after force-killing
+    // an abandoned engine MUST remove route-ledger without releasing NetworkGuard.
+    let support = std::env::temp_dir().join(format!(
+        "ac-restore-keep-guard-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&support);
+    std::fs::create_dir_all(&support).unwrap();
+    let ledger = support.join(crate::route_owner::LEDGER);
+    let body = "boot B1\ntunnel {\"tunnel\":null,\"physical\":null,\"gateway\":null,\"gateway_owners\":[],\"dns_tunnels\":[]}\n";
+    std::fs::write(&ledger, body).unwrap();
+    assert!(crate::route_owner::held(&support), "seeded route-ledger must be detected as held");
+
+    super::restore_routes_keeping_guard(&support, Some("B1"), true, false);
+    assert!(!ledger.exists(), "restore_routes_keeping_guard must clean up same-boot route-ledger");
+    assert!(!crate::route_owner::held(&support), "route_owner::held must be false after restore");
+
+    let _ = std::fs::remove_dir_all(&support);
+}

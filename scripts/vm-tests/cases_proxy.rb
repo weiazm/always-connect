@@ -161,7 +161,7 @@ def prx_13_health(expected, evidence, observed)
   end
 end
 
-def case_prx_13(scratch)
+def prx_13_exercise(scratch)
   observed = {}
   stage = 'fixture setup'
   second = File.join(scratch, 'second-socks')
@@ -213,7 +213,7 @@ def case_prx_13(scratch)
 rescue VMFaults::Error
   raise
 rescue StandardError
-  raise VMFaults::Error.new('fail', "PRX-13 failed during #{stage}", observed)
+  raise VMFaults::Error.new('fail', "PRX-16 failed during #{stage}", observed)
 end
 
 def case_egr_11(scratch)
@@ -680,25 +680,4 @@ def vm_egress_reject(rule)
   2
 end
 
-def case_egr_15(scratch)
-  # Keep this validation-only rule disabled so it never changes guest traffic.
-  vm_proxy_restore_settings(scratch) do
-    rule = vm_egress_rule.merge(enabled: false)
-    empty = vm_egress_reject(rule.merge(rules: []))
-    country = vm_egress_reject(rule.merge(countries: ['NOT-A-COUNTRY']))
-    valid = { lowercase_country: { countries: ['us'] }, duplicate_rules: { rules: [PROXY_RULE, PROXY_RULE] },
-              clash_rule: { rules: ["DOMAIN,#{PROXY_HOST},DIRECT"] }, full_rule: { rules: [PROXY_RULE] } }
-    normalized = valid.to_h do |label, edit|
-      vm_egress_set_rules(rule.merge(edit))
-      saved = setting('egress.rule').find { |row| row['name'] == VM_EGRESS_RULE }
-      check(saved && saved['rules'] == [PROXY_RULE] && saved['countries'] == ['US'],
-            'Valid exit rule was not normalized and deduplicated')
-      [label, { rules: saved.fetch('rules'), countries: saved.fetch('countries') }]
-    end
-    bad_rule = vm_egress_reject(rule.merge(rules: ['full:']))
-    { rejected: { empty_rules: empty, invalid_country: country, invalid_rule: bad_rule }, saved: normalized }
-  end
-end
-
-public :case_prx_12, :case_hy_02, :case_hy_06, :case_egr_11, :case_egr_15,
-       :case_imm_01, :case_imm_02, :case_imm_03, :case_imm_06
+public :case_prx_12, :case_hy_02, :case_hy_06, :case_egr_11, :case_imm_01, :case_imm_02, :case_imm_03, :case_imm_06

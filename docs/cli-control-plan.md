@@ -123,8 +123,9 @@ root 侧兜底（W2）：
 
 ### 3.8 `status --json` 的顶层字段
 
-`version`、`connection`（engine、state、server、since）、`waiting`（null 或 `phone` / `admin` / `keychain`）、`drop_protection`（on、holding）、`split`（direct、proxy）、`egress`（on、alerts）、`helper`（installed、matches_bundle）、`dns_health`、`network`（unknown、ok、down：Cisco 或代理开着时，网站有没有应答，DESIGN §134.5）、`last_error`。
+`version`、`connection`（engine、state、server、since）、`waiting`（null 或 `phone` / `admin` / `keychain`）、`drop_protection`（on、holding、可选 confirmed）、`split`（direct、proxy）、`egress`（on、alerts）、`helper`（installed、matches_bundle）、`dns_health`、`network`（unknown、ok、down：Cisco 或代理开着时，网站有没有应答，DESIGN §134.5）、`last_error`。
 
+- `connection.state` 取值：`disconnected`、`connecting`、`authenticating`、`awaiting_approval`、`connected`、`reconnecting`、`disconnecting`（用户断开后 0–5 秒引擎收尾过渡态，此时 `wait --until disconnected` 与 `wait --until direct` 继续等待直至收尾完成、`state` 变为 `disconnected`，且 `alwaysconnect connect` 不会被误当成已连接吞掉，DESIGN §156）、`certificate_rejected`。
 - 字段只增不改名。
 - 输出按诊断包的规则脱敏（`DiagnosticsRedaction`）：不含完整地址、账号和证书名。
 

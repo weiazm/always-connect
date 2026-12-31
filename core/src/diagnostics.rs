@@ -256,6 +256,61 @@ fn connection(data: &Value, out: &mut String) {
         on_off(&row["autoConnect"])
     )
     .unwrap();
+    pre_protection_flows(&data["splitStatus"]["preProtectionFlows"], out);
+}
+
+fn safe_proc_name(value: &Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    if text.is_empty() || text.len() > 64 {
+        return None;
+    }
+    if !text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b' ')) {
+        return None;
+    }
+    if text.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+fn pre_protection_flows(row: &Value, out: &mut String) {
+    if !row.is_object() {
+        return;
+    }
+    let status = match row["status"].as_str() {
+        Some("checking") => "正在确认",
+        Some("clear") => "无残留",
+        Some("detected") => "发现残留",
+        Some("unknown") => "未知",
+        _ => return,
+    };
+    let before = match row["filterStateBefore"].as_str() {
+        Some("empty") => "空",
+        Some("pf_present") => "已含pf",
+        _ => "未知",
+    };
+    let user_flows = row["userFlowCount"].as_u64().unwrap_or(0);
+    let sys_flows = row["systemFlowCount"].as_u64().unwrap_or(0);
+    let unparsed = row["unparsedPhysicalRows"].as_u64().unwrap_or(0);
+    let raw_user = if !list(&row["userDisplayApps"]).is_empty() {
+        list(&row["userDisplayApps"])
+    } else {
+        list(&row["userApps"])
+    };
+    let user_apps: Vec<String> = raw_user.iter().take(16).filter_map(safe_proc_name).collect();
+    let sys_procs: Vec<String> = list(&row["systemProcesses"]).iter().take(16).filter_map(safe_proc_name).collect();
+    let extra = if unparsed > 0 {
+        format!("，未识别物理网卡记录 {unparsed} 条")
+    } else {
+        String::new()
+    };
+    writeln!(
+        out,
+        "开机前用户态旧连接：{status}（启动前 filter_state={before}，用户程序 {user_flows} 条 [{}]，系统后台 {sys_flows} 条 [{}]{extra}）",
+        user_apps.join("、"),
+        sys_procs.join("、")
+    )
+    .unwrap();
 }
 
 fn split(data: &Value, out: &mut String) {
@@ -656,16 +711,20 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
         "protection.pf",
         "protection.anchor",
         "protection.states",
+        "protection.pre_flows",
         "protection.ipv6",
         "protection.peer_tunnels",
         "split.direct_table",
         "split.direct_routes",
         "proxy.tun",
+        "proxy.dns",
         "proxy.health",
         "egress.state",
         "dns.custom",
         "dns.company",
         "dns.forwarder",
+        "dns.system_routing",
+        "dns.lan_overlap",
         "probe.control",
         "probe.dns",
         "probe.physical",
@@ -709,6 +768,9 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
         Some("其他 VPN 隧道兼容") => "protection.peer_tunnels",
         Some("实际直连放行名单一致") => "split.direct_table",
         Some("实际直连路由与当前网关一致") => "split.direct_routes",
+        Some("分流代理域名接管") => "proxy.dns",
+        Some("系统实际经过本机域名转发") => "dns.system_routing",
+        Some("局域网与公司内网网段检查") => "dns.lan_overlap",
         Some("主动探测") => "probe.unavailable",
         Some("主动探测：普通程序经 VPN 上网") => "probe.control",
         Some("主动探测：DNS 不能绕过本机转发器") => "probe.dns",
@@ -819,6 +881,9 @@ fn engine(value: &Value) -> &'static str {
 pub(crate) fn detail(value: &Value) -> Cow<'static, str> {
     match value.as_str() {
         Some("等待网络恢复") => "等待网络恢复".into(),
+        Some("本地网络恢复未确认，可点「恢复网络」") => {
+            "本地网络恢复未确认，可点「恢复网络」".into()
+        }
         Some(crate::oc_engine::challenge::CHALLENGE_DETAIL) => {
             crate::oc_engine::challenge::CHALLENGE_DETAIL.into()
         }
@@ -1079,12 +1144,15 @@ mod tests {
             {"id":"dns.custom","passed":true,"warning":true},
             {"id":"egress.state","passed":false,"informational":true},
             {"id":"proxy.health","passed":false},
+            {"id":"proxy.dns","passed":false},
+            {"id":"dns.system_routing","passed":false},
+            {"id":"dns.lan_overlap","passed":false},
             {"id":"dns.UNKNOWN_CANARY","item":"pf 已开启","passed":true},
             {"item":"默认路由指向隧道","passed":true},
         ]});
         let mut text = String::new();
         checkup(&data, &mut text);
-        assert_eq!(text, "- dns.custom：通过\n- dns.custom：留意\n- egress.state：信息\n- proxy.health：失败\n- unknown：通过\n- connection.default_route：通过\n");
+        assert_eq!(text, "- dns.custom：通过\n- dns.custom：留意\n- egress.state：信息\n- proxy.health：失败\n- proxy.dns：失败\n- dns.system_routing：失败\n- dns.lan_overlap：失败\n- unknown：通过\n- connection.default_route：通过\n");
     }
 
     #[test]
@@ -1148,5 +1216,27 @@ mod tests {
         );
         assert_eq!(tampered, format!("{NOT_REPORTED}\n"));
         assert!(!tampered.contains("LEAK_CANARY"));
+    }
+
+    #[test]
+    fn pre_protection_flows_renders_names_and_counts_only_without_addresses() {
+        let mut out = String::new();
+        pre_protection_flows(
+            &json!({
+                "status": "detected",
+                "filterStateBefore": "empty",
+                "userApps": ["Safari", "192.0.2.9", "bad/name"],
+                "userFlowCount": 2,
+                "systemProcesses": ["networkservicepr"],
+                "systemFlowCount": 1
+            }),
+            &mut out,
+        );
+        assert!(out.contains("发现残留"), "out={out}");
+        assert!(out.contains("Safari"), "out={out}");
+        assert!(out.contains("networkservicepr"), "out={out}");
+        assert!(!out.contains("192.0.2.9"), "IP must be rejected: {out}");
+        assert!(!out.contains("bad/name"), "unsafe name must be rejected: {out}");
+        assert_eq!(checkup_id(&json!("protection.pre_flows"), &Value::Null), "protection.pre_flows");
     }
 }

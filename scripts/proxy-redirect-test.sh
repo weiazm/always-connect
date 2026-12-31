@@ -7,9 +7,15 @@ set -euo pipefail
     exit 2
 }
 CHECK="${1:?path to proxy-only-check}"
+DONE=0
 cleanup() {
+    local rc=$?
+    set +e
     printf 'open\nremove State:/Network/Service/AlwaysConnect-Proxy/DNS\nclose\n' |
         /usr/sbin/scutil >/dev/null 2>&1 || true
+    [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1
+    exit "$rc"
 }
 trap cleanup EXIT
 "$CHECK"
+DONE=1

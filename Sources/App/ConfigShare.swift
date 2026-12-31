@@ -264,8 +264,9 @@ enum ConfigShare {
 
     static func preview(_ text: String, rejectUnknownFields: Bool = false) -> Preview? {
         GeoData.prepare()
+        let normalized = text.precomposedStringWithCanonicalMapping
         return CiscoProfiles.callJSON(ac_share_preview,
-                                     PreviewRequest(text: text, local: local(), reject_unknown_fields: rejectUnknownFields))
+                                     PreviewRequest(text: normalized, local: local(), reject_unknown_fields: rejectUnknownFields))
     }
 
     private struct ApplyRequest: Encodable {
@@ -348,8 +349,9 @@ enum ConfigShare {
     /// removed or changed, except the general switches the user ticked.
     static func importNow(_ text: String, choices: Choices, completion: @escaping (Outcome) -> Void) {
         GeoData.prepare()
+        let normalized = text.precomposedStringWithCanonicalMapping
         let before = local()
-        let request = ApplyRequest(text: text, local: before, direct: choices.direct, egress: choices.egress,
+        let request = ApplyRequest(text: normalized, local: before, direct: choices.direct, egress: choices.egress,
                                    cisco: choices.cisco, general: choices.general, tunnel_dns: choices.tunnelDNS,
                                    proxies: choices.proxies ? Array(choices.links.keys).sorted() : [])
         guard let applied: Applied = CiscoProfiles.callJSON(ac_share_apply, request), applied.ok else {
@@ -449,6 +451,7 @@ enum ConfigShare {
             return
         }
 
+        if profile.server != oldProfile.server || profile.group != oldProfile.group { HelperClient.shared.loginSettingsSaved() }
         notify(dropChanged: dropChanged, approvalChanged: applied.general.contains { $0.key == "approval_card" })
 
         var parts: [String] = []
@@ -495,7 +498,9 @@ enum ConfigShare {
         let client = HelperClient.shared
         let needsRuleReply = client.state != .disconnected || client.proxyOnlyRunning
         ProfileStore.saveAppSettings(undo.settings)
+        let served = ProfileStore.loadProfile()
         ProfileStore.saveProfile(undo.profile)
+        if served.server != undo.profile.server || served.group != undo.profile.group { client.loginSettingsSaved() }
         ProxyPasswords.delete(for: undo.newProxies)
 
         // Keep the imported protection in force until the service has taken

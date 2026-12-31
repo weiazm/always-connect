@@ -9,7 +9,10 @@ import uuid
 
 import batch
 import host_connectivity
+import host_load
+import regression_plan
 import reuse_gate
+import traceback
 
 
 CASE_ERRORS = (RuntimeError, OSError, ValueError, subprocess.SubprocessError)
@@ -24,14 +27,15 @@ def _case_row(row):
 @contextmanager
 def prepare_fixtures(host, guest, rows):
     requirements = {item for row in rows for item in row["requires"]}
+    own_dns = regression_plan.self_managed_dns(rows)
     with ExitStack() as stack:
         dns_dir = None
-        if "dns_control" in requirements:
+        if not own_dns and "dns_control" in requirements:
             dns_dir = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-dns.XXXXXXXX",
                                  capture_output=True, timeout=8).stdout.strip()
             if not re.fullmatch(r"/tmp/alwaysconnect-dns\.[A-Za-z0-9]{8}", dns_dir):
                 raise RuntimeError("Expected a private guest DNS control directory")
-        if requirements & {"dns", "dns_control", "product_probe"}:
+        if not own_dns and (requirements & {"dns", "dns_control", "product_probe"}):
             stack.enter_context(host.test_dns(guest, product_probe="product_probe" in requirements, control_dir=dns_dir))
         if "tls_cert" in requirements:
             host.trust_fixture_certificate(guest)
@@ -154,17 +158,23 @@ def _terminal_event(read_event):
     return None
 
 
-def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
+def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None, defer_busy=None, prior_attempts=None):
     """Run one unit; cancelled() stops it before the next case or clone."""
     cancelled = cancelled or (lambda: False)
     if not unit.reusable:
         return host.run_group(unit.rows[0]["group"], unit.rows, candidate=candidate,
                               fresh_base=unit.isolation == "fresh-base", record_boot=record_boot,
-                              checkpoint=checkpoint, cancelled=cancelled)
+                              checkpoint=checkpoint, cancelled=cancelled,
+                              defer_busy=defer_busy, prior_attempts=prior_attempts)
 
     report = {"guest_macos": None, "cases": {row["id"]: _case_row(row) for row in unit.rows}}
+    if prior_attempts:
+        for case_id, previous in prior_attempts.items():
+            if case_id in report["cases"]:
+                report["cases"][case_id]["attempts"] = list(previous)
     pending = list(unit.rows)
     retry = []
+    deferred_busy = []
 
     def record(guest, row, evidence, gate):
         case_id = row["id"]
@@ -174,7 +184,7 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
             status = "blocked"
             evidence = {**evidence, "status": status, "notes": "Registered guest case did not execute"}
         attempt = {"clone": guest.name, **evidence, "reuse_gate": gate}
-        if status in host_connectivity.FAILURE_STATUSES:
+        if status in host_connectivity.FAILURE_STATUSES and not evidence.get("dirty_cleanup"):
             conn = host_connectivity.active()
             outage = (
                 conn.classify_failure(evidence.get("started_at"), evidence.get("ended_at"))
@@ -182,10 +192,49 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
             )
             if outage is not None:
                 attempt = host_connectivity.annotate_host_offline(attempt, outage)
+            else:
+                load_mon = host_load.active()
+                sleep_ev = (
+                    load_mon.classify_sleep_failure(attempt, evidence.get("started_at"), evidence.get("ended_at"))
+                    if load_mon is not None else None
+                )
+                if sleep_ev is not None:
+                    attempt = host_load.annotate_host_sleep(attempt, sleep_ev)
+                else:
+                    spike = (
+                        load_mon.classify_timeout_failure(attempt, evidence.get("started_at"), evidence.get("ended_at"))
+                        if load_mon is not None else None
+                    )
+                    if spike is not None:
+                        attempt = host_load.annotate_host_busy(attempt, spike)
         item["attempts"].append(attempt)
+        if evidence.get("dirty_cleanup"):
+            # Do not hide a dirty guest behind clone swapping or retry:
+            # fail the offending case immediately and record the exact residue.
+            item["status"] = "fail"
+            item["dirty_cleanup"] = True
+            item["dirty_errors"] = list(gate.get("errors") or [])
+            item["notes"] = evidence.get("notes")
+            item.pop("env_reason", None)
+            checkpoint({"guest_macos": report["guest_macos"], "cases": {case_id: item}})
+            return
         action, final_status, notes, env_reason = host_connectivity.decide_outcome(item["attempts"])
         if action == "retry_host_offline":
             retry.append((row, True))
+        elif action in ("defer_host_busy", "defer_host_sleep"):
+            load_mon = host_load.active()
+            if load_mon is not None:
+                if action == "defer_host_sleep":
+                    load_mon.record_sleep_rerun(case_id)
+                else:
+                    load_mon.record_busy_rerun(case_id)
+            if defer_busy is not None:
+                item["status"] = "not-run"
+                item["notes"] = notes
+                item["env_reason"] = env_reason
+                defer_busy(row, list(item["attempts"]))
+            else:
+                deferred_busy.append(row)
         elif action == "retry_product":
             retry.append((row, False))
         else:
@@ -211,17 +260,36 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
                 # host, so an interrupted worker never skips a pending case.
                 reusable = can_reset and evidence["status"] != "not-run"
                 gate = reuse_gate.verify(host, guest, baseline) if reusable else {"ok": False, "errors": []}
+                if evidence["status"] == "pass" and reusable and not gate["ok"]:
+                    errors = list(gate.get("errors") or ["reuse gate failed"])
+                    evidence = {
+                        **evidence,
+                        "status": "fail",
+                        "dirty_cleanup": True,
+                        "notes": f"Guest state not clean after pass: {'; '.join(errors)}",
+                    }
                 record(guest, row, evidence, gate)
                 queue.pop(0)
                 if cancelled():
                     return "cancelled"
-                return "continue" if gate["ok"] else "taint"
+                # Any non-pass (or dirty cleanup) retires this clone so
+                # subsequent cases in the group start on a clean guest.
+                if evidence["status"] != "pass" or not gate["ok"]:
+                    return "taint"
+                return "continue"
 
             while queue:
                 if cancelled():
                     return
                 row = queue[0]
                 case_id = row["id"]
+                load_mon = host_load.active()
+                load_wait = (
+                    load_mon.wait_until_calm(case_id=case_id, cancelled=cancelled)
+                    if load_mon is not None else 0.0
+                )
+                if cancelled():
+                    return
                 if case_id in capable:
                     segment = []
                     for next_row in queue:
@@ -240,9 +308,17 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
                     else:
                         evidence = host.run_case(guest, output, case_id, dns_dir)
                 except CASE_ERRORS as error:
-                    evidence = {"status": "blocked", "notes": f"Guest case did not finish ({type(error).__name__})"}
+                    failure = host.failure_report(error)
+                    print(f"{case_id} did not finish: {json.dumps(failure, ensure_ascii=False)}", flush=True)
+                    evidence = {"status": "blocked", "failure": failure,
+                                "notes": f"Guest case did not finish ({host._format_error_detail(error)})"[:250]}
+                except Exception as error:
+                    traceback.print_exc()
+                    detail = f"{type(error).__name__}: {error}"[:180]
+                    evidence = {"status": "fail", "notes": f"Unexpected harness error ({detail})"}
                 clean = not evidence.get("stop_clone") and evidence["status"] not in ("blocked", "inject-failed")
-                if finish(row, {**evidence, "started_at": started_at, "ended_at": batch.now()}, clean) != "continue":
+                extra_wait = {"host_load_wait_seconds": load_wait} if load_wait > 0 else {}
+                if finish(row, {**evidence, **extra_wait, "started_at": started_at, "ended_at": batch.now()}, clean) != "continue":
                     return
 
     def execute(queue):
@@ -251,7 +327,11 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
         try:
             host.clone_test(lambda guest, output: on_clone(guest, output, queue),
                             candidate=candidate, record_boot=record_boot)
-        except CASE_ERRORS as error:
+        except Exception as error:
+            if not isinstance(error, CASE_ERRORS):
+                traceback.print_exc()
+            else:
+                print(f"Guest unit stopped: {json.dumps(host.failure_report(error), ensure_ascii=False)}", flush=True)
             # Setup failures with no observable case result block this unit
             # rather than launching a new VM for every unresolved case.
             if len(queue) == count:
@@ -292,6 +372,14 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None):
             conn = host_connectivity.active()
             if conn is not None:
                 conn.wait_until_online(cancelled=cancelled)
+        if cancelled():
+            break
+        execute([row])
+    while deferred_busy and not cancelled():
+        row = deferred_busy.pop(0)
+        load_mon = host_load.active()
+        if load_mon is not None:
+            load_mon.wait_until_calm(case_id=row["id"], cancelled=cancelled)
         if cancelled():
             break
         execute([row])

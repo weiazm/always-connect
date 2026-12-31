@@ -17,13 +17,15 @@ def declaration(prefix):
     return source[start:end]
 
 members = [
-    'enum State: Int', 'var awaitsCode: Bool', 'var ownLoginProgressText: String?', 'var panelConnectionState: State', 'var stateLine: String', 'var showsConnected: Bool',
+    'enum State: Int', 'var awaitsCode: Bool', 'var ownLoginProgressText: String?', 'var panelConnectionState: State', 'var stateLine: String', 'static var authRefusedText: String', 'var showsConnected: Bool',
+    'var localNetworkRecoveryUnconfirmed: Bool',
     'var certificateProtectionText: String', 'func showGatewayRejection()',
-    'func observeRelayTrust(', 'func confirmRelayRecovery()',
-    'func updateNetworkHeld(', 'var cutOff: Bool',
+    'func observeRelayTrust(', 'func confirmRelayRecovery(',
+    'func updateNetworkHeld(', 'func applyAuthoritativeNetworkHeld(', 'var cutOff: Bool',
 ]
 status_source = (repo / 'Sources/App/ControlStatus.swift').read_text()
-holding = re.search(r'"drop_protection": \["on": [^,]+, "holding": ([^\]]+)\]', status_source)[1]
+m = re.search(r'"drop_protection": \["on": [^,]+, "holding": ([^\]]+)\]', status_source)
+holding = m[1] if m else re.search(r'let holding = ([^\n]+)', status_source)[1]
 output.write_text('''import Foundation
 enum Observability {
     enum Event { case certificateRejected }
@@ -32,6 +34,9 @@ enum Observability {
 struct ProfileStore {
     struct Profile { var server = "gateway.example" }
     static func loadProfile() -> Profile { Profile() }
+}
+enum HelperInstaller {
+    static var installedHelperMatchesBundle = true
 }
 final class Notifier {
     static let shared = Notifier()
@@ -51,6 +56,7 @@ final class Service {
     }
 }
 enum Reachability { enum Verdict { case unknown, ok, down } }
+enum AppRole { static let isSettings = false }
 final class HelperClient {
     enum GatewayReadiness: Equatable { case idle, ready, networkUnknown }
     let service = Service()
@@ -64,6 +70,7 @@ final class HelperClient {
     var authRefused = false
     var dropRetryCount = 0
     var networkHeld = false
+    var pfConfirmed = true
     private var holdReadVersion: UInt64 = 0
     var loginGatewayReadiness = GatewayReadiness.idle
     var networkHoldReplies: [(Bool?) -> Void] = []
@@ -76,6 +83,7 @@ final class HelperClient {
     var revalidatedRelayPin: String?
     var pendingRecovery: UInt64?
     var preparingEngine = false
+    var isDisconnecting = false
     var pendingProtectedStart: UInt64?
     var protectedLoginRetryPending = false
     var relayGeneration = 1
@@ -91,8 +99,25 @@ final class HelperClient {
     let reachability = Watch()
     var networkVerdict = Reachability.Verdict.unknown
     func updateReachability(unproven: Bool = false) {}
+    var pfConfirmedRefreshCount = 0
+    func refreshPfConfirmed() { pfConfirmedRefreshCount += 1 }
+    var serviceSyncInFlight = false
+    struct ServiceSyncStub { var active = false; func noteSynced() {} }
+    let serviceSync = ServiceSyncStub()
+    var endingApp = false
+    var resettingNetwork = false
+    func updateHoldReminder() {}
+    /// No answer from the service, and how often it was asked meanwhile.
+    var silent = false, asked = 0
+    struct ServiceMark { func replaced(_ old: ServiceMark) -> Bool { false } }
+    let serviceMark = ServiceMark()
+    var stopAsked: ServiceMark?
+    func disconnect() {}
+    var later: [() -> Void] = []
+    func syncStateAfterServiceRestart(resetConnection: Bool, pushRules: Bool, delayed: Bool = false) {}
     func egressRPC(_ call: (Service, @escaping (Bool) -> Void) -> Void, completion: @escaping (Bool?) -> Void) {
+        guard HelperInstaller.installedHelperMatchesBundle, !silent else { asked += 1; completion(nil); return }
         call(service) { completion($0) }
     }
-''' + '\n'.join(declaration(m) for m in members) + '\n}\n'
+''' + '\n'.join(declaration(m) for m in members).replace('DispatchQueue.main.asyncAfter(deadline: .now() + 5) {', 'self.later.append {') + '\n}\n'
     + f'func reportedHolding(_ manager: HelperClient) -> Bool {{ {holding} }}\n')

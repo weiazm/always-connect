@@ -83,7 +83,7 @@ enum ActionDispatcher {
                     finish(.failure("usage", "找不到唯一匹配的服务器。"))
                     return
                 }
-                guard !client.switchIsOn else {
+                guard !client.switchIsOn || client.loginStopped else {
                     finish(.failure("busy", "已有连接。请用 server switch 切换服务器。"))
                     return
                 }
@@ -130,6 +130,7 @@ enum ActionDispatcher {
                     finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。"))
                     return
                 }
+                client.loginSettingsSaved()
             }
             notifyPreferencesChanged()
             finish(.success(["accepted": true]))
@@ -189,7 +190,7 @@ enum ActionDispatcher {
                 }
                 client.refreshEgress()
                 finish(ok ? .success(["on": change.after.isActive])
-                    : .failure("failed", "出口保护没有改成，请在出口保护页重试。"))
+                    : .failure("failed", egressSaveFailureMessage(retryHint: true)))
             }
         case "egress.recheck", "egress.rule.set":
             guard let rule = args["rule"] as? String, let group = egressGroup(rule) else {
@@ -236,18 +237,46 @@ enum ActionDispatcher {
             guard !client.resettingNetwork else { finish(.failure("busy", "正在恢复网络。")); return }
             Observability.record(.restoreStarted, source == .cli ? .cli : .panel)
             client.prepareForNetworkReset()
-            notifyPreferencesChanged()
             let cleanupOnly = args["cleanup_only"] as? Bool == true
-            NetworkReset.run(cleanupOnly: cleanupOnly) { outcome in
-                client.networkResetFinished()
+            // UI panel "恢复网络" keeps unlimited time for human password entry;
+            // CLI calls stay bounded (110 s default for manual `recover`, or
+            // `run`'s remaining budget, §161).
+            let cliTimeout = NetworkReset.cliTimeout(requested: args["timeout"] as? Int, isCLI: source == .cli)
+            NetworkReset.run(cleanupOnly: cleanupOnly, timeout: cliTimeout) { outcome in
                 switch outcome {
                 case .restored(let text):
+                    client.networkResetFinished(persistDisabled: true, confirmedCleared: true)
+                    notifyPreferencesChanged()
                     if !cleanupOnly { Observability.record(.restoreComplete, source == .cli ? .cli : .panel) }
                     finish(.success(["message": text]))
-                case .failed(let text):
-                    Observability.record(.restoreFailed, source == .cli ? .cli : .panel)
-                    finish(.failure("failed", source == .ui ? "没有完全恢复：\(text)" : "网络没有完全恢复。"))
+                case .failed(let text, let executed):
+                    if executed {
+                        client.networkResetFinished(persistDisabled: true, confirmedCleared: false)
+                        notifyPreferencesChanged()
+                        Observability.record(.restoreFailed, source == .cli ? .cli : .panel)
+                        finish(.failure("failed", source == .ui ? "没有完全恢复：\(text)" : "网络没有完全恢复。"))
+                    } else {
+                        client.networkResetCancelled()
+                        Observability.record(.restoreCancelled, source == .cli ? .cli : .panel)
+                        finish(.failure("failed", source == .ui ? "未能启动恢复网络：\(text)" : text))
+                    }
+                case .executedUnknown(let text, let observedRootScript):
+                    client.finishNetworkResetAfterRefresh(persistDisabled: observedRootScript) {
+                        notifyPreferencesChanged()
+                        Observability.record(.restoreFailed, source == .cli ? .cli : .panel)
+                        finish(.failure("failed", text))
+                    }
+                case .stillRunning(let text):
+                    // Keep resettingNetwork == true until the root script actually exits (§161).
+                    finish(.failure("busy", text))
+                    NetworkReset.watchUntilRootScriptExits {
+                        client.finishNetworkResetAfterRefresh(persistDisabled: true) {
+                            notifyPreferencesChanged()
+                            Observability.record(.restoreFailed, source == .cli ? .cli : .panel)
+                        }
+                    }
                 case .cancelled:
+                    client.networkResetCancelled()
                     Observability.record(.restoreCancelled, source == .cli ? .cli : .panel)
                     finish(.failure("needs_human", "需要在系统对话框输入电脑密码。"))
                 }
@@ -256,19 +285,38 @@ enum ActionDispatcher {
             guard !client.resettingNetwork else { finish(.failure("busy", "正在恢复网络。")); return }
             Observability.record(.restoreStarted, .panel)
             client.prepareForForcedRestore()
-            HelperInstaller.forceRecover { result in
-                switch result {
-                case .success:
+            HelperInstaller.forceRecover { outcome in
+                switch outcome {
+                case .restored(let text):
                     Observability.record(.restoreComplete, .panel)
-                    client.forcedRestoreDone()
-                    finish(.success(["message": "网络已恢复直连"]))
-                case .failure(HelperInstaller.InstallError.cancelled):
+                    client.forcedRestoreDone(confirmedCleared: true)
+                    finish(.success(["message": text]))
+                case .cancelled:
                     Observability.record(.restoreCancelled, .panel)
                     client.forcedRestoreAbandoned()
                     finish(.failure("needs_human", "已取消：需要输入电脑密码才能强制恢复"))
-                case .failure(let error):
-                    client.forcedRestoreAbandoned()
-                    finish(.failure("failed", "强制恢复失败：\(error.localizedDescription)"))
+                case .failed(let text, let executed):
+                    if executed {
+                        Observability.record(.restoreFailed, .panel)
+                        client.forcedRestoreDone(confirmedCleared: false)
+                        finish(.failure("failed", "强制恢复未完成：\(text)"))
+                    } else {
+                        Observability.record(.restoreCancelled, .panel)
+                        client.forcedRestoreAbandoned()
+                        finish(.failure("failed", "未能启动强制恢复：\(text)"))
+                    }
+                case .executedUnknown(let text, _):
+                    client.finishNetworkResetAfterRefresh(persistDisabled: true) {
+                        Observability.record(.restoreFailed, .panel)
+                        finish(.failure("failed", text))
+                    }
+                case .stillRunning(let text):
+                    finish(.failure("busy", text))
+                    NetworkReset.watchUntilRootScriptExits {
+                        client.finishNetworkResetAfterRefresh(persistDisabled: true) {
+                            Observability.record(.restoreFailed, .panel)
+                        }
+                    }
                 }
             }
         case "geo.update":
@@ -430,7 +478,7 @@ enum ActionDispatcher {
         if config == stored { finish(.success(["on": on])); return }
         client.saveEgress(config, replacing: stored) { ok in
             if ok { notifyPreferencesChanged() }
-            finish(ok ? .success(["on": on]) : .failure("failed", "出口保护没有改成。"))
+            finish(ok ? .success(["on": on]) : .failure("failed", egressSaveFailureMessage()))
         }
     }
 

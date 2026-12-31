@@ -561,3 +561,66 @@ fn runner_real_floating_state_flush() {
     assert_eq!(result, Ok(()));
     assert!(!floating(&after), "the floating state survived the flush");
 }
+
+#[test]
+fn tunnel_blocking_policy_preserves_tunnels_gateway_lan_direct_and_kills_public_and_dns() {
+    let tunnel_policy = BlockingPolicy::for_tunnel(
+        "en0",
+        &["192.0.2.10".into()],
+        &["192.168.127.0/24".into()],
+        &["198.51.100.9".into()],
+    )
+    .unwrap();
+    let kept = concat_rows([
+        row(1, "lo0 tcp 127.0.0.1:50001 -> 127.0.0.1:59200 ESTABLISHED:ESTABLISHED"),
+        row(2, "utun4 tcp 198.18.200.2:50002 -> 203.0.113.88:443 ESTABLISHED:ESTABLISHED"),
+        row(3, "en0 udp 192.168.127.2:50003 -> 192.0.2.10:443 MULTIPLE:MULTIPLE"),
+        row(4, "en1 tcp 192.168.127.3:50004 -> 192.168.127.1:80 ESTABLISHED:ESTABLISHED"),
+        row(5, "en1 tcp 192.168.127.4:50005 -> 198.51.100.9:443 ESTABLISHED:ESTABLISHED"),
+    ]);
+    assert_eq!(
+        run_steps([states(&kept)], |run| clear_states(&tunnel_policy, run)),
+        Ok(())
+    );
+
+    // Distinct local IP on en0 so unique_selector permits exact per-pair kill
+    // (when multiple states share a local IP on en0, clear_states returns
+    // AmbiguousSelector and NetworkGuard falls back to flush_states).
+    let kept_other_if = concat_rows([
+        row(1, "lo0 tcp 127.0.0.1:50001 -> 127.0.0.1:59200 ESTABLISHED:ESTABLISHED"),
+        row(2, "utun4 tcp 198.18.200.2:50002 -> 203.0.113.88:443 ESTABLISHED:ESTABLISHED"),
+        row(4, "en1 tcp 192.168.127.3:50004 -> 192.168.127.1:80 ESTABLISHED:ESTABLISHED"),
+    ]);
+    let forbidden_https = row(6, "en0 tcp 192.168.127.2:50006 -> 203.0.113.55:443 ESTABLISHED:ESTABLISHED");
+    let forbidden_dns = row(7, "en0 udp 192.168.127.2:50007 -> 192.168.127.1:53 MULTIPLE:MULTIPLE");
+    let table_https = format!("{kept_other_if}{forbidden_https}");
+    assert_eq!(
+        run_steps(
+            [
+                states(&table_https),
+                states(&table_https),
+                kill("en0", "192.168.127.2", "203.0.113.55", 1),
+                states(&kept_other_if),
+            ],
+            |run| clear_states(&tunnel_policy, run),
+        ),
+        Ok(())
+    );
+    let table_dns = format!("{kept_other_if}{forbidden_dns}");
+    assert_eq!(
+        run_steps(
+            [
+                states(&table_dns),
+                states(&table_dns),
+                kill("en0", "192.168.127.2", "192.168.127.1", 1),
+                states(&kept_other_if),
+            ],
+            |run| clear_states(&tunnel_policy, run),
+        ),
+        Ok(())
+    );
+}
+
+fn concat_rows<const N: usize>(rows: [String; N]) -> String {
+    rows.concat()
+}

@@ -14,7 +14,7 @@
 use super::*;
 use crate::split_policy::SplitPolicy;
 use dns_forwarder::Observation;
-use std::sync::MutexGuard;
+use crate::lock_order::{LockRank, OrderedCondvar, OrderedMutex, OrderedMutexGuard};
 
 /// Longer than any single round of route changes; the client asks again.
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -54,14 +54,22 @@ impl Ledger {
     }
 }
 
-#[derive(Default)]
 pub(super) struct DirectGate {
-    ledger: Mutex<Ledger>,
-    round_over: Condvar,
+    ledger: OrderedMutex<Ledger>,
+    round_over: OrderedCondvar,
+}
+
+impl Default for DirectGate {
+    fn default() -> Self {
+        Self {
+            ledger: OrderedMutex::new(LockRank::DirectGateLedger, Ledger::default()),
+            round_over: OrderedCondvar::new(),
+        }
+    }
 }
 
 impl DirectGate {
-    pub(super) fn ledger(&self) -> MutexGuard<'_, Ledger> { self.ledger.lock().unwrap() }
+    pub(super) fn ledger(&self) -> OrderedMutexGuard<'_, Ledger> { self.ledger.lock().unwrap() }
 
     /// From a DNS worker, before it answers. `current`: the query still
     /// belongs to the rules, network and session in force. `converge` wakes
@@ -221,5 +229,81 @@ mod tests {
         open(&outdated, &[], &[]);
         assert!(!outdated.commit(answer("old.example", SITE, false), &|| false, || ()));
         assert!(!outdated.ledger().policy.allows(&SITE));
+    }
+
+    #[test]
+    fn revalidate_and_forget_advance_revision_monotonically_and_dedup_hits() {
+        let gate = DirectGate::default();
+        open(&gate, &[SITE], &[SITE]);
+        assert!(gate.commit(answer("direct.example", SITE, true), &|| true, || ()));
+        assert!(gate.commit(answer("other.example", SITE, true), &|| true, || ()));
+        assert!(gate.commit(answer("direct.example", SITE, true), &|| true, || ()));
+        assert_eq!(gate.ledger().hits, vec!["direct.example".to_string(), "other.example".to_string()]);
+
+        let r0 = gate.begin();
+        let rules = dns_forwarder::SplitRules::new::<&str>(&[]);
+        gate.revalidate(&rules);
+        let r1 = gate.begin();
+        gate.revalidate(&rules);
+        let r2 = gate.begin();
+        assert_eq!(r1, r0 + 1);
+        assert_eq!(r2, r1 + 1, "consecutive revalidate must increment revision (not *= 1)");
+
+        gate.forget();
+        let r3 = gate.begin();
+        gate.forget();
+        let r4 = gate.begin();
+        assert_eq!(r3, r2 + 1);
+        assert_eq!(r4, r3 + 1, "consecutive forget must increment revision (not *= 1)");
+        assert!(gate.ledger().hits.is_empty());
+    }
+
+    #[test]
+    fn commit_converges_on_new_observation_and_wakes_immediately_when_done_equals_ticket() {
+        let gate = Arc::new(DirectGate::default());
+        open(&gate, &[SITE], &[SITE]);
+        let asked = std::cell::Cell::new(false);
+        assert!(gate.commit(answer("direct.example", SITE, true), &|| true, || asked.set(true)));
+        assert!(asked.get(), "new policy observation must converge even when already settled");
+        assert_eq!(gate.begin(), 1, "revision must increment from 0 to 1 (kills += -> *=)");
+
+        // Settled & unchanged observation must NOT converge (kills && -> || on settled && !changed).
+        let asked2 = std::cell::Cell::new(false);
+        assert!(gate.commit(answer("direct.example", SITE, true), &|| true, || asked2.set(true)));
+        assert!(!asked2.get(), "unchanged settled observation must not wake engine");
+
+        // Waiting for unsettled address wakes promptly when done == ticket (kills < -> <=).
+        let gate2 = Arc::new(DirectGate::default());
+        open(&gate2, &[], &[]);
+        let eng = gate2.clone();
+        let started = Instant::now();
+        assert!(gate2.commit(answer("new.example", SITE, true), &|| true, move || {
+            let eng = eng.clone();
+            std::thread::spawn(move || {
+                eng.begin();
+                open(&eng, &[SITE], &[SITE]);
+            });
+        }));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "done == ticket must wake immediately instead of waiting PATIENCE"
+        );
+    }
+
+    #[test]
+    fn commit_strips_hosts_own_ipv4_from_direct_observations() {
+        let own_set = direct_routes::assigned_ipv4().expect("host interface list available");
+        let own_ip = *own_set
+            .iter()
+            .next()
+            .expect("test host has at least one assigned non-loopback IPv4");
+        let gate = DirectGate::default();
+        open(&gate, &[], &[]);
+        assert!(gate.commit(answer("self.example", own_ip, true), &|| true, || ()));
+        let (wanted, _) = gate.wanted();
+        assert!(
+            !wanted.contains(&own_ip.to_string()),
+            "DirectGate::commit must filter out the machine's own IPv4 {own_ip} from direct targets"
+        );
     }
 }

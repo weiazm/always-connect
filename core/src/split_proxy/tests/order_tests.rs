@@ -29,6 +29,17 @@ fn index(target: &ResolvedTarget) -> usize {
     }
 }
 
+/// `confirm_hop_succeeded` runs on the relay worker right after forwarding
+/// response bytes to the client socket (`relay.rs:1035`). Wait briefly for
+/// the worker thread to record `last_ok_at` (matters under TSan / slow CI).
+fn wait_using_tunnel(routing: &Routing, proxy: usize, msg: &str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !routing.using_tunnel(proxy) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(routing.using_tunnel(proxy), "{msg}");
+}
+
 #[test]
 fn the_chain_is_every_matching_proxy_in_order_with_backups_after_their_proxy() {
     let table = Table::parse(&[
@@ -229,7 +240,7 @@ fn ordered_direct_then_vpn_tunnel_then_next_proxy_e2e() {
     assert!(p0_hits.load(Ordering::SeqCst) >= 1, "proxy 0 direct must be tried first");
     assert!(p1_hits.load(Ordering::SeqCst) >= 1, "proxy 1 direct must be tried before proxy 1 tunnel");
     assert_eq!(p2_hits.load(Ordering::SeqCst), 0, "proxy 2 must not be touched while proxy 1 tunnel works");
-    assert!(r.routing.using_tunnel(1), "proxy 1 should report using_tunnel");
+    wait_using_tunnel(&r.routing, 1, "proxy 1 should report using_tunnel");
 
     // 2. Request 2 within cooldown: goes straight to proxy 1 tunnel (zero hits on p0/p1 local).
     let p0_before = p0_hits.load(Ordering::SeqCst);
@@ -245,7 +256,7 @@ fn ordered_direct_then_vpn_tunnel_then_next_proxy_e2e() {
     round_trip(&mut r.open("c.hop.example", 443), "");
     assert_eq!(p2_tunnel.asked.recv_timeout(Duration::from_secs(3)).unwrap(), "c.hop.example:443");
     assert!(p2_hits.load(Ordering::SeqCst) >= 1, "proxy 2 direct tried before proxy 2 tunnel");
-    assert!(r.routing.using_tunnel(2), "proxy 2 should report using_tunnel");
+    wait_using_tunnel(&r.routing, 2, "proxy 2 should report using_tunnel");
 }
 
 #[test]
@@ -339,7 +350,7 @@ fn doh_two_consecutive_timeouts_demote_direct_and_fail_over_to_tunnel() {
 
     round_trip(&mut r.open("a.doh.example", 443), "");
     assert_eq!(p0_tunnel.asked.recv_timeout(Duration::from_secs(3)).unwrap(), "a.doh.example:443");
-    assert!(r.routing.using_tunnel(0));
+    wait_using_tunnel(&r.routing, 0, "proxy 0 should report using_tunnel after DoH demotion");
 }
 
 #[test]
@@ -408,7 +419,7 @@ fn zero_rtt_direct_eof_replays_tls_client_hello_via_tunnel() {
     assert_eq!(got, tls_reply);
     assert_eq!(p0_tunnel.asked.recv_timeout(Duration::from_secs(3)).unwrap(), "a.ssdrop.example:443");
     assert_eq!(local_hits.load(Ordering::SeqCst), 1, "direct tried once then demoted");
-    assert!(r.routing.using_tunnel(0), "proxy 0 must switch to using_tunnel immediately");
+    wait_using_tunnel(&r.routing, 0, "proxy 0 must switch to using_tunnel immediately");
 
     // Connection 2 within cooldown: goes straight to tunnel without hitting broken direct again.
     let mut c2 = r.open("b.ssdrop.example", 443);

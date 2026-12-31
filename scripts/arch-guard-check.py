@@ -26,7 +26,7 @@ FFI_EXPORT = re.compile(
 SILGEN = re.compile(
     r'@_silgen_name\s*\(\s*"(\w+)"\s*\)\s*(?:(?:private|fileprivate|internal|public|package)\s+)?func\s+\w+\s*\('
 )
-TEST_CFG = r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]'
+TEST_CFG = r'#\s*\[\s*cfg\s*\(\s*(?:test|feature\s*=\s*"test-stubs")\s*\)\s*\]'
 TEST_MODULE = re.compile(TEST_CFG + r'(?:\s*#\s*\[[^\[\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{')
 APP_TIMER = re.compile(r'\bTimer\s*\.\s*publish\s*\(')
 HELPER_TIMER = re.compile(r'\b(?:DispatchSource\s*\.\s*makeTimerSource|Timer\s*\.\s*(?:scheduledTimer|publish))\b')
@@ -42,11 +42,11 @@ RESTRICTED = [
      "ask the background service through HelperClient.ask, which always ends (DESIGN §134.4)"),
     # NetworkGuard snapshot readers are strictly for read-only UI / status XPC /
     # diagnostics; decision code must use *_locked or atomic Guard ops (DESIGN §144).
-    ("core/src/", re.compile(r'\.\s*(?:is_holding|is_blocking_own|held|held_record|expected_rules|holder|direct_addresses|excludes_tunnel_dns|has_pending_login_deadline)_snapshot\s*\('),
+    ("core/src/", re.compile(r'\.\s*(?:is_holding|is_blocking_own|is_confirmed|held|held_record|expected_rules|holder|direct_addresses|excludes_tunnel_dns|has_pending_login_deadline)_snapshot\s*\('),
      {
          "core/src/dns_forwarder/candidate.rs": 1,
          "core/src/ffi/diagnostics.rs": 1,
-         "core/src/ffi/network.rs": 1,
+         "core/src/ffi/network.rs": 2,
          "core/src/network_events.rs": 1,
          "core/src/network_snapshot/system.rs": 2,
          "core/src/oc_engine.rs": 1,
@@ -57,14 +57,72 @@ RESTRICTED = [
     ("core/src/", re.compile(r'\blocal_network_held_snapshot\b'),
      {"core/src/oc_engine.rs": 1, "core/src/ffi/oc.rs": 1},
      "decision code must call local_network_held_locked, not local_network_held_snapshot (DESIGN §144)"),
-    ("Sources/Helper/", re.compile(r'\b(?:isHoldingSnapshot|isBlockingOwnSnapshot|heldSnapshot|holderSnapshot|directAddressesSnapshot|localNetworkHeldSnapshot)\b'),
+    ("Sources/Helper/", re.compile(r'\b(?:isHoldingSnapshot|isBlockingOwnSnapshot|isConfirmedSnapshot|heldSnapshot|holderSnapshot|directAddressesSnapshot|localNetworkHeldSnapshot)\b'),
      {
          "Sources/Helper/CLIOrchestrator.swift": 1,
-         "Sources/Helper/HelperDaemon+ReadSnapshot.swift": 2,
-         "Sources/Helper/NetworkGuard.swift": 1,
+         "Sources/Helper/HelperDaemon+ReadSnapshot.swift": 3,
+         "Sources/Helper/NetworkGuard.swift": 2,
      },
      "Helper decision code must not read NetworkGuard snapshots; use *Locked or an atomic Guard operation (DESIGN §144)"),
+    # Test-only stand-in tool root (DESIGN §145.2) must never appear in production
+    # App, Helper, CLI control code, or read ALWAYSCONNECT_TEST_ROOT from child_io.
+    ("Sources/App/", re.compile(r'\b(?:ac_test_set_tool_root|set_test_tool_root|ALWAYSCONNECT_TEST_ROOT|ALWAYSCONNECT_FAKE_ROUTES)\b|test-stubs'),
+     {},
+     "production App must not call or enable test tool stubs (DESIGN §145.2)"),
+    ("Sources/Helper/", re.compile(r'\b(?:ac_test_set_tool_root|set_test_tool_root|ALWAYSCONNECT_FAKE_ROUTES)\b|test-stubs'),
+     {},
+     "production Helper must not call or enable test-stubs tool overrides (DESIGN §145.2)"),
+    ("core/src/control/", re.compile(r'\b(?:ac_test_set_tool_root|set_test_tool_root|ALWAYSCONNECT_TEST_ROOT|ALWAYSCONNECT_FAKE_ROUTES)\b|test-stubs'),
+     {},
+     "CLI control code must not call or enable test tool stubs (DESIGN §145.2)"),
+    ("core/src/bin/", re.compile(r'\b(?:ac_test_set_tool_root|set_test_tool_root|ALWAYSCONNECT_TEST_ROOT|ALWAYSCONNECT_FAKE_ROUTES)\b|test-stubs'),
+     {},
+     "CLI binaries must not call or enable test tool stubs (DESIGN §145.2)"),
+    ("core/src/child_io.rs", re.compile(r'\bALWAYSCONNECT_TEST_ROOT\b'),
+     {},
+     "child_io must not read ALWAYSCONNECT_TEST_ROOT from env; use explicit test-stubs opt-in (DESIGN §145.2)"),
+    ("Sources/App/", re.compile(r'\bProcessInfo\s*\.\s*processInfo\s*\.\s*environment\b'),
+     {},
+     "production App code must not read ProcessInfo.processInfo.environment directly; use TestEnvOverrides (DESIGN §150)"),
 ]
+# Every ALWAYSCONNECT_* literal in non-test Sources/App/, Sources/Shared/, and
+# core/src/ must be registered here with its exact purpose so new test env vars
+# cannot silently activate in production binaries (DESIGN §149).
+ALWAYSCONNECT_ENV_LITERAL = re.compile(r'"(ALWAYSCONNECT_[A-Z0-9_]+)"')
+REGISTERED_APP_CORE_ENV_VARS = {
+    ("Sources/App/GeoUpdater.swift", "ALWAYSCONNECT_GEO_FEED"):
+        "site-list feed override, gated by TestEnvOverrides (root marker or -D ALWAYSCONNECT_TEST_ENV)",
+    ("Sources/App/HelperInstaller.swift", "ALWAYSCONNECT_SERVICE_UPDATE"):
+        "key read from root-owned launchd plist EnvironmentVariables, not process env",
+    ("Sources/App/ListRules.swift", "ALWAYSCONNECT_GEO_DIR"):
+        "site-list download dir override, gated by TestEnvOverrides",
+    ("Sources/App/ListRules.swift", "ALWAYSCONNECT_GEODATA"):
+        "bundled geodata dir override, gated by TestEnvOverrides",
+    ("Sources/App/UpdateChecker.swift", "ALWAYSCONNECT_UPDATE_URL"):
+        "release feed override, gated by TestEnvOverrides",
+    ("Sources/Shared/TestEnvOverrides.swift", "ALWAYSCONNECT_RELEASES_API"):
+        "explicitly passed to bundled install.sh from validated feedURL",
+    ("Sources/Shared/TestEnvOverrides.swift", "ALWAYSCONNECT_RELEASE_SIGNER"):
+        "passed to install.sh only under -D ALWAYSCONNECT_TEST_ENV",
+    ("Sources/Shared/TestEnvOverrides.swift", "ALWAYSCONNECT_DOWNLOAD_PREFIX"):
+        "passed to install.sh only under -D ALWAYSCONNECT_TEST_ENV",
+    ("Sources/Shared/TestEnvOverrides.swift", "ALWAYSCONNECT_INSTALL_NO_OPEN"):
+        "passed to install.sh only under -D ALWAYSCONNECT_TEST_ENV",
+    ("core/src/oc_engine/lifecycle/process.rs", "ALWAYSCONNECT_MANUAL_DISCONNECT"):
+        "cleared from child vpnc-script environment before spawning openconnect",
+    ("core/src/oc_engine/lifecycle/process.rs", "ALWAYSCONNECT_MANUAL_FLAG_PATH"):
+        "passed to child vpnc-script environment",
+    ("core/src/oc_engine/lifecycle/process.rs", "ALWAYSCONNECT_GATEWAY_IP"):
+        "passed to child vpnc-script environment",
+    ("core/src/oc_engine/lifecycle/process.rs", "ALWAYSCONNECT_DNS_FIRST"):
+        "passed to child vpnc-script environment",
+    ("core/src/oc_engine/lifecycle/process.rs", "ALWAYSCONNECT_NO_ROUTES"):
+        "passed to child vpnc-script environment in non-root harness mode",
+    ("core/src/relay_log.rs", "ALWAYSCONNECT_RELAY_LOG"):
+        "relay log redirect, compiled only under #[cfg(any(test, feature = \"test-stubs\"))]",
+    ("core/src/split_proxy/managed/process.rs", "ALWAYSCONNECT_TEST_PROXY_ENGINE"):
+        "proxy engine override, compiled only under #[cfg(any(test, feature = \"test-stubs\"))]",
+}
 CODE_LITERAL = re.compile(
     r'//[^\n]*|/\*|\b[bc]?r(?P<rust_hash>\#*)".*?"(?P=rust_hash)'
     r'|(?P<swift_hash>\#+)(?:""".*?"""|"[^\n]*?")(?P=swift_hash)'
@@ -86,13 +144,14 @@ def blank(text):
     return re.sub(r'[^\n]', ' ', text)
 
 
-def code_only(text):
+def code_only(text, *, keep_strings=False):
     """Keep offsets and identifier literals such as the FFI ABI and symbol names."""
     parts = []
     offset = 0
     while match := CODE_LITERAL.search(text, offset):
         start, end = match.span()
         parts.append(text[offset:start])
+        is_comment = match[0].startswith("//") or match[0] == "/*"
         if match[0] == "/*":
             depth = 1
             for marker in BLOCK_MARKER.finditer(text, end):
@@ -101,7 +160,12 @@ def code_only(text):
                     break
             end = marker.end() if depth == 0 else len(text)
         literal = text[start:end]
-        parts.append(literal if IDENTIFIER_STRING.fullmatch(literal) else blank(literal))
+        if is_comment:
+            parts.append(blank(literal))
+        elif keep_strings or IDENTIFIER_STRING.fullmatch(literal):
+            parts.append(literal)
+        else:
+            parts.append(blank(literal))
         offset = end
     parts.append(text[offset:])
     return "".join(parts)
@@ -162,6 +226,15 @@ def check_sources(sources, harnesses, previous):
             if path.startswith(prefix):
                 for found in list(pattern.finditer(code))[allowed.get(path, 0):]:
                     errors.append(f"{path}:{code.count(chr(10), 0, found.start()) + 1}: {reason}")
+        if path.startswith(("Sources/App/", "Sources/Shared/", "core/src/")):
+            for env_match in ALWAYSCONNECT_ENV_LITERAL.finditer(code):
+                var_name = env_match.group(1)
+                if (path, var_name) not in REGISTERED_APP_CORE_ENV_VARS:
+                    line = code.count("\n", 0, env_match.start()) + 1
+                    errors.append(
+                        f"{path}:{line}: unregistered ALWAYSCONNECT_* env var {var_name}; "
+                        "register purpose in scripts/arch-guard-check.py and ensure production isolation (DESIGN §149)"
+                    )
         if path.endswith(".rs"):
             continue
 
@@ -347,11 +420,128 @@ def read_baseline(root, ref):
         }
 
 
+def check_production_build_configs(root):
+    """Production build definitions must never enable test-stubs or ALWAYSCONNECT_TEST_ENV."""
+    errors = []
+    for rel in ("project.yml", "scripts/build-local.sh", "scripts/package-release.sh"):
+        path = root / rel
+        if not path.is_file():
+            continue
+        for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                continue
+            if re.search(r'--features\b[^\n]*\btest-stubs\b', line):
+                errors.append(f"{rel}:{idx}: production build must not enable test-stubs feature (DESIGN §145.2)")
+            if re.search(r'(?:-D\s*ALWAYSCONNECT_TEST_ENV\b|\bALWAYSCONNECT_TEST_ENV\b)', line):
+                errors.append(f"{rel}:{idx}: production build must not enable ALWAYSCONNECT_TEST_ENV (DESIGN §150)")
+    return errors
+
+
+def check_checkup_ids(sources):
+    """Every Rust Item and Swift LeakCheckItem id must be registered in diagnostics::checkup_id."""
+    diag_source = sources.get("core/src/diagnostics.rs")
+    if diag_source is None:
+        return []
+    errors = []
+    diag_code = code_only(diag_source, keep_strings=True)
+    block = re.search(r'const\s+IDS\s*:\s*&\s*\[\s*&\s*str\s*\]\s*=\s*&\[(.*?)\]\s*;', diag_code, re.S)
+    if not block:
+        return ["core/src/diagnostics.rs: missing checkup_id IDS whitelist"]
+    listed = re.findall(r'"([^"]+)"', block.group(1))
+    seen = set()
+    for cid in listed:
+        if cid in seen:
+            errors.append(f"core/src/diagnostics.rs: duplicate checkup_id {cid!r}")
+        seen.add(cid)
+
+    def strip_rs_tests(code):
+        offset = 0
+        while module := TEST_MODULE.search(code, offset):
+            depth = 1
+            for brace in re.finditer(r'[{}]', code[module.end():]):
+                depth += 1 if brace[0] == "{" else -1
+                if depth == 0:
+                    break
+            offset = module.end() + brace.end() if depth == 0 else len(code)
+            code = code[:module.start()] + blank(code[module.start():offset]) + code[offset:]
+        return code
+
+    rust_ctor = re.compile(r'\bItem\s*::\s*(?:new|observed)\s*\(\s*([^,\n)]+)')
+    probe_row = re.compile(r'\brow\s*\(\s*"([^"]+)"')
+    probe_verdict = re.compile(r'\bverdict\s*\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*"([^"]+)"')
+    swift_ctor = re.compile(r'\bLeakCheckItem\s*\(')
+
+    for path, source in sources.items():
+        code = code_only(source, keep_strings=True)
+        if path.endswith(".rs"):
+            code = strip_rs_tests(code)
+            for match in rust_ctor.finditer(code):
+                arg = match.group(1).strip()
+                line = code.count("\n", 0, match.start()) + 1
+                lit = re.fullmatch(r'"([^"]+)"', arg)
+                if lit:
+                    cid = lit.group(1)
+                    if cid not in seen:
+                        errors.append(
+                            f"{path}:{line}: checkup item id {cid!r} is not registered in "
+                            "core/src/diagnostics.rs checkup_id IDS"
+                        )
+                elif not (path == "core/src/leak_probe.rs" and arg == "id"):
+                    errors.append(
+                        f"{path}:{line}: Item::new/observed must pass a literal checkup id registered "
+                        f"in core/src/diagnostics.rs (got {arg!r})"
+                    )
+            if path == "core/src/leak_probe.rs":
+                for pattern in (probe_row, probe_verdict):
+                    for match in pattern.finditer(code):
+                        cid = match.group(1)
+                        if cid not in seen:
+                            line = code.count("\n", 0, match.start()) + 1
+                            errors.append(
+                                f"{path}:{line}: checkup item id {cid!r} is not registered in "
+                                "core/src/diagnostics.rs checkup_id IDS"
+                            )
+        elif path.endswith(".swift"):
+            for match in swift_ctor.finditer(code):
+                depth = 1
+                end = match.end()
+                for ch_idx in range(match.end(), len(code)):
+                    ch = code[ch_idx]
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            end = ch_idx
+                            break
+                args = code[match.end():end]
+                line = code.count("\n", 0, match.start()) + 1
+                id_match = re.search(r'\bid\s*:\s*"([^"]+)"', args)
+                if not id_match:
+                    errors.append(
+                        f"{path}:{line}: LeakCheckItem(...) must pass a literal id registered in "
+                        "core/src/diagnostics.rs checkup_id IDS"
+                    )
+                elif id_match.group(1) not in seen:
+                    errors.append(
+                        f"{path}:{line}: checkup item id {id_match.group(1)!r} is not registered in "
+                        "core/src/diagnostics.rs checkup_id IDS"
+                    )
+    return errors
+
+
 def check(root, previous=None):
     sources = read_sources(root)
     harnesses = [path.read_text(encoding="utf-8") for path in sorted((root / "core/scripts").rglob("*.swift"))]
     local = (root / "scripts/local-checks.sh").read_text(encoding="utf-8")
-    return check_sources(sources, harnesses, previous) + check_test_wiring(root, local) + list(check_tmp_files(root))
+    return (
+        check_sources(sources, harnesses, previous)
+        + check_checkup_ids(sources)
+        + check_test_wiring(root, local)
+        + list(check_tmp_files(root))
+        + check_production_build_configs(root)
+    )
 
 
 def main():

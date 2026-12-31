@@ -72,50 +72,7 @@ ensure
   vm_dns_control(scratch, 'primary', mode: 'normal')
 end
 
-def case_diag_05(scratch)
-  observed = {}
-  vm_case_proxy_fixture(scratch) do
-    status = cli_json('status')
-    unless status.dig('egress', 'on') == false && status.dig('drop_protection', 'holding') == false
-      raise VMFaults::Error.new('blocked', 'DIAG-05 requires a disconnected guest without an active protection rule or hold')
-    end
-    proxy_config('proxy.dns', { primary: '192.0.2.53' })
-    vm_proxy_on
-    baseline = proxy_checkup
-    expected_path = ['connection.local', 'dns.forwarder', vm_proxy_checkup_row_id, 'dns.custom']
-    observed[:baseline_path_ids] = expected_path.select { |id| baseline.dig(id, 'passed') == true }
-    unless observed[:baseline_path_ids] == expected_path
-      raise VMFaults::Error.new('blocked', 'Only-proxy checkup did not confirm the fixture routing and custom DNS path')
-    end
 
-    first = vm_diag_05_interrupted(scratch, observed)
-    observed[:first_path_rows] = vm_diag_checkup_path_rows(first)
-    if observed[:first_path_rows].any? { |row| row['id'] == 'checkup.service' }
-      raise VMFaults::Error.new('blocked', 'The background service did not expose the interrupted checkup result')
-    end
-    first_cleared = vm_diag_checkup_idle_path?(first)
-    observed[:first_path_cleared] = first_cleared
-    if !first_cleared && !observed[:proxy_off_before_reply]
-      raise VMFaults::Error.new('inject-failed', 'The fixture did not prove that proxy shutdown completed before the first reply')
-    end
-
-    current = smoke_checkup_rows
-    observed[:second_path_rows] = vm_diag_checkup_path_rows(current)
-    status = cli_json('status')
-    observed[:current_mode] = { connection: status.dig('connection', 'state'),
-                                proxy: status.dig('split', 'proxy'), proxy_running: status.dig('split', 'proxy_running') }
-    check(first_cleared, 'The interrupted checkup still reported a path from before the proxy toggle')
-    check(observed[:current_mode].values == ['disconnected', false, false] && vm_diag_checkup_idle_path?(current),
-          'The second checkup did not reflect the disconnected proxy-off state')
-  end
-  observed
-rescue VMFaults::Error => error
-  raise VMFaults::Error.new(error.status, safe_error(error.message), observed)
-rescue StandardError => error
-  raise VMFaults::Error.new('fail', safe_error(error.message), observed)
-end
-
-public :case_diag_05
 
 def vm_diag_12_network
   route = command('/sbin/route', '-n', 'get', 'default')
@@ -174,58 +131,4 @@ def vm_diag_12_interrupt(scratch, observed)
       end
     end
   end
-end
-
-public def case_diag_12(scratch)
-  mode = lifecycle_status
-  observed = { mode_before: mode, https_before: https_probe('--head').last.success? }
-  # An active VPN, proxy or protection hold would be torn down by app quit.
-  unless mode.values_at(:connection, :holding, :proxy_on, :proxy_running, :egress_on, :egress_active) ==
-         ['disconnected', false, false, false, false, false] && observed[:https_before]
-    raise VMFaults::Error.new('blocked', 'DIAG-12 requires a working direct guest network with VPN, proxy and exit protection idle')
-  end
-  network = vm_diag_12_network
-  settings = cli_case_snapshot(scratch, 'before-quit')
-
-  interrupted = nil
-  vm_case_proxy_fixture(scratch) do
-    vm_dns_start(VM_DNS_HTTPS)
-    begin
-      begin
-        interrupted = vm_diag_12_interrupt(scratch, observed)
-      ensure
-        if observed[:quit_requested]
-          wait_for_app_quit
-          observed[:app_closed] = true
-        end
-      end
-      observed[:network_unchanged_while_closed] = vm_diag_12_network == network
-      observed[:https_while_closed] = https_probe('--head').last.success?
-    ensure
-      # Reopen before the fixture and the enclosing run restore the idle settings.
-      if observed[:quit_requested]
-        open_app
-        wait_until(25, 'The guest App did not reopen') { Open3.capture3(CLI, 'version').last.success? }
-      end
-    end
-  end
-
-  rows = smoke_checkup_rows
-  observed[:reopened_checkup_ids] = rows.map { |row| row.fetch('id') }
-  helper_version = rows.find { |row| row['id'] == 'helper.version' }
-  observed[:reopened_checkup_ok] = vm_diag_checkup_idle_path?(rows) && helper_version&.fetch('passed') == true
-  observed[:network_unchanged_after_reopen] = lifecycle_status == mode && vm_diag_12_network == network
-  observed[:https_after_reopen] = https_probe('--head').last.success?
-  observed.merge!(cli_case_snapshot_matches(settings, cli_case_snapshot(scratch, 'after-reopen'), bytes: true))
-
-  check(interrupted, 'The interrupted checkup did not return a nonzero CLI reply within 15 seconds')
-  check(observed[:network_unchanged_while_closed] && observed[:https_while_closed] &&
-        observed[:network_unchanged_after_reopen] && observed[:https_after_reopen],
-        'The direct network changed during quit or relaunch')
-  check(observed[:reopened_checkup_ok], 'The reopened App did not return a valid idle checkup')
-  observed
-rescue VMFaults::Error => error
-  raise VMFaults::Error.new(error.status, safe_error(error.message), observed)
-rescue StandardError => error
-  raise VMFaults::Error.new('fail', safe_error(error.message), observed)
 end

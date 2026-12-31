@@ -973,4 +973,108 @@ mod security_review_tests {
         assert!(valid(&r));
         assert_eq!(validation(&r)["weak"], false);
     }
+
+    #[test]
+    fn round3_on_demand_domain_transition_dns_and_probe_plan_mutants_killed() {
+        // 1. domain_match wildcard & exact boundaries (kills 53:67, 53:77, 55:23).
+        assert!(domain_match("*.example.com", "a.example.com"));
+        assert!(!domain_match("*.example.com", ".example.com"));
+        assert!(!domain_match("*.example.com", "example.com"));
+        assert!(!domain_match("*.", "a."));
+        assert!(!domain_match("", ""));
+        assert!(domain_match("Example.COM.", "example.com"));
+
+        // 2. validation weak flag when action != disconnect vs invalid https probe (kills 97:42, 100:15).
+        let connect_r: Rule = serde_json::from_value(serde_json::json!({
+            "id": "c1", "action": "connect", "network": "wifi"
+        })).unwrap();
+        assert_eq!(validation(&connect_r)["weak"], false);
+        assert_eq!(validation(&connect_r)["valid"], true);
+        let bad_url_disc: Rule = serde_json::from_value(serde_json::json!({
+            "id": "d1", "action": "disconnect",
+            "probe": {"kind": "url", "target": "https://bad host/"}
+        })).unwrap();
+        assert_eq!(validation(&bad_url_disc)["valid"], false);
+        assert_eq!(validation(&bad_url_disc)["weak"], true);
+
+        // 3. transition: repeated disconnect keeps resume=true once active, connect resumes when paused or auto_connect (kills 206:26, 214:53,66).
+        let e1 = transition(Transition {
+            state: Runtime { resume: true, ..Default::default() },
+            event: "decision".into(),
+            action: "disconnect".into(),
+            rule_id: Some("r1".into()),
+            active: false,
+            auto_connect: false,
+        });
+        assert!(e1.state.resume, "disconnect while already inactive must preserve resume=true (|= not &=)");
+        assert_eq!(e1.effect, "disconnect");
+        // Connect while NOT paused: needs rule_id.is_some() && !active && auto_connect.
+        let e_already_active = transition(Transition {
+            state: Runtime::default(),
+            event: "decision".into(),
+            action: "connect".into(),
+            rule_id: Some("r2".into()),
+            active: true,
+            auto_connect: true,
+        });
+        assert_eq!(e_already_active.effect, "none", "already active must not emit connect");
+        let e_no_auto = transition(Transition {
+            state: Runtime::default(),
+            event: "decision".into(),
+            action: "connect".into(),
+            rule_id: Some("r2".into()),
+            active: false,
+            auto_connect: false,
+        });
+        assert_eq!(e_no_auto.effect, "none", "auto_connect=false must not emit connect when not paused");
+        let e_auto = transition(Transition {
+            state: Runtime::default(),
+            event: "decision".into(),
+            action: "connect".into(),
+            rule_id: Some("r2".into()),
+            active: false,
+            auto_connect: true,
+        });
+        assert_eq!(e_auto.effect, "connect");
+
+        // 4. dns_query length & label boundaries (kills 240:24,38, 246:13,24, 247:13,66).
+        assert!(dns_query("").is_none());
+        let label_63 = "a".repeat(63);
+        assert!(dns_query(&label_63).is_some(), "63-byte label must be valid");
+        assert!(dns_query(&"a".repeat(64)).is_none(), "64-byte label must be rejected");
+        let host_253 = format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61));
+        assert_eq!(host_253.len(), 253);
+        assert!(dns_query(&host_253).is_some(), "253-byte host must be valid");
+        assert!(dns_query(&format!("{host_253}e")).is_none(), "254-byte host must be rejected");
+        assert!(dns_query("my-host.example").is_some(), "hyphen must be allowed in labels");
+        assert!(dns_query("a..b").is_none(), "empty label must be rejected");
+        assert!(dns_query("bad_char.example").is_none(), "underscore must be rejected");
+
+        // 5. probe_plan port == 0 & '?' path prefix (kills 282:30, 284:43).
+        assert!(probe_plan(&Probe { kind: "url".into(), target: "https://a.example:0/".into() }, 1).is_none());
+        let qplan = probe_plan(&Probe { kind: "url".into(), target: "https://a.example?k=1".into() }, 7).unwrap();
+        let req_str = String::from_utf8(qplan.request).unwrap();
+        assert!(req_str.starts_with("GET /?k=1 HTTP/1.1\r\n"), "got: {req_str}");
+
+        // 6. dns_name compression pointer bounds & reserved bits (kills 323:29,43, 329:50,56).
+        // Build a valid backward compression pointer at offset > 256 so high bits of 14-bit offset matter!
+        let mut pkt = vec![0u8; 300];
+        // Place "a.b" at offset 260 (0x0104).
+        pkt[260] = 1;
+        pkt[261] = b'a';
+        pkt[262] = 1;
+        pkt[263] = b'b';
+        pkt[264] = 0;
+        // Pointer at offset 270 pointing back to 0x0104 (high byte 0xC1, low byte 0x04).
+        pkt[270] = 0xC1;
+        pkt[271] = 0x04;
+        assert_eq!(dns_name(&pkt, 270), Some(("a.b".into(), 272)));
+        // Self/forward pointer rejected.
+        pkt[280] = 0xC1;
+        pkt[281] = 0x18; // 0x0118 = 280 == at
+        assert_eq!(dns_name(&pkt, 280), None);
+        // Reserved label bits (0x40 / 0x80) rejected.
+        assert_eq!(dns_name(&[0x40, b'a', 0], 0), None);
+        assert_eq!(dns_name(&[0x80, b'a', 0], 0), None);
+    }
 }

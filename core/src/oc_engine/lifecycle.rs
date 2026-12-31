@@ -20,7 +20,7 @@ impl Core {
         PathBuf::from(&self.config.support_dir)
     }
 
-    fn manual_flag_path(&self) -> PathBuf {
+    pub(super) fn manual_flag_path(&self) -> PathBuf {
         self.support().join("manual-disconnect")
     }
 
@@ -89,22 +89,24 @@ impl Shared {
             live.stop_signaled = true;
             (live.pid, live.generation, Arc::clone(&live.alive), live.has_tunnel)
         };
-        let (pid, _generation, alive, has_tunnel) = target;
+        let (pid, generation, alive, has_tunnel) = target;
         unsafe { libc::kill(pid, if keep_session { libc::SIGHUP } else { libc::SIGTERM }) };
         let grace = if has_tunnel { 3.0 } else { 1.0 };
-        let _ = std::thread::Builder::new()
-            .name("ac-stop-kill".into())
-            .stack_size(32 * 1024)
-            .spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs_f64(grace);
-                while Instant::now() < deadline {
-                    if !alive.load(Ordering::SeqCst) { return; }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                if alive.load(Ordering::SeqCst) {
-                    Engine::kill_child_group(pid);
-                }
-            });
+        let started = crate::threads::start("ac-stop-kill", 32 * 1024, move || {
+            let deadline = Instant::now() + Duration::from_secs_f64(grace);
+            while Instant::now() < deadline {
+                if !alive.load(Ordering::SeqCst) { return; }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if alive.load(Ordering::SeqCst) {
+                Engine::kill_child_group(pid);
+            }
+        });
+        if started.is_err() {
+            if let Some(live) = self.child_pid.lock().unwrap().as_mut().filter(|l| l.generation == generation) {
+                live.kill_unarmed = true;
+            }
+        }
     }
 
     pub(super) fn publish(&self, c: &Core) {
@@ -149,25 +151,40 @@ impl Shared {
     pub(super) fn timer(self: &Arc<Self>, c: &mut Core, timer: Timer, after: f64) {
         let token = self.timer_seq.fetch_add(1, Ordering::SeqCst) + 1;
         c.tokens[timer as usize] = token;
-        self.after(after, Event::Fire { timer, token });
+        self.timers.schedule(
+            self,
+            timer::TimerKey::Named(timer),
+            after,
+            Event::Fire { timer, token },
+        );
     }
 
-    pub(super) fn cancel(c: &mut Core, timer: Timer) {
+    pub(super) fn cancel(&self, c: &mut Core, timer: Timer) {
         c.tokens[timer as usize] = 0;
+        self.timers.cancel(timer::TimerKey::Named(timer), &self.inbox);
     }
 
     pub(super) fn after(self: &Arc<Self>, secs: f64, event: Event) {
-        let engine = Arc::downgrade(self);
-        let _ = std::thread::Builder::new().name("ac-engine-timer".into()).stack_size(32 * 1024).spawn(move || {
-            std::thread::sleep(Duration::from_secs_f64(secs.max(0.0)));
-            if let Some(engine) = engine.upgrade() { engine.send(event); }
-        });
+        let key = match &event {
+            Event::OfflineDeadline(_) => timer::TimerKey::OfflineDeadline,
+            Event::NetWatch { .. } => timer::TimerKey::NetWatch,
+            Event::StopKill { pid, generation } => timer::TimerKey::StopKill {
+                pid: *pid,
+                generation: *generation,
+            },
+            _ => self.timers.next_once_key(),
+        };
+        self.timers.schedule(self, key, secs, event);
     }
 
     pub(super) fn run(self: Arc<Self>) {
         let mut last_notice = None;
         loop {
-            let (event, waited) = self.inbox.recv();
+            self.timers.deliver_due_fallback(&self.inbox);
+            let deadline = self.timers.fallback_next_due();
+            let Some((event, waited)) = self.inbox.recv_until(deadline) else {
+                continue;
+            };
             // The thread has fallen behind: said once a minute, so that the
             // next such incident can be read from the log (§134.3).
             if waited > Duration::from_secs(2) && last_notice.is_none_or(|at: Instant| at.elapsed() > Duration::from_secs(60)) {
@@ -189,12 +206,13 @@ impl Shared {
             self.publish(&c);
             self.settle_gate(&c);
             if c.released && c.finished && !c.child_alive() {
+                self.timers.shutdown();
                 return;
             }
         }
     }
 
-    fn handle(self: &Arc<Self>, c: &mut Core, event: Event) {
+    pub(super) fn handle(self: &Arc<Self>, c: &mut Core, event: Event) {
         match event {
             Event::Start => {
                 // A stop asked for meanwhile has gone ahead of it.
@@ -203,8 +221,12 @@ impl Shared {
                 self.begin(c);
             }
             Event::Availability(available) => self.network_event(c, None, available),
-            Event::OfflineDeadline(token) => {
-                self.network_event(c, Some(token), (self.hooks.network_available)());
+            Event::OfflineDeadline(token) => self.network_event(c, Some(token), (self.hooks.network_available)()),
+            Event::OfflineRecheck(epoch) => {
+                if epoch == c.offline_recheck_epoch && c.network.paused && !c.stop_requested && !c.finished {
+                    if (self.hooks.network_available)() { self.network_event(c, None, true); }
+                    else { self.schedule_offline_recheck(c, false); }
+                }
             }
             Event::Stop { keep_session, notify } => self.stop(c, keep_session, notify),
             Event::Output { generation, stdout, bytes, read_at_ms, read_at_awake_ms } => {
@@ -234,13 +256,20 @@ impl Shared {
             }
             Event::Woke => {
                 self.egress_invalidate();
+                if let Some(proxy) = &c.proxy { proxy.reset_dead_upstreams(); }
                 self.recheck_deadlines(c, true);
+                if c.network.paused && !c.stop_requested && !c.finished && (self.hooks.network_available)() {
+                    self.network_event(c, None, true);
+                }
             }
             Event::NetworkChanged => {
                 c.route_audit_pending = true;
                 self.egress_invalidate();
                 if let Some(proxy) = &c.proxy { proxy.reset_dead_upstreams(); }
                 self.recheck_deadlines(c, false);
+                if c.network.paused && !c.stop_requested && !c.finished && (self.hooks.network_available)() {
+                    self.network_event(c, None, true);
+                }
                 if c.watching && !c.stop_requested { self.refresh_network(c); self.question_network(c); }
             }
             Event::Datagram(flow) => {
@@ -343,6 +372,7 @@ impl Shared {
                     c.respawn_epoch += 1;
                     c.respawn_waiting = false;
                     c.respawn_deadline_ms = None;
+                    self.timers.cancel(timer::TimerKey::Respawn, &self.inbox);
                     self.report(c, "retry requested by the user");
                     self.spawn_next(c);
                 }
@@ -406,18 +436,38 @@ impl Shared {
                     self.suspend_offline(c);
                 }
                 crate::offline::Action::Resume => {
+                    self.cancel_offline_recheck(c);
                     if !c.stop_requested && !c.finished {
                         // Reaped is not yet retired: buffered output/Exited may
                         // still be queued for this cancelled generation.
-                        if c.child.is_some() {
-                            c.resume_after_exit = true;
-                        } else {
-                            self.spawn_next(c);
-                        }
+                        if c.child.is_some() { c.resume_after_exit = true; } else { self.spawn_next(c); }
                     }
                 }
             }
         }
+    }
+
+    fn cancel_offline_recheck(&self, c: &mut Core) {
+        c.offline_recheck_epoch = c.offline_recheck_epoch.wrapping_add(1);
+        c.offline_recheck_step = 0;
+        self.timers.cancel(timer::TimerKey::OfflineRecheck, &self.inbox);
+    }
+
+    fn schedule_offline_recheck(self: &Arc<Self>, c: &mut Core, immediate: bool) {
+        const DELAYS: [f64; 4] = [1.5, 3.0, 6.0, 10.0];
+        c.offline_recheck_epoch = c.offline_recheck_epoch.wrapping_add(1);
+        if !c.network.paused || c.stop_requested || c.finished {
+            c.offline_recheck_step = 0;
+            self.timers.cancel(timer::TimerKey::OfflineRecheck, &self.inbox);
+            return;
+        }
+        let delay = if immediate { 0.05 } else {
+            let d = DELAYS[(c.offline_recheck_step as usize).min(DELAYS.len() - 1)];
+            c.offline_recheck_step = c.offline_recheck_step.saturating_add(1);
+            d
+        };
+        let epoch = c.offline_recheck_epoch;
+        self.timers.schedule(self, timer::TimerKey::OfflineRecheck, delay, Event::OfflineRecheck(epoch));
     }
 
     /// Pause for a lost physical network: a login still in progress is
@@ -428,6 +478,7 @@ impl Shared {
         c.respawn_epoch = c.respawn_epoch.wrapping_add(1);
         c.respawn_waiting = false;
         c.respawn_deadline_ms = None;
+        self.timers.cancel(timer::TimerKey::Respawn, &self.inbox);
         c.cstp_dns.retire_listener();
         self.retire_datagram(c);
         // Preserve the guard and its owner. A normal (non-manual)
@@ -443,10 +494,10 @@ impl Shared {
             }
         }
         c.driver.on_drop(false);
-        Self::cancel(c, Timer::ApprovalTimeout);
-        Self::cancel(c, Timer::ApprovalProbe);
-        Self::cancel(c, Timer::ApprovalUnanswered);
-        Self::cancel(c, Timer::ConnectHook);
+        self.cancel(c, Timer::ApprovalTimeout);
+        self.cancel(c, Timer::ApprovalProbe);
+        self.cancel(c, Timer::ApprovalUnanswered);
+        self.cancel(c, Timer::ConnectHook);
         c.approval_probe_deadline_ms = None;
         c.approval_unanswered_armed = false;
         c.credential_sent_awake_ms = None;
@@ -459,6 +510,10 @@ impl Shared {
             self.after(Self::stop_kill_grace(c), Event::StopKill { pid, generation });
         }
         self.report(c, "等待网络恢复");
+        // Re-check once after arming pause and keep a bounded fallback timer.
+        c.offline_recheck_step = 0;
+        let ready_now = !c.stop_requested && !c.finished && (self.hooks.network_available)();
+        self.schedule_offline_recheck(c, ready_now);
     }
 
     pub(super) fn reject_certificate(self: &Arc<Self>, c: &mut Core, incident: u64, direct: bool) -> bool {
@@ -600,17 +655,19 @@ impl Shared {
         }
         c.stop_requested = true;
         c.network.stop();
+        self.cancel_offline_recheck(c);
         c.respawn_waiting = false;
         c.respawn_deadline_ms = None;
         c.approval_probe_deadline_ms = None;
         c.approval_unanswered_armed = false;
         c.credential_sent_awake_ms = None;
         c.connect_hook_deadline_ms = None;
-        Self::cancel(c, Timer::ApprovalTimeout);
-        Self::cancel(c, Timer::ApprovalProbe);
-        Self::cancel(c, Timer::ApprovalUnanswered);
-        Self::cancel(c, Timer::ConnectHook);
-        Self::cancel(c, Timer::ForceKill);
+        self.cancel(c, Timer::ApprovalTimeout);
+        self.cancel(c, Timer::ApprovalProbe);
+        self.cancel(c, Timer::ApprovalUnanswered);
+        self.cancel(c, Timer::ConnectHook);
+        self.cancel(c, Timer::ForceKill);
+        self.timers.cancel_all(&self.inbox);
         self.close_login_input(c);
         c.driver.on_manual_disconnect();
         self.publish(c);
@@ -618,6 +675,12 @@ impl Shared {
         self.install_manual_flag(c);
         if c.child_alive() {
             self.signal_child_stop(keep_session);
+            // No thread to end a child that ignores the signal: the engine does (§169).
+            let unarmed = self.child_pid.lock().unwrap().as_ref()
+                .filter(|l| l.kill_unarmed).map(|l| (l.pid, l.generation));
+            if let Some((pid, generation)) = unarmed {
+                self.after(Self::stop_kill_grace(c), Event::StopKill { pid, generation });
+            }
         } else {
             self.finish_manual_stop(c);
         }
@@ -634,19 +697,21 @@ impl Shared {
         // Retire the offline intent before guard cleanup and terminal callbacks:
         // queued network events must not revive a completed engine.
         c.network.stop();
+        self.cancel_offline_recheck(c);
         self.egress.lock().expect("egress").take();
         self.guard.own_engine_finished(&self.holder);
         c.last_terminal = Some(reason);
         c.in_drop_episode = false;
         self.report(c, detail);
         self.publish(c);
+        self.timers.stop_worker(&self.inbox);
         (self.hooks.terminal)(reason as i32);
         c.finished = true;
     }
 
     // MARK: Timers
 
-    fn fire(self: &Arc<Self>, c: &mut Core, timer: Timer) {
+    pub(super) fn fire(self: &Arc<Self>, c: &mut Core, timer: Timer) {
         match timer {
             Timer::ForceKill => {
                 if c.child_alive() {
@@ -683,7 +748,7 @@ impl Shared {
         }
     }
 
-    fn check_approval_unanswered(self: &Arc<Self>, c: &mut Core, rearm: bool) {
+    pub(super) fn check_approval_unanswered(self: &Arc<Self>, c: &mut Core, rearm: bool) {
         if !c.approval_unanswered_armed || c.stop_requested || !c.child_alive() || c.approval_unanswered_expired {
             return;
         }
@@ -704,7 +769,7 @@ impl Shared {
         }
     }
 
-    fn expire_unanswered_approval(self: &Arc<Self>, c: &mut Core) {
+    pub(super) fn expire_unanswered_approval(self: &Arc<Self>, c: &mut Core) {
         if c.credential_sent_at_ms.is_none() || c.stop_requested || !c.child_alive() || c.approval_unanswered_expired {
             return;
         }
@@ -712,9 +777,9 @@ impl Shared {
         c.approval_probe_deadline_ms = None;
         c.approval_unanswered_armed = false;
         c.credential_sent_awake_ms = None;
-        Self::cancel(c, Timer::ApprovalProbe);
-        Self::cancel(c, Timer::ApprovalTimeout);
-        Self::cancel(c, Timer::ApprovalUnanswered);
+        self.cancel(c, Timer::ApprovalProbe);
+        self.cancel(c, Timer::ApprovalTimeout);
+        self.cancel(c, Timer::ApprovalUnanswered);
         crate::event_history::record(crate::event_history::Code::ApprovalTimeout, None, None);
         network_guard::log("[engine] no gateway reply after password within limit; expiring approval");
         self.close_login_input(c);
@@ -734,13 +799,13 @@ impl Shared {
         self.timer(c, Timer::ConnectHook, limit);
     }
 
-    fn connect_hook_timed_out(self: &Arc<Self>, c: &mut Core) {
+    pub(super) fn connect_hook_timed_out(self: &Arc<Self>, c: &mut Core) {
         if c.hook_fired || c.stop_requested || c.recovery_suspended() || !c.child_alive() || c.connect_hook_timed_out {
             return;
         }
         c.connect_hook_timed_out = true;
         c.connect_hook_deadline_ms = None;
-        Self::cancel(c, Timer::ConnectHook);
+        self.cancel(c, Timer::ConnectHook);
         c.connect_hook_timeouts = c.connect_hook_timeouts.saturating_add(1);
         let detail = if c.connect_hook_timeouts >= 2 { LOGIN_CONFIG_REPEATED } else { LOGIN_CONFIG_TIMEOUT };
         c.last_error = Some(detail.to_owned());
@@ -769,7 +834,7 @@ impl Shared {
         if let Some(deadline) = c.approval_probe_deadline_ms {
             if now >= deadline {
                 c.approval_probe_deadline_ms = None;
-                Self::cancel(c, Timer::ApprovalProbe);
+                self.cancel(c, Timer::ApprovalProbe);
                 if c.credential_sent_at_ms.is_some() && c.child_alive() {
                     self.handle_approval_signal(c);
                 }
@@ -789,7 +854,7 @@ impl Shared {
         if let Some(deadline) = c.challenge.deadline_ms {
             if now >= deadline {
                 c.challenge.deadline_ms = None;
-                Self::cancel(c, Timer::Challenge);
+                self.cancel(c, Timer::Challenge);
                 self.challenge_timer(c);
             } else if woke {
                 let left = deadline.saturating_sub(now) as f64 / 1000.0;
@@ -802,6 +867,7 @@ impl Shared {
                     c.respawn_epoch = c.respawn_epoch.wrapping_add(1);
                     c.respawn_waiting = false;
                     c.respawn_deadline_ms = None;
+                    self.timers.cancel(timer::TimerKey::Respawn, &self.inbox);
                     self.spawn_next(c);
                 } else if woke {
                     c.respawn_epoch = c.respawn_epoch.wrapping_add(1);
@@ -823,13 +889,12 @@ impl Shared {
         c.respawn_waiting = true;
         c.respawn_deadline_ms = Some(deadline_ms);
         let epoch = c.respawn_epoch;
-        let weak = Arc::downgrade(self);
-        let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
-            std::thread::sleep(Duration::from_secs_f64(delay.max(0.0)));
-            if let Some(me) = weak.upgrade() {
-                me.send(Event::Respawn(epoch));
-            }
-        });
+        self.timers.schedule(
+            self,
+            timer::TimerKey::Respawn,
+            delay,
+            Event::Respawn(epoch),
+        );
     }
 
     // MARK: Approval wait (§30.9, §136.1)
@@ -867,8 +932,8 @@ impl Shared {
         c.credential_sent_awake_ms = None;
         c.approval_probe_deadline_ms = None;
         c.approval_unanswered_armed = false;
-        Self::cancel(c, Timer::ApprovalProbe);
-        Self::cancel(c, Timer::ApprovalUnanswered);
+        self.cancel(c, Timer::ApprovalProbe);
+        self.cancel(c, Timer::ApprovalUnanswered);
         let detail = if c.cstp_dns.accepted().is_some() { TUNNEL_NEGOTIATED } else { "approval answered" };
         self.leave_approval_wait(c, detail);
     }
@@ -879,7 +944,7 @@ impl Shared {
         if c.driver.state != SessionStatus::AwaitingApproval {
             return;
         }
-        Self::cancel(c, Timer::ApprovalTimeout);
+        self.cancel(c, Timer::ApprovalTimeout);
         c.driver.on_approval_timeout();
         self.report(c, detail);
     }
@@ -923,10 +988,10 @@ impl Shared {
         }
         c.child = None;
         *self.child_pid.lock().unwrap() = None;
-        Self::cancel(c, Timer::ForceKill);
-        Self::cancel(c, Timer::ApprovalProbe);
-        Self::cancel(c, Timer::ApprovalUnanswered);
-        Self::cancel(c, Timer::ConnectHook);
+        self.cancel(c, Timer::ForceKill);
+        self.cancel(c, Timer::ApprovalProbe);
+        self.cancel(c, Timer::ApprovalUnanswered);
+        self.cancel(c, Timer::ConnectHook);
         if c.approval_probe_deadline_ms.is_some_and(|deadline| exit_real >= deadline) {
             c.approval_waited = true;
         }
@@ -1048,13 +1113,64 @@ impl Shared {
                 return;
             }
         }
-        if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost && !connect_hook_timed_out && !c.session_may_live() {
-            // Cookie refused before any tunnel: drop it, password once.
-            let _ = std::fs::remove_file(&c.config.cookie_store_path);
-            if !c.cookie_fallback_used {
-                c.cookie_fallback_used = true;
-                self.spawn_next(c);
-                return;
+        let mut transient_unavailable = false;
+        let retry_after_delay = c.gateway_retry_after;
+        let was_transient_probe = std::mem::take(&mut c.transient_password_in_flight);
+        if c.fed == Credential::Cookie && !c.hook_fired && !gate_lost && !connect_hook_timed_out {
+            match c.evaluate_cookie_failure() {
+                hand_back::CookieOutcome::DropForRelogin { server_unavailable } => {
+                    // Explicit 401/403 or silent timeout: invalidate session.json
+                    // now and fall back to password once (§125.1).
+                    // Transient server-unavailable cap (§151, review-a #1): keep
+                    // old session.json intact on disk until a fresh cookie is
+                    // actually saved, and try password once via `force_password_once`.
+                    if server_unavailable {
+                        c.last_error = Some(LOGIN_SERVER_UNAVAILABLE.to_owned());
+                        self.report(c, LOGIN_SERVER_UNAVAILABLE);
+                        if !c.cookie_fallback_used {
+                            c.force_password_once = true;
+                            c.transient_password_in_flight = true;
+                            if let Some(delay) = retry_after_delay.filter(|d| *d > 0.0) {
+                                self.respawn_after(c, delay);
+                            } else {
+                                self.spawn_next(c);
+                            }
+                            return;
+                        }
+                    } else {
+                        if !c.cookie_fallback_used {
+                            let _ = std::fs::remove_file(&c.config.cookie_store_path);
+                            c.cookie_fallback_used = true;
+                            self.spawn_next(c);
+                            return;
+                        }
+                        let _ = std::fs::remove_file(&c.config.cookie_store_path);
+                    }
+                }
+                hand_back::CookieOutcome::KeepTransient => {
+                    transient_unavailable = true;
+                }
+                hand_back::CookieOutcome::KeepSilent => {}
+            }
+        } else if !c.hook_fired && !gate_lost && !connect_hook_timed_out {
+            if was_transient_probe {
+                if c.captured_cookie_in_attempt || c.approval_waited {
+                    // Either auth succeeded and atomically replaced session.json
+                    // with a new cookie, or phone approval was already triggered:
+                    // never prompt for password/phone a second time in this episode.
+                    c.cookie_fallback_used = true;
+                } else {
+                    // Login endpoint itself failed before issuing a new session or
+                    // ringing the phone: old session.json is still on disk, so
+                    // resume cookie retries under backoff and cap password probes
+                    // to at most once every 10 minutes.
+                    c.transient_password_attempted_at = Some(Instant::now());
+                    c.transient_attempts = 0;
+                    c.transient_since = None;
+                }
+            }
+            if c.gateway_reply == hand_back::GatewayReply::Transient {
+                transient_unavailable = true;
             }
         }
         c.tunnel_if = None;
@@ -1123,6 +1239,9 @@ impl Shared {
         if connect_hook_timed_out {
             detail = if c.connect_hook_timeouts >= 2 { LOGIN_CONFIG_REPEATED } else { LOGIN_CONFIG_TIMEOUT };
             c.last_error = Some(detail.to_owned());
+        } else if transient_unavailable {
+            detail = LOGIN_SERVER_UNAVAILABLE;
+            c.last_error = Some(detail.to_owned());
         } else if !c.hook_fired && c.direct_certificate_error.is_none() && !gate_lost {
             detail = login_exit_detail(c.router_lost, c.captive_portal, c.transport_error);
             c.last_error = Some(detail.to_owned());
@@ -1132,7 +1251,11 @@ impl Shared {
         // From the first failed attempt (§116): a Mac that cannot find its
         // router should say so while the user is still watching.
         self.probe_gateway_path(c);
-        self.handle_post_auth_failure(c, detail);
+        self.handle_post_auth_failure_with_delay(
+            c,
+            detail,
+            transient_unavailable.then_some(retry_after_delay).flatten(),
+        );
     }
 
     pub(super) fn settle_tunnel_stability(&self, c: &mut Core) -> bool {
@@ -1149,7 +1272,7 @@ impl Shared {
         }
     }
 
-    fn reinitiate_expired_approval(self: &Arc<Self>, c: &mut Core) {
+    pub(super) fn reinitiate_expired_approval(self: &Arc<Self>, c: &mut Core) {
         let now = self.now_ms();
         let since = *c.unanswered_since_ms.get_or_insert(now);
         let backoff = if c.config.push_backoff.is_empty() { vec![30.0, 60.0, 120.0, 300.0] } else { c.config.push_backoff.clone() };
@@ -1167,26 +1290,44 @@ impl Shared {
     }
 
     fn handle_post_auth_failure(self: &Arc<Self>, c: &mut Core, detail: &str) {
+        self.handle_post_auth_failure_with_delay(c, detail, None);
+    }
+
+    fn handle_post_auth_failure_with_delay(
+        self: &Arc<Self>,
+        c: &mut Core,
+        detail: &str,
+        override_delay: Option<f64>,
+    ) {
         if c.in_drop_episode && !c.config.drop_protection {
             self.give_back_local_network(c);
         }
+        let combine = |delay: Duration| -> f64 {
+            #[allow(unused_mut)]
+            let mut base = delay.as_secs_f64();
+            #[cfg(test)]
+            if let Some(cap) = c.config.test_backoff_cap {
+                base = base.min(cap);
+            }
+            override_delay.map_or(base, |d| base.max(d))
+        };
         if let DriverAction::Reauthenticate { delay } = c.driver.on_auth_outcome(AuthOutcome::Transient) {
             self.report(c, detail);
-            self.respawn_after(c, delay.as_secs_f64());
+            self.respawn_after(c, combine(delay));
         } else if let DriverAction::Reauthenticate { delay } = c.driver.on_drop(false) {
             self.report(c, detail);
-            self.respawn_after(c, delay.as_secs_f64());
+            self.respawn_after(c, combine(delay));
         } else {
             self.finish_terminal(c, Terminal::AttemptsExhausted, detail);
         }
     }
 
-    fn remove_manual_flag(&self, c: &mut Core) {
+    pub(super) fn remove_manual_flag(&self, c: &mut Core) {
         let _ = std::fs::remove_file(c.manual_flag_path());
         c.manual_flag_installed = false;
     }
 
-    fn install_manual_flag(&self, c: &mut Core) {
+    pub(super) fn install_manual_flag(&self, c: &mut Core) {
         if self.install_manual_flag_file() {
             c.manual_flag_installed = true;
         } else {
@@ -1194,7 +1335,37 @@ impl Shared {
         }
     }
 
-    fn finish_manual_stop(&self, c: &mut Core) {
+    pub(super) fn finish_manual_stop(&self, c: &mut Core) {
+        if self.abandoned.load(Ordering::SeqCst)
+            || self.guard.has_other_active_owner_locked(&self.holder)
+        {
+            // Forced timeout recovery or a newer session already owns the
+            // network: only wind down this engine's in-process handles without
+            // touching shared routes, PF, reroute, or the manual-disconnect flag.
+            c.watching = false;
+            if let Some(stop) = c.watch_stop.take() {
+                unsafe { libc::write(std::os::fd::AsRawFd::as_raw_fd(&stop), [1u8].as_ptr() as *const libc::c_void, 1) };
+            }
+            c.routed_networks.clear();
+            c.network_routes_error = None;
+            c.reroute.take();
+            if let Some(f) = c.forwarder.take() {
+                f.stop();
+            }
+            c.proxy = None;
+            c.split_addresses.clear();
+            c.tunnel_lease = None;
+            self.gate.forget();
+            c.reset_direct_retries();
+            c.last_pf = None;
+            c.pf_needs_load = false;
+            c.last_error = None;
+            self.finish_terminal(c, Terminal::StoppedManual, "");
+            for _ in 0..std::mem::take(&mut c.pending_stop_notices) {
+                (self.hooks.stopped)();
+            }
+            return;
+        }
         let check_paths = c.hook_fired || c.tunnel_if.is_some() || c.last_pf.is_some()
             || crate::route_owner::held(&c.support()) || !self.routes.tracked_targets().is_empty();
         // The split's own changes first: the forwarder, then the routes.

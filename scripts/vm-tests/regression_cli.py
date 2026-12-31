@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import signal
 import subprocess
@@ -18,10 +19,11 @@ import regression_scope
 
 
 COMMANDS = ("run", "resume", "rerun-failed", "status", "stop", "cleanup")
-TIERS = ("smoke", "p0", "full")
+TIERS = ("smoke", "p0", "fast", "release", "long", "full")
 DELEGATED_MOCKS = {
     "scripts/proxy-redirect-test.sh": "ci",
     "scripts/socks5-interop-test.sh": "ci",
+    "scripts/ci-macos-e2e-runner.sh": "ci",
     "scripts/split-test.sh": "real-mac",
 }
 
@@ -29,7 +31,11 @@ DELEGATED_MOCKS = {
 def options(parser):
     parser.add_argument("regression_command", nargs="?", choices=COMMANDS, metavar="regress-command")
     parser.add_argument("--tier", choices=TIERS, help="regress run: choose the acceptance tier")
+    parser.add_argument("--order-seed", type=int, default=None,
+                        help="regress run: deterministic intra-unit case shuffle seed (auto-random on release tier)")
     parser.add_argument("--features", nargs="+", help="regress run: select registered feature IDs")
+    parser.add_argument("--exclude", nargs="+", metavar="CASE_ID",
+                        help="regress run: exclude specific registered case IDs from selection")
     parser.add_argument("--changed-from", metavar="GIT_REF", help="regress run: select groups changed since a Git ref")
     parser.add_argument("--plan-only", action="store_true", help="regress run: preview selection without starting work")
     parser.add_argument("--skip-mock", action="store_true", help="regress run: skip host-mock checks")
@@ -39,7 +45,8 @@ def options(parser):
 
 
 def validate(parser, args):
-    supplied = (args.regression_command, args.tier, args.features, args.skip_mock,
+    supplied = (args.regression_command, args.tier, getattr(args, "order_seed", None) is not None,
+                args.features, getattr(args, "exclude", None), args.skip_mock,
                 args.continue_on_smoke_fail, args.json, args.regress_mode, args.background,
                 args.changed_from is not None, args.plan_only)
     if args.action != "regress":
@@ -49,7 +56,9 @@ def validate(parser, args):
     if args.regression_command and args.regress_mode:
         parser.error("Choose a regression command or a legacy mode flag")
     action = args.regression_command or {"all": "run"}.get(args.regress_mode, args.regress_mode) or "run"
-    if action != "run" and any((args.tier, args.groups, args.features, args.case, args.skip_mock,
+    if action != "run" and any((args.tier, getattr(args, "order_seed", None) is not None,
+                                args.groups, args.features, getattr(args, "exclude", None),
+                                args.case, args.skip_mock,
                                 args.changed_from is not None, args.plan_only)):
         parser.error("Case selection and mock options only apply to regress run")
     if args.continue_on_smoke_fail and action in ("status", "stop", "cleanup"):
@@ -65,6 +74,12 @@ def validate(parser, args):
 
 def _selected_rows(data, args, tier, groups):
     rows = data["case"]
+    excluded = set(getattr(args, "exclude", None) or ())
+    if excluded:
+        known_ids = {row["id"] for row in rows}
+        unknown = excluded - known_ids
+        if unknown:
+            raise ValueError(f"Unknown exclude case IDs: {', '.join(sorted(unknown))}")
     smoke = [row for row in rows if row["group"] == "smoke"]
     for requested, key, known in ((groups, "group", data["groups"]),
                                  (args.features, "feature", {row["feature"] for row in rows})):
@@ -79,20 +94,34 @@ def _selected_rows(data, args, tier, groups):
                 batch.diagnostic_group(data, case_id)
         except RuntimeError as error:
             raise ValueError(str(error)) from error
-        return [row for row in rows if row["id"] in args.case]
-    if tier == "smoke":
-        return [row for row in rows if row["group"] == "smoke"]
-    regular = [row for row in rows if tier != "p0" or row["priority"] == "P0"]
-    if groups or args.features:
-        return smoke + [row for row in regular if row["group"] != "smoke"]
-    return regular
+        selected = [row for row in rows if row["id"] in args.case]
+    elif tier == "smoke":
+        selected = [row for row in rows if row["group"] == "smoke"]
+    else:
+        if tier == "fast":
+            regular = [row for row in rows if row.get("tier") == "fast"]
+        elif tier == "release":
+            regular = [row for row in rows if row.get("tier", "release") in ("fast", "release")]
+        elif tier == "long":
+            regular = [row for row in rows if row.get("tier") == "long" or row["id"] == "CHAOS-01"]
+        else:
+            regular = [row for row in rows if tier != "p0" or row["priority"] == "P0"]
+        selected = (smoke + [row for row in regular if row["group"] != "smoke"]) if (groups or args.features) else regular
+    return [row for row in selected if row["id"] not in excluded] if excluded else selected
 
 
 def _run_selection(repo, data, args):
     tier = args.tier or "full"
     groups = args.groups
     mode = next((selector for selector in ("groups", "features", "case") if getattr(args, selector)), tier)
+    order_seed = getattr(args, "order_seed", None)
+    if order_seed is None and tier == "release" and not args.case:
+        order_seed = secrets.randbelow(2**31 - 1) + 1
     details = {"mode": mode, "tier": tier}
+    if order_seed is not None:
+        details["order_seed"] = order_seed
+    if getattr(args, "exclude", None):
+        details["excluded"] = list(args.exclude)
     if args.changed_from is not None:
         files = regression_scope.changed_files(repo, args.changed_from)
         scope = regression_scope.select_for_files(files, data)
@@ -112,14 +141,18 @@ def _print_plan(data, args, rows, details):
     guests = [row for row in data["case"] if row["id"] in selected and
               row["method"] in ("vm", "vm-approx") and row.get("harness") == "batch"]
     groups = batch.regression_groups(data, (row["id"] for row in guests))
+    planned_waves = regression_plan.waves(guests, per_case=bool(args.case),
+                                          order_seed=details.get("order_seed"))
+    clones = regression_plan.planned_clone_count(*planned_waves)
     waves = {name: [{"name": unit.name, "case_ids": [row["id"] for row in unit.rows]} for unit in units]
-             for name, units in zip(("smoke", "guest", "service"),
-                                    regression_plan.waves(guests, per_case=bool(args.case))) if units}
+             for name, units in zip(("smoke", "guest", "service"), planned_waves) if units}
     if args.json:
         print(json.dumps({**details, "groups": groups, "waves": waves, "guest_cases": len(guests),
-                          "slots": args.slots}, ensure_ascii=True))
+                          "planned_clones": clones, "slots": args.slots}, ensure_ascii=True))
         return
     print(f"Selection: {details['mode']} (tier {details['tier']})")
+    if details.get("order_seed") is not None:
+        print(f"Order seed: {details['order_seed']}")
     if "base_ref" in details:
         count = details["changed_file_count"]
         if count is None:
@@ -131,18 +164,20 @@ def _print_plan(data, args, rows, details):
             if remaining := count - len(details["changed_files"]):
                 print(f"  ... {remaining} more")
     print(f"Guest groups: {', '.join(groups) or 'none'}")
-    print(f"Guest cases: {len(guests)} (up to {args.slots} slots)")
+    print(f"Guest cases: {len(guests)} (planned clones: {clones}, up to {args.slots} slots)")
     for name, units in waves.items():
         print(f"  {name}: cases={sum(len(unit['case_ids']) for unit in units)}, units={len(units)}")
 
 
-def _resolve_repo_file(repo, relative, allowed_prefix, *, filename_prefix="", suffix="", direct_child=False):
+def _resolve_repo_file(repo, relative, allowed_prefix, *, filename_prefix="", filename_suffix="", suffix="", direct_child=False):
     path = Path(relative)
     if path.is_absolute() or ".." in path.parts or not relative.startswith(allowed_prefix):
         return None
     if direct_child and path.parent != Path(allowed_prefix.rstrip("/")):
         return None
     if filename_prefix and not path.name.startswith(filename_prefix):
+        return None
+    if filename_suffix and not path.name.endswith(filename_suffix):
         return None
     if suffix and path.suffix != suffix:
         return None
@@ -172,6 +207,10 @@ def _mock_arguments(repo, entry):
             _resolve_repo_file(repo, args[1], "core/scripts/", suffix=".py")
             or _resolve_repo_file(repo, args[1], "scripts/vm-tests/",
                                   filename_prefix="test_", suffix=".py", direct_child=True)
+            or _resolve_repo_file(repo, args[1], "scripts/",
+                                  filename_suffix="-test.py", direct_child=True)
+            or _resolve_repo_file(repo, args[1], "scripts/",
+                                  filename_suffix="-guard.py", direct_child=True)
         )
         if script is not None:
             return repo, ["python3", str(script)]
@@ -242,7 +281,7 @@ def _stop(host):
     return 0
 
 
-def _start(host, args, data, selected, tier, *, min_free_gib=None, output=None):
+def _start(host, args, data, selected, tier, *, min_free_gib=None, output=None, order_seed=None):
     if host.command("git", "status", "--porcelain", cwd=host.REPO, capture_output=True, timeout=8).stdout.strip():
         raise ValueError("Commit the candidate before starting an unattended regression")
     mode = "all" if args.regression_command == "run" else args.regression_command
@@ -264,6 +303,7 @@ def _start(host, args, data, selected, tier, *, min_free_gib=None, output=None):
         "tier": tier,
         "continue_on_smoke_fail": args.continue_on_smoke_fail,
         "per_case": bool(getattr(args, "case", None)),
+        **({"order_seed": order_seed} if order_seed is not None else {}),
     }
     if mode == "resume" and args.continue_on_smoke_fail:
         settings = {"continue_on_smoke_fail": True}
@@ -341,4 +381,5 @@ def dispatch(host, args):
                 details["artifact_cleanup"] = regression_retention.prune(host.WORK)._asdict()
             print(json.dumps(details, ensure_ascii=False, indent=2))
             return int(bool(details["test_clones"] or details["candidate_images"]))
-        return run_supervised(host, args, data, selected, details["tier"])
+        return run_supervised(host, args, data, selected, details["tier"],
+                              order_seed=details.get("order_seed"))

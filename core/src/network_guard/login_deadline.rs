@@ -53,7 +53,7 @@ enum Blocked {
 
 // DispatchTime.uptimeNanoseconds uses Mach absolute time on macOS, the
 // same uptime clock as CLOCK_UPTIME_RAW. Neither advances through sleep.
-fn uptime_ns() -> Option<u64> {
+pub(super) fn uptime_ns() -> Option<u64> {
     #[cfg(target_os = "macos")]
     let clock = libc::CLOCK_UPTIME_RAW;
     #[cfg(not(target_os = "macos"))]
@@ -74,6 +74,7 @@ fn uptime_ns() -> Option<u64> {
 impl LoginDeadline {
     pub(super) fn update_networks(&mut self, login: &super::LoginNetworks) {
         self.empty.allow_networks = login.on(&self.empty.physical_if);
+        self.empty.lan_closed = login.lan_closed;
     }
 
     fn time_left(&self) -> Duration {
@@ -110,6 +111,7 @@ impl Guard {
         let mut empty = Inputs::login(physical, Vec::new(), port);
         empty.allow_networks = state.login.on(physical);
         empty.login_generation = state.own_generation;
+        empty.lan_closed = state.login.lan_closed;
         if text(false, &empty).is_none()
             || crate::pf_verify::BlockingPolicy::new(
                 physical,
@@ -245,13 +247,47 @@ impl Guard {
     ) -> Result<(), String> {
         crate::dns_forwarder::GatewayPermit::invalidate_all();
         state.login_deadline_needs_recovery = true;
-        let rules = text(false, inputs).ok_or("登录保护规则无效")?;
-        state
-            .pf
-            .load_before(&rules, inputs, Instant::now() + PF_LOAD_LIMIT)
-            .map_err(|()| LOAD_FAILED)?;
-        self.record_applied(state, holder, false, inputs);
-        self.verify_login_locked(state, holder, Instant::now() + PF_VERIFY_LIMIT)
+        let mut inputs = inputs.clone();
+        inputs.lan_closed = state.login.lan_closed;
+        let rules = text(false, &inputs).ok_or("登录保护规则无效")?;
+        Self::prepare_state_cleanup_for_load(state, false, &inputs);
+        let deadline = Instant::now() + PF_LOAD_LIMIT;
+        state.pf.acquire_enable_before(deadline).map_err(|()| LOAD_FAILED)?;
+        let candidate = super::Record {
+            boot_session: self.settings.boot.clone().unwrap_or_default(),
+            token: state.pf.token.clone(),
+            holder: holder.into(),
+            connected: false,
+            inputs: inputs.clone(),
+            direct: Some(state.direct.iter().cloned().collect()),
+        };
+        if self.persist_record(&candidate).is_ok() {
+            let _ = std::fs::remove_file(self.release_token_path());
+        }
+        if state.pf.load_rules_before(&rules, &inputs, deadline).is_err() {
+            if let Some(prior) = state.record.as_mut() {
+                prior.token = state.pf.token.clone();
+                let _ = self.persist_record(prior);
+                self.publish_snapshot(state);
+            } else {
+                let _ = std::fs::remove_file(self.record_path());
+                self.clear_persist_notice();
+                if let Some(token) = state.pf.token.as_deref() {
+                    let _ = self.write_release_token(token);
+                }
+            }
+            return Err(LOAD_FAILED.into());
+        }
+        state.record = Some(candidate);
+        state.confirmed = false;
+        self.publish_snapshot(state);
+        if !state.owner_present { self.start_grace(state); }
+        let res = self.verify_login_locked(state, holder, Instant::now() + PF_VERIFY_LIMIT);
+        if res.is_ok() {
+            state.confirmed = true;
+            self.publish_snapshot(state);
+        }
+        res
     }
 
     fn block_for_deadline(

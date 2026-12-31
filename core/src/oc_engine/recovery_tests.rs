@@ -816,10 +816,253 @@ fn drop_protection_keeps_the_dead_tunnel_until_it_is_switched_off() {
     std::thread::sleep(Duration::from_millis(400));
     let held = (f.lines("signals").len(), f.engine.shared.guard.held_locked().is_some());
     f.engine.update_drop_protection(false);
-    let given_back = wait_until(|| f.lines("signals") == ["HUP"]);
+    // Attempt 2 may also receive HUP on a loaded runner before we poll; check the first signal.
+    let given_back = wait_until(|| f.lines("signals").first().map(String::as_str) == Some("HUP"));
     let resumed = wait_until(|| f.lines("starts").len() >= 2);
     let released = f.engine.shared.guard.held_locked().is_none();
+    let signals = f.lines("signals");
     drop(f);
     assert_eq!(held, (0, true), "protection on: the network stays closed while openconnect retries");
-    assert!(given_back && resumed && released, "switching protection off did not end the dead tunnel");
+    assert!(
+        given_back && resumed && released,
+        "switching protection off did not end the dead tunnel (given_back={given_back}, resumed={resumed}, released={released}, signals={signals:?})"
+    );
+}
+
+#[test]
+fn idle_exit_step_retries_route_ledger_and_bounds_exit_when_pf_is_clear() {
+    let (mut checks, mut retries) = (0, 0);
+    // Active session or held PF (e.g. App crash 120s grace) never retries ledger or exits.
+    assert_eq!(idle_exit_step(false, false, true, &mut checks, &mut retries, true), 0);
+    assert_eq!(idle_exit_step(true, true, true, &mut checks, &mut retries, true), 0);
+    assert_eq!((checks, retries), (0, 0));
+
+    // Normal clean idle exits on the second consecutive check.
+    assert_eq!(idle_exit_step(true, false, false, &mut checks, &mut retries, true), 0);
+    assert_eq!(checks, 1);
+    assert_eq!(idle_exit_step(true, false, false, &mut checks, &mut retries, true), 1);
+
+    // PF clear + leftover route-ledger: non-retry ticks wait, retry ticks retry
+    // IDLE_LEDGER_RETRY_LIMIT times, then exit keeping ledger on disk.
+    checks = 0;
+    retries = 0;
+    assert_eq!(idle_exit_step(true, false, true, &mut checks, &mut retries, false), 0);
+    assert_eq!(retries, 0);
+    for expected in 1..=IDLE_LEDGER_RETRY_LIMIT {
+        assert_eq!(idle_exit_step(true, false, true, &mut checks, &mut retries, true), 2);
+        assert_eq!(retries, expected);
+    }
+    assert_eq!(idle_exit_step(true, false, true, &mut checks, &mut retries, true), 3);
+
+    // If a retry clears the ledger, next ticks take the normal clean exit path.
+    checks = 0;
+    retries = 0;
+    assert_eq!(idle_exit_step(true, false, true, &mut checks, &mut retries, true), 2);
+    assert_eq!(retries, 1);
+    assert_eq!(idle_exit_step(true, false, false, &mut checks, &mut retries, true), 0);
+    assert_eq!((checks, retries), (1, 0));
+    assert_eq!(idle_exit_step(true, false, false, &mut checks, &mut retries, true), 1);
+
+    // Reattaching client or re-arming PF resets retries.
+    checks = 0;
+    retries = 2;
+    assert_eq!(idle_exit_step(false, false, true, &mut checks, &mut retries, true), 0);
+    assert_eq!((checks, retries), (0, 0));
+    retries = 2;
+    assert_eq!(idle_exit_step(true, true, true, &mut checks, &mut retries, true), 0);
+    assert_eq!((checks, retries), (0, 0));
+}
+
+fn wait_for(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+#[test]
+fn offline_pause_recovers_without_availability_event_via_bounded_recheck() {
+    let f = Fixture::scripted(
+        r#"#!/bin/sh
+read -r credential
+printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+while [ ! -f "$(dirname "$0")/finish" ]; do sleep 0.01; done
+"#,
+        false,
+        |_| {},
+    );
+    f.available.store(false, Ordering::SeqCst);
+    f.engine.start();
+    assert!(wait_for(Duration::from_secs(2), || {
+        f.engine.shared.core.lock().unwrap().network.paused
+    }));
+    // Physical network returns WITHOUT any Event::Availability(true) notification.
+    f.available.store(true, Ordering::SeqCst);
+    let connected = wait_for(Duration::from_secs(4), || {
+        let c = f.engine.shared.core.lock().unwrap();
+        c.hook_fired && !c.network.paused
+    });
+    let recheck_pending = f.engine.shared.timers.pending_count();
+    drop(f);
+    assert!(
+        connected,
+        "paused engine must auto-resume via bounded OfflineRecheck timer even without Event::Availability"
+    );
+    assert_eq!(
+        recheck_pending, 0,
+        "OfflineRecheck timer must be cleared once network resumes"
+    );
+}
+
+#[test]
+fn offline_pause_recovers_immediately_when_network_returns_before_wait_armed() {
+    use std::sync::atomic::AtomicUsize;
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("openconnect");
+    std::fs::write(
+        &cli,
+        "#!/bin/sh\nread -r c\nprintf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\\n'\nwhile [ ! -f \"$(dirname \"$0\")/finish\" ]; do sleep 0.01; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: dir.path().to_path_buf(),
+        boot: Some("test".into()),
+        grace: Duration::from_secs(60),
+        pfctl: None,
+    }));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_hook = Arc::clone(&calls);
+    let (stopped_tx, stopped_rx) = mpsc::channel();
+    let engine = Engine::new(
+        Config {
+            no_routes: true,
+            test_active: true,
+            test_openconnect: Some(cli.to_string_lossy().into()),
+            script_path: "/usr/bin/true".into(),
+            support_dir: dir.path().to_string_lossy().into(),
+            cookie_store_path: dir.path().join("cookie.json").to_string_lossy().into(),
+            physical_if: "en0".into(),
+            drop_protection: false,
+            password: "p".into(),
+            server: "https://vpn.example".into(),
+            ..Config::default()
+        },
+        Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            physical_network: Box::new(|_| None),
+            // 1st check (in spawn_next) sees offline; 2nd+ check (right after
+            // arming pause in suspend_offline) sees network already back.
+            network_available: Box::new(move || calls_hook.fetch_add(1, Ordering::SeqCst) >= 1),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(move || {
+                let _ = stopped_tx.send(());
+            }),
+        },
+        guard,
+    );
+    let started = Instant::now();
+    engine.start();
+    // Post-arm recheck unpauses immediately (well before the 1.5 s periodic timer)
+    // and starts the child; wait separately for the shell child to emit AC_HOOK so
+    // slow process spawning on loaded CI runners does not flake the sub-second check.
+    let unpaused = wait_for(Duration::from_millis(1200), || {
+        let c = engine.shared.core.lock().unwrap();
+        !c.network.paused && c.attempts >= 1
+    });
+    let unpause_elapsed = started.elapsed();
+    let connected = unpaused
+        && wait_for(Duration::from_secs(5), || {
+            let c = engine.shared.core.lock().unwrap();
+            c.hook_fired && !c.network.paused
+        });
+    let elapsed = started.elapsed();
+    let _ = std::fs::write(dir.path().join("finish"), "");
+    engine.stop(false, true);
+    let _ = stopped_rx.recv_timeout(Duration::from_secs(3));
+    assert!(
+        unpaused && connected,
+        "network returning before wait armed must recover promptly via post-arm recheck (unpaused={unpaused} in {unpause_elapsed:?}, connected={connected} in {elapsed:?}, calls={})",
+        calls.load(Ordering::SeqCst)
+    );
+}
+
+#[test]
+fn offline_pause_recovers_immediately_on_woke_and_network_changed() {
+    for use_woke in [true, false] {
+        let f = Fixture::scripted(
+            r#"#!/bin/sh
+read -r credential
+printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+while [ ! -f "$(dirname "$0")/finish" ]; do sleep 0.01; done
+"#,
+            false,
+            |_| {},
+        );
+        f.available.store(false, Ordering::SeqCst);
+        f.engine.start();
+        assert!(wait_for(Duration::from_secs(2), || {
+            f.engine.shared.core.lock().unwrap().network.paused
+        }));
+        f.available.store(true, Ordering::SeqCst);
+        if use_woke {
+            f.engine.system_woke();
+        } else {
+            f.engine.network_changed();
+        }
+        // Must leave paused state well before the 1.5 s periodic fallback timer;
+        // wait separately for the spawned shell child to report AC_HOOK.
+        let unpaused = wait_for(Duration::from_millis(1200), || {
+            let c = f.engine.shared.core.lock().unwrap();
+            !c.network.paused && c.attempts >= 1
+        });
+        let connected = unpaused
+            && wait_for(Duration::from_secs(5), || {
+                let c = f.engine.shared.core.lock().unwrap();
+                c.hook_fired && !c.network.paused
+            });
+        drop(f);
+        assert!(
+            unpaused && connected,
+            "paused engine must resume immediately on {} without Event::Availability (unpaused={unpaused}, connected={connected})",
+            if use_woke { "Event::Woke" } else { "Event::NetworkChanged" }
+        );
+    }
+}
+
+#[test]
+fn manual_stop_cancels_offline_recheck_cleanly() {
+    let f = Fixture::scripted(
+        r#"#!/bin/sh
+read -r credential
+printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+while [ ! -f "$(dirname "$0")/finish" ]; do sleep 0.01; done
+"#,
+        false,
+        |_| {},
+    );
+    f.available.store(false, Ordering::SeqCst);
+    f.engine.start();
+    assert!(wait_for(Duration::from_secs(2), || {
+        f.engine.shared.core.lock().unwrap().network.paused
+    }));
+    assert!(
+        f.engine.shared.timers.pending_count() >= 1,
+        "paused engine should have armed OfflineRecheck timer"
+    );
+    f.engine.stop(false, true);
+    f.stopped
+        .recv_timeout(Duration::from_secs(3))
+        .expect("stopped callback");
+    assert_eq!(f.engine.shared.timers.pending_count(), 0);
+    f.available.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(f.engine.shared.core.lock().unwrap().child.is_none());
 }

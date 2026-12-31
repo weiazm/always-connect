@@ -12,7 +12,8 @@ struct StatusLook {
     static let certificateHeadline = "Cisco 网关证书校验失败"
 
     static func of(_ state: HelperClient.State, held: Bool, hasCredentials: Bool, onDemand: Bool = false,
-                   certificateRejected: Bool = false, pendingLogin: Bool = false, cutOff: Bool = false) -> StatusLook {
+                   certificateRejected: Bool = false, pendingLogin: Bool = false, cutOff: Bool = false,
+                   pfConfirmed: Bool = true) -> StatusLook {
         if certificateRejected {
             return StatusLook(symbol: "exclamationmark.shield.fill", color: .systemRed, headline: certificateHeadline)
         }
@@ -29,16 +30,89 @@ struct StatusLook {
         case .awaitingApproval:
             return StatusLook(symbol: "iphone.radiowaves.left.and.right", color: .systemYellow,
                               headline: "在手机上点确认")
+        case .reconnecting where held && !pfConfirmed:
+            return StatusLook(symbol: "exclamationmark.shield.fill", color: .systemRed,
+                              headline: "Cisco 断了，正在确认断线保护")
         case .reconnecting:
             return StatusLook(symbol: "exclamationmark.shield.fill", color: .systemRed,
                               headline: "Cisco 断了，正在重连")
         case .disconnected where held:
             return StatusLook(symbol: "exclamationmark.shield.fill", color: .systemRed,
-                              headline: "未连接，网络仍处暂停")
+                              headline: pfConfirmed ? "未连接，网络仍处暂停" : "未连接，正在确认断线保护")
         case .disconnected:
             return StatusLook(symbol: "shield.slash", color: .secondaryLabelColor,
                               headline: onDemand ? "已断开 · 按需连接" : (hasCredentials ? "未连接（直连网络）" : "还没填账号"))
         }
+    }
+
+    /// Single source of truth for status wording and indicators shared across
+    /// all four surfaces: menu bar icon/tooltip, panel header, Settings
+    /// ConnectPage, and CLI `status --json` (DESIGN §146.5, review-a #5).
+    struct Presentation {
+        let look: StatusLook
+        let menuBadge: GlobeIcon.Badge
+        let panelBadge: GlobeIcon.Badge
+        let stateLine: String
+        let cliState: String
+        let holding: Bool
+        let pfConfirmed: Bool
+    }
+
+    static func presentation(for client: HelperClient) -> Presentation {
+        let certificateRejected = client.gatewayTrustFailed
+        let displayState = client.panelConnectionState
+        let turn = client.yourTurn
+        let look: StatusLook
+        switch turn {
+        case .code:
+            look = StatusLook(symbol: "key.fill", color: .systemOrange, headline: "输入验证码")
+        case .certificate:
+            look = StatusLook(symbol: "key.fill", color: .systemOrange, headline: "等你允许使用证书")
+        case .phone, nil:
+            if client.localNetworkRecoveryUnconfirmed {
+                look = StatusLook(symbol: "exclamationmark.triangle.fill", color: .systemRed, headline: "本地网络恢复未确认")
+            } else if client.isDisconnecting {
+                look = StatusLook(symbol: "shield.slash", color: .secondaryLabelColor, headline: "正在断开…")
+            } else {
+                look = StatusLook.of(
+                    displayState,
+                    held: client.networkHeld,
+                    hasCredentials: displayState != .disconnected || client.hasCredentials,
+                    onDemand: client.onDemandPaused,
+                    certificateRejected: certificateRejected,
+                    pendingLogin: client.loginProtectionNotice != nil,
+                    cutOff: client.cutOff,
+                    pfConfirmed: client.pfConfirmed
+                )
+            }
+        }
+        let panelBadge = client.statusBadge
+        var menuBadge = panelBadge
+        if menuBadge == .none, client.proxyOnlyRunning { menuBadge = .proxy }
+        let cliState: String
+        if certificateRejected {
+            cliState = "certificate_rejected"
+        } else if client.isDisconnecting {
+            cliState = "disconnecting"
+        } else {
+            switch displayState {
+            case .disconnected: cliState = "disconnected"
+            case .connecting: cliState = "connecting"
+            case .authenticating: cliState = "authenticating"
+            case .awaitingApproval: cliState = "awaiting_approval"
+            case .connected: cliState = "connected"
+            case .reconnecting: cliState = "reconnecting"
+            }
+        }
+        return Presentation(
+            look: look,
+            menuBadge: menuBadge,
+            panelBadge: panelBadge,
+            stateLine: client.stateLine,
+            cliState: cliState,
+            holding: client.networkHeld || client.rejectedLoginHeld,
+            pfConfirmed: client.pfConfirmed
+        )
     }
 
     /// The Cisco row's one line: the headline, then only what the details add.
@@ -50,11 +124,10 @@ struct StatusLook {
     }
 
     static func updateMenuButton(_ button: NSButton, client: HelperClient) {
-        var badge = client.statusBadge
-        if badge == .none, client.proxyOnlyRunning { badge = .proxy }
-        button.image = GlobeIcon.image(badge)
+        let p = presentation(for: client)
+        button.image = GlobeIcon.image(p.menuBadge)
         button.contentTintColor = nil
-        button.toolTip = "AlwaysConnect：\(client.stateLine)"
+        button.toolTip = "AlwaysConnect：\(p.stateLine)"
         button.setAccessibilityLabel(button.toolTip)
     }
 
@@ -82,8 +155,9 @@ extension HelperClient {
         switch yourTurn {
         case .phone: return .phone
         case .code, .certificate: return .code
-        // Logged in is not enough for the green lock (§134.5).
-        case nil where cutOff: return .alert
+        // Logged in is not enough for the green lock (§134.5); unconfirmed
+        // local-network recovery after disconnect also surfaces the alert badge.
+        case nil where cutOff || localNetworkRecoveryUnconfirmed: return .alert
         case nil: return GlobeIcon.badge(for: panelConnectionState, held: networkHeld, certificateRejected: gatewayTrustFailed)
         }
     }
@@ -101,14 +175,13 @@ struct PanelStatusHeader: View {
         let progress = client.ownLoginProgressText
         let displayState = client.panelConnectionState
         let turn = client.yourTurn
-        look = turn == .code ? StatusLook(symbol: "key.fill", color: .systemOrange, headline: "输入验证码")
-            : turn == .certificate ? StatusLook(symbol: "key.fill", color: .systemOrange, headline: "等你允许使用证书")
-            : StatusLook.of(displayState, held: client.networkHeld, hasCredentials: displayState != .disconnected || client.hasCredentials,
-                             onDemand: client.onDemandPaused, certificateRejected: certificateRejected,
-                             pendingLogin: client.loginProtectionNotice != nil, cutOff: client.cutOff)
-        badge = client.statusBadge
-        self.subtitle = certificateRejected ? client.certificateProtectionText : turn != nil ? "" : (progress ??
-            (client.state == .disconnected && displayState == .connecting ? client.stateLine : subtitle()))
+        let p = StatusLook.presentation(for: client)
+        look = p.look
+        badge = p.panelBadge
+        self.subtitle = certificateRejected ? client.certificateProtectionText
+            : client.localNetworkRecoveryUnconfirmed ? client.detail
+            : turn != nil ? "" : (progress ??
+            (client.state == .disconnected && displayState == .connecting ? p.stateLine : subtitle()))
     }
 
     var body: some View {

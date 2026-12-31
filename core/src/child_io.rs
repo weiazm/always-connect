@@ -34,6 +34,89 @@ pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
 pub(crate) fn status(command: &mut Command) -> io::Result<std::process::ExitStatus> {
     spawn(command)?.wait()
 }
+
+#[cfg(any(test, feature = "test-stubs"))]
+static TEST_TOOL_ROOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) static TEST_TOOL_SERIAL: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct TestToolGuard {
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestToolGuard {
+    pub(crate) fn install(root: std::path::PathBuf) -> Self {
+        let serial = TEST_TOOL_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(set_test_tool_root(Some(root)));
+        Self { _serial: serial }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestToolGuard {
+    fn drop(&mut self) {
+        let _ = set_test_tool_root(None);
+    }
+}
+
+#[cfg(any(test, feature = "test-stubs"))]
+fn resolve_system_tool_with(
+    default_path: &str,
+    is_root: bool,
+    test_root: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    if is_root {
+        return PathBuf::from(default_path);
+    }
+    let Some(root) = test_root.filter(|value| !value.as_os_str().is_empty()) else {
+        return PathBuf::from(default_path);
+    };
+    let Some(name) = Path::new(default_path).file_name() else {
+        return PathBuf::from(default_path);
+    };
+    let candidate = root.join(name);
+    if std::fs::metadata(&candidate)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+    {
+        return candidate;
+    }
+    PathBuf::from(default_path)
+}
+
+/// Explicitly registers a scratch tool directory in test builds only
+/// (`#[cfg(any(test, feature = "test-stubs"))]`, DESIGN §145.2).
+/// Never reads environment variables and refuses to activate when running as root.
+#[cfg(any(test, feature = "test-stubs"))]
+pub(crate) fn set_test_tool_root(root: Option<std::path::PathBuf>) -> bool {
+    if unsafe { libc::geteuid() == 0 || libc::getuid() == 0 } {
+        return false;
+    }
+    *TEST_TOOL_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = root;
+    true
+}
+
+/// Resolves a system utility (`/sbin/route`, `/usr/sbin/scutil`, `/sbin/ifconfig`,
+/// `/usr/sbin/netstat`, `/sbin/pfctl`). In production builds (without the
+/// `test-stubs` feature), this unconditionally returns `default_path`.
+#[cfg(not(any(test, feature = "test-stubs")))]
+pub(crate) fn system_tool(default_path: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(default_path)
+}
+
+#[cfg(any(test, feature = "test-stubs"))]
+pub(crate) fn system_tool(default_path: &str) -> std::path::PathBuf {
+    let is_root = unsafe { libc::geteuid() == 0 || libc::getuid() == 0 };
+    if is_root {
+        return std::path::PathBuf::from(default_path);
+    }
+    let root = TEST_TOOL_ROOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    resolve_system_tool_with(default_path, false, root.as_deref())
+}
 /// Runs a short-lived system command (`pfctl`, `route`, `scutil`) with a hard
 /// wall-clock budget, draining stdout/stderr concurrently and killing + reaping
 /// the child on timeout so a stuck tool never wedges a session lock (§141).
@@ -50,9 +133,9 @@ pub(crate) fn run_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = spawn(command)?;
-    let stdin = child.stdin.take();
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let stdin = std::sync::Mutex::new(child.stdin.take());
+    let stdout_pipe = std::sync::Mutex::new(child.stdout.take());
+    let stderr_pipe = std::sync::Mutex::new(child.stderr.take());
     let deadline = std::time::Instant::now() + limit;
     fn read_pipe(pipe: Option<impl Read>) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -61,12 +144,18 @@ pub(crate) fn run_bounded(
         }
         bytes
     }
+    // Without a helper thread each pipe is served here instead: routes and DNS
+    // must still be restorable when no thread can start (§169).
+    let write = || match (stdin.lock().unwrap().take(), input) {
+        (Some(mut pipe), Some(bytes)) => pipe.write_all(bytes),
+        _ => Ok(()),
+    };
+    let read_out = || read_pipe(stdout_pipe.lock().unwrap().take());
+    let read_err = || read_pipe(stderr_pipe.lock().unwrap().take());
     std::thread::scope(|scope| {
-        let writer = stdin.zip(input).map(|(mut pipe, bytes)| {
-            scope.spawn(move || pipe.write_all(bytes))
-        });
-        let out = scope.spawn(move || read_pipe(stdout_pipe));
-        let err = scope.spawn(move || read_pipe(stderr_pipe));
+        let writer = input.map(|_| crate::threads::start_scoped(scope, "ac-tool-in", write).map_err(|_| write()));
+        let out = crate::threads::start_scoped(scope, "ac-tool-out", read_out);
+        let err = crate::threads::start_scoped(scope, "ac-tool-err", read_err);
         let status = loop {
             match child.try_wait()? {
                 Some(status) => break Ok(status),
@@ -82,15 +171,16 @@ pub(crate) fn run_bounded(
         };
         let status = status?;
         if let Some(writer) = writer {
-            let written = writer
-                .join()
-                .map_err(|_| io::Error::other("command stdin writer failed"))?;
+            let written = match writer {
+                Ok(writer) => writer.join().map_err(|_| io::Error::other("command stdin writer failed"))?,
+                Err(written) => written,
+            };
             if status.success() {
                 written?;
             }
         }
-        let stdout = out.join().unwrap_or_default();
-        let stderr = err.join().unwrap_or_default();
+        let stdout = out.map_or_else(|_| read_out(), |out| out.join().unwrap_or_default());
+        let stderr = err.map_or_else(|_| read_err(), |err| err.join().unwrap_or_default());
         Ok(std::process::Output { status, stdout, stderr })
     })
 }
@@ -167,7 +257,6 @@ fn cloexec(fd: i32) -> io::Result<()> {
         Ok(())
     }
 }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn raw_socket(domain: i32, kind: i32, protocol: i32) -> io::Result<OwnedFd> {
     creation(|| {
         let fd = unsafe { libc::socket(domain, kind, protocol) };
@@ -230,6 +319,23 @@ pub(crate) fn duplicate(fd: i32) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// §169: routes and DNS stay restorable when no helper thread can start.
+    #[test]
+    fn bounded_commands_work_when_no_helper_thread_starts() {
+        for name in ["ac-tool-in", "ac-tool-out", "ac-tool-err"] { crate::threads::fail_next(name, usize::MAX); }
+        let limit = std::time::Duration::from_secs(5);
+        let mut script = Command::new("/bin/sh");
+        script.args(["-c", "/bin/cat; echo problem >&2"]);
+        let out = run_bounded(&mut script, Some(b"remove State:/x\n"), limit).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"remove State:/x\n");
+        assert_eq!(out.stderr, b"problem\n");
+        let started = std::time::Instant::now();
+        let hung = run_bounded(Command::new("/bin/sleep").arg("30"), None, std::time::Duration::from_millis(200));
+        assert_eq!(hung.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < limit, "still bounded");
+    }
 
     /// DESIGN §54.6: a child started outside the window can inherit a socket
     /// that another thread is still marking close-on-exec, and then hold its
@@ -464,5 +570,38 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < std::time::Duration::from_secs(1),
             "bounded run took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn system_tool_ignores_override_as_root_and_resolves_non_root_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = TEST_TOOL_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("route");
+        std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+        // Non-executable file is ignored even when non-root.
+        assert_eq!(
+            resolve_system_tool_with("/sbin/route", false, Some(dir.path())),
+            std::path::PathBuf::from("/sbin/route")
+        );
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Root MUST ignore any registered test tool root even when executable stub exists.
+        assert_eq!(
+            resolve_system_tool_with("/sbin/route", true, Some(dir.path())),
+            std::path::PathBuf::from("/sbin/route")
+        );
+        // Non-root resolves the explicitly registered executable stand-in.
+        assert_eq!(
+            resolve_system_tool_with("/sbin/route", false, Some(dir.path())),
+            stub
+        );
+        // Default state with no explicit registration returns hardcoded path.
+        assert!(set_test_tool_root(None));
+        assert_eq!(system_tool("/sbin/route"), std::path::PathBuf::from("/sbin/route"));
+        // Explicit opt-in enables stand-in resolution, clearing disables it.
+        assert!(set_test_tool_root(Some(dir.path().to_path_buf())));
+        assert_eq!(system_tool("/sbin/route"), stub);
+        assert!(set_test_tool_root(None));
+        assert_eq!(system_tool("/sbin/route"), std::path::PathBuf::from("/sbin/route"));
     }
 }

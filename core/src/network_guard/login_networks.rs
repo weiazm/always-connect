@@ -32,17 +32,39 @@ impl LoginNetworks {
         }
         networks.into_iter().collect()
     }
+
+    /// Restore `lan_closed` from a persisted record and preserve its login
+    /// allowlist (or recompute via `self.on` when downgrading a tunnel hold).
+    pub(super) fn adopt(&mut self, saved: &super::Inputs, port: Option<u16>) -> Option<super::Inputs> {
+        let lan_closed = saved.lan_closed
+            || (!saved.physical_if.is_empty() && lan_left_out(&saved.allow_networks, &own_lan_addresses()).unwrap_or(false));
+        self.lan_closed = lan_closed;
+        let port = port?;
+        let preserved = saved.tunnel_if.is_empty().then(|| saved.allow_networks.clone());
+        let mut next = super::Inputs::login(&saved.physical_if, saved.gateway_ips.clone(), port);
+        next.allow_networks = preserved.unwrap_or_else(|| self.on(&saved.physical_if));
+        next.lan_closed = lan_closed;
+        Some(next)
+    }
 }
 
-fn own_networks(physical: &str) -> impl Iterator<Item = String> + '_ {
-    attached_interfaces()
-        .into_iter()
+pub(super) fn own_networks_from<'a>(
+    physical: &'a str,
+    attached: &'a [(String, (u32, u32))],
+) -> impl Iterator<Item = String> + 'a {
+    attached
+        .iter()
         .filter_map(move |(interface, (lo, hi))| {
-            let (first, last) = (Ipv4Addr::from(lo), Ipv4Addr::from(hi));
-            let prefix = (lo ^ hi).leading_zeros();
+            let (first, last) = (Ipv4Addr::from(*lo), Ipv4Addr::from(*hi));
+            let prefix = (*lo ^ *hi).leading_zeros();
             (interface == physical && first.is_private() && last.is_private() && prefix >= 8)
                 .then(|| format!("{first}/{prefix}"))
         })
+}
+
+fn own_networks(physical: &str) -> Vec<String> {
+    let attached = attached_interfaces();
+    own_networks_from(physical, &attached).collect()
 }
 
 /// Whether the App's list leaves the Mac's own network out: 本地局域网直连 is
@@ -53,12 +75,19 @@ pub(super) fn lan_left_out(networks: &[String], own: &[u32]) -> Option<bool> {
     (!own.is_empty()).then(|| !own.iter().any(covered))
 }
 
+pub(super) fn own_lan_addresses_from(
+    attached: &[(u32, u32)],
+    own: impl Iterator<Item = u32>,
+) -> Vec<u32> {
+    own.filter(|ip| attached.iter().any(|(lo, hi)| (lo..=hi).contains(&ip)))
+        .collect()
+}
+
 /// The Mac's addresses on its wired and Wi-Fi networks.
 pub(super) fn own_lan_addresses() -> Vec<u32> {
     let attached = attached_networks();
     let own = assigned_ipv4().unwrap_or_default().into_iter().map(u32::from);
-    own.filter(|ip| attached.iter().any(|(lo, hi)| (lo..=hi).contains(&ip)))
-        .collect()
+    own_lan_addresses_from(&attached, own)
 }
 
 pub(super) fn of_rules(text: &str) -> Vec<String> {

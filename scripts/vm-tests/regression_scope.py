@@ -40,6 +40,9 @@ SHARED_TEST_FILES = {"host.py", "batch.py", "faults.rb", "fixtures.rb", "guest.r
 RUBY_CASE_GROUPS = {
     "cases_cli_extra.rb": ("fallback",),
     "cases_chaos.rb": ("network-faults",),
+    "cases_env.rb": ("network-faults",),
+    "cases_time.rb": ("system-edge",),
+    "cases_soak.rb": ("system-edge",),
     "cases_foresight.rb": ("own-tunnel", "proxy", "hysteria", "split-proxy"),
     "cases_imm_04.rb": ("reroute",),
     "cases_lifecycle.rb": ("fallback", "lifecycle", "reboot"),

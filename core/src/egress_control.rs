@@ -313,7 +313,7 @@ pub fn valid_rule(raw: &str, expanded: bool) -> bool {
     }
     match rule.split_once(':') {
         Some(("full" | "domain", value)) => valid_host(value),
-        Some(("keyword", value)) => !value.is_empty(),
+        Some(("keyword", value)) => !value.is_empty() && value.is_ascii(),
         Some(("regexp", value)) => !value.is_empty() && regex_lite::Regex::new(value).is_ok(),
         Some(("ipcidr", value)) if expanded => crate::dns_forwarder::cidr_range(value).is_some(),
         Some(("geoip", "cn")) if !expanded => true,
@@ -325,7 +325,7 @@ pub fn valid_rule(raw: &str, expanded: bool) -> bool {
             })
         }
         Some(_) => false,
-        None => (rule.contains('.') && valid_host(rule))
+        None => ((rule.contains('.') || rule.contains(['。', '．', '｡'])) && valid_host(rule))
             || (!expanded && crate::dns_forwarder::cidr_range(rule).is_some()),
     }
 }
@@ -439,7 +439,7 @@ impl Status {
 // --------------------------------------------------------------- controller
 
 struct Shared {
-    state: Mutex<ControlState>,
+    state: crate::lock_order::OrderedMutex<ControlState>,
     marker: String,
     hook: ProbeHook,
     stop: AtomicBool,
@@ -770,6 +770,10 @@ impl RelayGate {
         self.shared.state.lock().ok().map(|s| s.config.local_policy()).unwrap_or_default()
     }
 
+    pub(crate) fn same_controller(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     pub fn set_relay_opener(&self, opener: Option<RelayOpener>) {
         if let Ok(mut state) = self.shared.state.lock() {
             state.relay_opener = opener;
@@ -971,7 +975,7 @@ impl Controller {
         let (wake, wake_stop) = crate::child_io::pipe()?;
         let listener = crate::child_io::creation(|| UnixListener::bind(path))?;
         let shared = Arc::new(Shared {
-            state: Mutex::new(ControlState {
+            state: crate::lock_order::OrderedMutex::new(crate::lock_order::LockRank::EgressControlState, ControlState {
                 sites: cfg.protected_sites(), config: cfg, status: Status::default(), interface: String::new(), peer: None, peer_id: 0,
                 epoch: 0, path_epochs: HashMap::new(), checks: HashMap::new(), failures: HashMap::new(), peer_counts: HashMap::new(),
                 ledger: Ledger::default(), cache: Cache::with_half_life(half_life), on_peer_loss: None,
@@ -996,7 +1000,7 @@ impl Controller {
     pub fn in_process(cfg: EgressConfig, hook: ProbeHook) -> std::io::Result<Controller> {
         let half_life = cfg.half_life();
         let shared = Arc::new(Shared {
-            state: Mutex::new(ControlState {
+            state: crate::lock_order::OrderedMutex::new(crate::lock_order::LockRank::EgressControlState, ControlState {
                 sites: cfg.protected_sites(), config: cfg, status: Status::default(), interface: String::new(), peer: None, peer_id: 0,
                 epoch: 0, path_epochs: HashMap::new(), checks: HashMap::new(), failures: HashMap::new(), peer_counts: HashMap::new(),
                 ledger: Ledger::default(), cache: Cache::with_half_life(half_life), on_peer_loss: None,
@@ -1052,6 +1056,17 @@ impl Controller {
     /// no longer release packets.
     pub fn update(&self, cfg: EgressConfig) {
         let mut state = self.shared.state.lock().expect("controller");
+        state.replace_config(cfg, &self.shared.marker);
+        self.shared.bell.0.notify_one();
+    }
+
+    /// Update rules only when the configuration actually changed (§152),
+    /// preserving in-flight relay probes during unrelated rule syncs.
+    pub fn update_if_changed(&self, cfg: EgressConfig) {
+        let mut state = self.shared.state.lock().expect("controller");
+        if state.config == cfg {
+            return;
+        }
         state.replace_config(cfg, &self.shared.marker);
         self.shared.bell.0.notify_one();
     }

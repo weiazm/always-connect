@@ -3,7 +3,59 @@ import Foundation
 extension HelperClient {
     // MARK: - Proxies with Cisco off (DESIGN.md §69.20)
 
-    func syncProxyOnly() { pushDirectDomains() }
+    func syncProxyOnly() {
+        // While attached to a live outdated Helper (e.g. v0.7.33 during upgrade),
+        // avoid pushing legacy-stripped rules that would overwrite its active tunneldns policy (R2-10C).
+        if HelperInstaller.installedHelperOutdated && state != .disconnected { return }
+        pushDirectDomains()
+    }
+
+    /// Refresh `pfConfirmed` (and `oldStateNotice`) when the network is held even
+    /// while the menu-bar panel is closed, so tooltip, Settings, and CLI stay in sync (R2-7A).
+    func refreshPfConfirmed() {
+        guard !AppRole.isSettings, helperAvailable, HelperInstaller.installedHelperMatchesBundle else { return }
+        egressRPC({ $0.getSplitStatus(withReply: $1) }) { [weak self] (text: String?) in
+            guard let self, let text else { return }
+            struct PfCheck: Decodable {
+                var pfConfirmed: Bool?
+                var oldStateNotice: String?
+                var preProtectionFlows: PreProtectionFlows?
+            }
+            guard let decoded = try? JSONDecoder().decode(PfCheck.self, from: Data(text.utf8)) else { return }
+            if self.oldStateNotice != decoded.oldStateNotice { self.oldStateNotice = decoded.oldStateNotice }
+            if let pre = decoded.preProtectionFlows, self.preProtectionFlows != pre {
+                self.preProtectionFlows = pre
+            }
+            self.syncPreProtectionNotice()
+            let confirmed = decoded.pfConfirmed ?? true
+            if self.pfConfirmed != confirmed { self.pfConfirmed = confirmed }
+        }
+    }
+
+    /// On-demand check of pre-protection user-space Skywalk connections (§163),
+    /// called when the panel opens (and while visible only if residuals exist),
+    /// when blocking/VPN starts, or when CLI `status --json` asks. Never polled
+    /// in the background while the panel is closed.
+    func refreshPreProtectionFlows(notifyIfNeeded: Bool = false, completion: (() -> Void)? = nil) {
+        guard !AppRole.isSettings, helperAvailable, HelperInstaller.installedHelperMatchesBundle else {
+            completion?()
+            return
+        }
+        fetchObservability("pre-protection-flows") { [weak self] text in
+            defer { completion?() }
+            guard let self, let text else { return }
+            guard let decoded = try? JSONDecoder().decode(PreProtectionFlows.self, from: Data(text.utf8)) else { return }
+            if self.preProtectionFlows != decoded { self.preProtectionFlows = decoded }
+            self.syncPreProtectionNotice()
+            if notifyIfNeeded,
+               decoded.status == "detected",
+               decoded.userFlowCount > 0,
+               let notice = self.activePreProtectionNotice, !notice.isEmpty,
+               ProfileStore.consumePreProtectionNotification(bootSession: decoded.bootSession ?? "") {
+                Notifier.shared.notifyPreProtectionFlows(notice)
+            }
+        }
+    }
 
     func stopProxyOnly() {
         guard !AppRole.isSettings else { return }
@@ -213,6 +265,8 @@ extension HelperClient {
                 var splitHits: [String]?; var splitAddresses: Int?
                 var splitRunning: Bool?; var splitWarning: String?; var pfError: String?; var dnsNotice: String?
                 var oldStateNotice: String?
+                var pfConfirmed: Bool?
+                var preProtectionFlows: PreProtectionFlows?
                 var dnsHealth: [DNSHealth]?
                 struct Reroute: Decodable { let last: RoutingChange? }
                 var reroute: Reroute?
@@ -224,6 +278,12 @@ extension HelperClient {
             }
             let status = try? JSONDecoder().decode(Status.self, from: Data(text.utf8))
             if self.oldStateNotice != status?.oldStateNotice { self.oldStateNotice = status?.oldStateNotice }
+            if let pre = status?.preProtectionFlows, self.preProtectionFlows != pre {
+                self.preProtectionFlows = pre
+            }
+            self.syncPreProtectionNotice()
+            let confirmed = status?.pfConfirmed ?? true
+            if self.pfConfirmed != confirmed { self.pfConfirmed = confirmed }
             let change = status?.reroute?.last
             let visibleChange = change?.notice == nil ? nil : change
             if self.routingChange != visibleChange { self.routingChange = visibleChange }
@@ -356,12 +416,16 @@ extension HelperClient {
         return ("未生效：" + (proxyOnlyStartupWarning ?? "后台服务没有在执行"), true)
     }
 
-    func sendEgress(_ config: EgressProtection, completion: @escaping (Bool) -> Void) {
+    private func sendEgressDetailed(_ config: EgressProtection, completion: @escaping (Bool?) -> Void) {
         guard let json = config.backgroundServiceJSON, json.utf8.count <= 524_288 else {
             completion(false)
             return
         }
-        egressRPC({ $0.setEgressProtection(json, withReply: $1) }) { completion($0 == true) }
+        egressRPC({ $0.setEgressProtection(json, withReply: $1) }, completion: completion)
+    }
+
+    func sendEgress(_ config: EgressProtection, completion: @escaping (Bool) -> Void) {
+        sendEgressDetailed(config) { completion($0 == true) }
     }
 
     /// New site lists are in place (GeoUpdater, §66.30): the split list
@@ -413,13 +477,21 @@ extension HelperClient {
         let allowed = !config.enabled || settings.isDropProtectionOn
         guard !egressSavePending, previous == nil || previous == stored,
               config.permitsActivation(comparedTo: stored), allowed else { completion(false); return }
+        // Cancel any in-flight proxy-only startup so its captured old egress config
+        // cannot overwrite this update after `sendEgress` succeeds (R2-8C).
+        let startup = proxyOnlyStartup.running
+        proxyOnlyStartup.cancel()
         egressSavePending = true
-        sendEgress(config) { ok in
+        sendEgressDetailed(config) { answer in
             self.egressSavePending = false
+            let ok = answer == true
             if ok {
                 var latest = ProfileStore.loadAppSettings()
                 let stillAllowed = !config.enabled || latest.isDropProtectionOn
                 if !stillAllowed {
+                    let fallback = latest.egressProtection ?? EgressProtection()
+                    self.sendEgress(fallback) { _ in }
+                    if startup && self.state == .disconnected { self.syncProxyOnly() }
                     completion(false)
                     return
                 }
@@ -427,7 +499,15 @@ extension HelperClient {
                 ProfileStore.saveAppSettings(latest, updatingEgress: true)
                 if self.state == .disconnected { self.syncProxyOnly() }
                 self.updateEgressMonitoring()
+            } else if answer == nil && !HelperInstaller.installedHelperOutdated {
+                // 3 s XPC timeout on a matching Helper: the Helper may still apply `config`
+                // asynchronously after the timeout. Re-push the persisted `stored` config so
+                // Helper and UI stay aligned (DESIGN §155).
+                let current = ProfileStore.loadAppSettings().egressProtection ?? stored
+                self.sendEgress(current) { _ in }
             }
+            // The proxies-only start cancelled above has to run again (§175.4).
+            if !ok && startup && self.state == .disconnected { self.syncProxyOnly() }
             completion(ok)
         }
     }

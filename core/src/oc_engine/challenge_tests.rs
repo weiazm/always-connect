@@ -16,6 +16,10 @@ use std::sync::mpsc::Receiver;
 ///             ids and names of their own
 ///   unknown   a prompt that no form explains
 ///   slow      the gateway takes its time to check the code
+///   group     a menu of login groups, asked for before the form is read
+///   half      the same menu, answered from the account; half a line stands
+///             on stderr while the form is read
+///   signalled the question waits; a signal ends the prompt as openconnect's
 const SCRIPT: &str = r#"#!/bin/sh
 root=$(dirname "$0")
 mode=$(cat "$root/mode" 2>/dev/null)
@@ -31,6 +35,17 @@ ask() {
 }
 form='<input type="text" name="username" label="Username:"/><input type="password" name="password" label="Password:"/>'
 case "$mode" in
+group|half)
+    if [ "$mode" = group ]; then printf 'GROUP: [Staff|Ops]:' >&2; else printf 'Please enter your' >&2; fi
+    sleep 0.2
+    printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+    printf '< <config-auth client="vpn" type="auth-request"><auth id="main"><form>%s<select name="group_list" label="GROUP:"><option>Staff</option><option>Ops</option></select></form></auth></config-auth>\n' "$form"
+    if [ "$mode" = group ]; then ask ''; exit 1; fi
+    sleep 0.2
+    printf ' user name.\n' >&2
+    printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+    while [ ! -f "$root/finish" ]; do sleep 0.01; done
+    exit 0 ;;
 unknown)
     printf 'Got HTTP response: HTTP/1.1 200 OK\n'
     printf '< <config-auth client="vpn" type="auth-request"><auth id="main"><form>%s</form></auth></config-auth>\n' "$form"
@@ -110,6 +125,10 @@ else
     printf '< </config-auth>\n'
 fi
 printf 'Response:' >&2
+if [ "$mode" = signalled ]; then
+    trap "printf '\nfgets (stdin): Interrupted system call\n' >&2; exit 1" TERM HUP
+    while :; do sleep 0.01; done
+fi
 if ! read -r answer; then
     printf '\nfgets (stdin): Inappropriate ioctl for device\n' >&2
     exit 1
@@ -315,6 +334,29 @@ fn a_manual_stop_retires_a_pending_question() {
     assert!(!f.dir.join("answer").exists());
 }
 
+/// CI 52948727756: openconnect was gone before the engine took the stop, and
+/// the exit was read as a refused password (§181). `keep_session` is how a
+/// change of account, server or settings ends the session it replaces.
+#[test]
+fn a_stop_while_the_code_is_asked_for_is_never_a_refused_login() {
+    for keep_session in [false, true] {
+        let f = Fixture::new("signalled", None);
+        f.engine.start();
+        assert!(wait_until(|| f.question().is_some()));
+        let before = f.details.lock().unwrap().len();
+        f.engine.hold_stops_until_the_exit_is_handled();
+        f.engine.stop(keep_session, true);
+        assert!(f.stopped.recv_timeout(Duration::from_secs(5)).is_ok());
+        assert_eq!(f.terminal.try_iter().collect::<Vec<_>>(), [Terminal::StoppedManual as i32], "one end, and it is the user's");
+        assert_eq!(f.details.lock().unwrap()[before..], [String::new()], "nothing about a password or a code");
+        assert!(f.stopped.try_recv().is_err(), "whoever waited for the stop hears of it once");
+        let core = f.engine.shared.core.lock().unwrap();
+        assert_eq!(core.last_error, None);
+        assert_eq!(core.attempts, 1);
+        assert!(!f.dir.join("manual-disconnect").exists());
+    }
+}
+
 /// Every reply ends the wait for input: one that cannot be read must not
 /// leave openconnect asking for the password for ever, with the network
 /// blocked around it.
@@ -383,6 +425,19 @@ fn a_prompt_no_form_explains_still_stops_at_once() {
     assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::AuthFailure as i32));
     assert!(f.dir.join("eof").exists() && !f.saw(challenge::CHALLENGE_DETAIL));
     assert_eq!(f.engine.shared.core.lock().unwrap().last_error.as_deref(), Some(LOGIN_EXTRA_INPUT));
+}
+
+/// The prompt and its form come through different pipes. With the prompt read
+/// first the login waited 30 s, then blamed an unsupported question (§181.1).
+#[test]
+fn a_login_group_is_asked_for_at_once_whichever_is_read_first() {
+    let f = Fixture::new("group", None);
+    f.engine.start();
+    assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::AuthFailure as i32));
+    assert_eq!(f.engine.shared.core.lock().unwrap().last_error.as_deref(), Some(LOGIN_NEED_GROUP));
+    let f = Fixture::new("half", None);
+    f.engine.start();
+    assert!(wait_until(|| f.engine.shared.core.lock().unwrap().hook_fired), "half a line is no question");
 }
 
 #[test]
@@ -490,11 +545,11 @@ fn single_line_challenge_xml_also_opens_and_connects() {
 fn the_answer_is_masked_like_the_password() {
     assert_eq!(redact("> <auth><answer>123456</answer></auth>"), "> <auth><answer>***</answer></auth>");
     assert_eq!(
-        redact("> <config-auth><auth><username>staff</username><password>p</password><otp>1</otp><x></x></auth></config-auth>"),
-        "> <config-auth><auth><username>staff</username><password>***</password><otp>***</otp><x>***</x></auth></config-auth>"
+        redact("> <config-auth><auth><username>staff</username><password>p</password><otp>1</otp><x></x><y>secret</y></auth></config-auth>"),
+        "> <config-auth><auth><username>staff</username><password>***</password><otp>***</otp><x></x><y>***</y></auth></config-auth>"
     );
     assert_eq!(redact("< <auth><message>Hi</message></auth>"), "< <auth><message>Hi</message></auth>", "the gateway's words stay");
-    assert_eq!(redact("> <auth><broken>1"), "> <auth><broken>1", "no panic on half a line");
+    assert_eq!(redact("> <auth><broken>1"), "> <auth><broken>***", "no panic on half a line and unclosed auth tag stays fail-closed");
     for text in [challenge::CHALLENGE_DETAIL, LOGIN_CHALLENGE_REJECTED, LOGIN_PASSWORD_OR_CODE_REJECTED, LOGIN_CHALLENGE_TIMEOUT,
         LOGIN_CLIENT_CERT_FAILED, LOGIN_NEED_GROUP, LOGIN_SSO, LOGIN_POSTURE, LOGIN_SECOND_CERT, LOGIN_NEW_PASSWORD] {
         assert_eq!(crate::diagnostics::detail(&serde_json::json!(text)), text);
@@ -505,4 +560,209 @@ impl Core {
     fn info_challenge_cleared(&self) -> bool {
         self.challenge.pending.is_none() && !self.challenge.open()
     }
+}
+
+#[test]
+fn round2_challenge_remaining_mutants_killed() {
+    use std::process::{Command, Stdio};
+
+    // 1. decode_entities (279..282) & form_text identical error/message (213:41) & read_form multi-input after sent (198:39)
+    // plus reply_end (112:33) & sent_fields (313..332).
+    assert_eq!(reply_end("<auth>hi</auth>"), Some("<auth>hi</auth>".len()));
+    assert_eq!(reply_end("<config-auth><auth/></config-auth>"), Some("<config-auth><auth/></config-auth>".len()));
+    assert!(sent_fields("</auth><auth>").is_empty());
+    assert!(sent_fields("<auth></auth>").is_empty());
+    let parsed_fields = sent_fields("<auth><></x><self/><aa>11</aa><bb>22</bb></auth>");
+    assert_eq!(parsed_fields.len(), 2);
+    assert_eq!(parsed_fields[0].0, "aa");
+    assert_eq!(&"<auth><></x><self/><aa>11</aa><bb>22</bb></auth>"[parsed_fields[0].1.clone()], "11");
+    assert_eq!(parsed_fields[1].0, "bb");
+    assert_eq!(&"<auth><></x><self/><aa>11</aa><bb>22</bb></auth>"[parsed_fields[1].1.clone()], "22");
+
+    assert_eq!(decode_entities("&lt;&gt;&quot;&apos;&amp;"), "<>\"'&");
+    assert_eq!(
+        form_text("<auth><error>Same notice</error><message>Same notice</message></auth>").as_deref(),
+        Some("Same notice")
+    );
+    let mut seen = vec![Input { name: "password".into(), label: "Password".into(), secret: true }];
+    let two_after_sent = read_form(
+        r#"<auth id="challenge"><message>Verify</message><input type="text" name="a" label="First:"/><input type="text" name="b" label="Second:"/></auth>"#,
+        true,
+        &mut seen,
+    );
+    assert_eq!(
+        two_after_sent,
+        Form::Questions(vec!["Verify\nFirst".into(), "Verify\nSecond".into()])
+    );
+    let one_after_sent = read_form(
+        r#"<auth id="challenge"><message>Verify</message><input type="text" name="a" label="First:"/></auth>"#,
+        true,
+        &mut seen,
+    );
+    assert_eq!(one_after_sent, Form::Questions(vec!["Verify".into()]));
+
+    // Helper Engine for direct Core/Shared state tests (no openconnect spawn needed).
+    let dir = tempfile::tempdir().unwrap();
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(60),
+        pfctl: None,
+    }));
+    let engine = Engine::new(
+        Config {
+            no_routes: true,
+            test_active: true,
+            support_dir: dir.path().to_string_lossy().into_owned(),
+            boot_session: "B1".into(),
+            script_path: "/usr/bin/true".into(),
+            ..Config::default()
+        },
+        Hooks {
+            state: Box::new(|_, _| {}),
+            terminal: Box::new(|_| {}),
+            network_available: Box::new(|| true),
+            physical_network: Box::new(|_| None),
+            local_dns: Box::new(|_| vec![]),
+            system_roots: Box::new(|| None),
+            verify_bundled_code: Box::new(|_| false),
+            stopped: Box::new(|| {}),
+        },
+        guard,
+    );
+
+    let spawn_cat = || {
+        let mut cmd = Command::new("/bin/cat");
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = crate::child_io::spawn(&mut cmd).unwrap();
+        let stdin = child.stdin.take().unwrap();
+        (child, stdin)
+    };
+
+    {
+        let mut c = engine.shared.core.lock().unwrap();
+        // 2. input_limit (573:9) & challenge_wait_secs (581:9) defaults when test overrides are None.
+        assert_eq!(c.input_limit(12.5), 12.5);
+        assert_eq!(c.challenge_wait_secs(), CHALLENGE_WAIT_SECS);
+
+        // 3. observe_auth_reply: multi-line accumulation (419:12), group_menu detection (426:38, 427:64),
+        // Form::Plain closes stdin only when sent == true (449:32).
+        let (mut cat1, stdin1) = spawn_cat();
+        c.challenge.stdin = Some(stdin1);
+        c.credential_sent_in_attempt = false;
+        engine.shared.observe_auth_reply(&mut c, "< <config-auth>");
+        engine.shared.observe_auth_reply(&mut c, "< <auth id=\"main\"><form><select name=\"group_list\"><option>Staff</option></select></form></auth></config-auth>");
+        assert!(c.challenge.group_menu, "group_list select before sent must set group_menu");
+        assert!(c.challenge.stdin.is_some(), "Form::Plain before sent must keep stdin open");
+
+        // Non-group_list select clears group_menu.
+        engine.shared.observe_auth_reply(&mut c, "< <config-auth><auth id=\"main\"><form><select name=\"realm\"><option>A</option></select></form></auth></config-auth>");
+        assert!(!c.challenge.group_menu);
+        assert!(c.challenge.stdin.is_some());
+
+        // After sent == true, Form::Plain closes stdin and does not set group_menu.
+        c.credential_sent_in_attempt = true;
+        engine.shared.observe_auth_reply(&mut c, "< <config-auth><auth id=\"main\"><form><select name=\"group_list\"><option>Staff</option></select></form></auth></config-auth>");
+        assert!(!c.challenge.group_menu);
+        assert!(c.challenge.stdin.is_none(), "Form::Plain after sent must close stdin");
+        let _ = cat1.wait();
+
+        // 4. observe_prompt (462:40, 471:19) & challenge_timer (534:58).
+        let (mut cat2, stdin2) = spawn_cat();
+        c.challenge.stdin = Some(stdin2);
+        c.challenge.pending = None;
+        c.challenge.prompt_check = false;
+        c.challenge.group_menu = false;
+        c.err_buffer.clear();
+        engine.shared.observe_prompt(&mut c);
+        assert!(!c.challenge.prompt_check, "empty err_buffer must not arm prompt_check");
+        c.err_buffer = "Prompt:".into();
+        c.challenge.pending = Some("Already asked".into());
+        engine.shared.observe_prompt(&mut c);
+        assert!(!c.challenge.prompt_check, "pending question must not arm prompt_check");
+        c.challenge.pending = None;
+        engine.shared.observe_prompt(&mut c);
+        assert!(c.challenge.prompt_check);
+        let tok1 = c.tokens[Timer::Challenge as usize];
+        assert_ne!(tok1, 0);
+        engine.shared.observe_prompt(&mut c);
+        assert_eq!(c.tokens[Timer::Challenge as usize], tok1, "second observe_prompt while prompt_check=true must not re-arm");
+
+        // challenge_timer when prompt_check=true and err_buffer empty keeps stdin open and re-arms.
+        c.err_buffer.clear();
+        engine.shared.challenge_timer(&mut c);
+        assert!(c.challenge.stdin.is_some());
+        assert!(!c.challenge.prompt_check);
+        // challenge_timer when prompt_check=true and err_buffer non-empty closes stdin.
+        c.challenge.prompt_check = true;
+        c.err_buffer = "Still waiting:".into();
+        engine.shared.challenge_timer(&mut c);
+        assert!(c.challenge.stdin.is_none());
+        let _ = cat2.wait();
+
+        // 5. carries_login_input (481..484).
+        c.challenge.login = vec![Input { name: "passcode".into(), label: String::new(), secret: true }];
+        c.challenge.answer_fields = vec!["username".into(), "otp".into()];
+        c.challenge.answered = false;
+        assert!(!Shared::carries_login_input(&c, "password=secret")); // missing "> "
+        assert!(Shared::carries_login_input(&c, "> <auth><password>s</password></auth>"));
+        assert!(Shared::carries_login_input(&c, "> <auth><passcode>s</passcode></auth>"));
+        assert!(!Shared::carries_login_input(&c, "> <auth><otp>123</otp></auth>"), "answered=false must return false for answer_fields");
+        c.challenge.answered = true;
+        assert!(Shared::carries_login_input(&c, "> <auth><otp>123</otp></auth>"));
+        assert!(!Shared::carries_login_input(&c, "> <auth><username>alice</username></auth>"), "username must never count as challenge answer");
+        assert!(!Shared::carries_login_input(&c, "> <auth><other>1</other></auth>"));
+
+        // 6. challenge_asked cancels ApprovalTimeout only when state == AwaitingApproval (489:27).
+        c.tokens[Timer::ApprovalTimeout as usize] = 42;
+        c.driver.state = SessionStatus::Connecting;
+        engine.shared.challenge_asked(&mut c, "Code?".into());
+        assert_eq!(c.tokens[Timer::ApprovalTimeout as usize], 42);
+        c.driver.state = SessionStatus::AwaitingApproval;
+        engine.shared.challenge_asked(&mut c, "Code2?".into());
+        assert_eq!(c.tokens[Timer::ApprovalTimeout as usize], 0);
+
+        // 7. answer_challenge guards in isolation (504:62).
+        let (mut cat3, stdin3) = spawn_cat();
+        let alive = Arc::new(AtomicBool::new(true));
+        c.child = Some(Child { pid: cat3.id() as i32, generation: 1, alive: alive.clone() });
+        c.challenge.stdin = Some(stdin3);
+        c.challenge.pending = None;
+        c.stop_requested = false;
+        assert!(!engine.shared.answer_challenge(&mut c, "123456"), "no pending must fail");
+        c.challenge.pending = Some("Code?".into());
+        c.stop_requested = true;
+        assert!(!engine.shared.answer_challenge(&mut c, "123456"), "stop_requested must fail");
+        c.stop_requested = false;
+        alive.store(false, Ordering::SeqCst);
+        assert!(!engine.shared.answer_challenge(&mut c, "123456"), "dead child must fail");
+        alive.store(true, Ordering::SeqCst);
+        assert!(engine.shared.answer_challenge(&mut c, "123456"), "all preconditions met must succeed");
+
+        // 8. sent_fields 317:89 (at + i -> at - i): leading space inside <auth> sets i=1.
+        let names: Vec<&str> = challenge::sent_fields("> <auth> <otp>123</otp></auth>")
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, vec!["otp"]);
+
+        // 9. MAX_REPLY_BYTES 43:35 (16*1024 vs 16+1024=1040): while stdin is open, an
+        // unclosed multi-line reply > 1200 bytes is kept in c.challenge.reply without truncation.
+        c.challenge.reply.clear();
+        let pad = "x".repeat(1400);
+        let big_reply = format!("< <config-auth><message>{pad}</message>");
+        assert!(big_reply.len() > 1200);
+        engine.shared.observe_auth_reply(&mut c, &big_reply);
+        assert!(
+            c.challenge.reply.len() > 1200,
+            "reply > 1040 bytes must not be truncated by MAX_REPLY_BYTES (got len={})",
+            c.challenge.reply.len()
+        );
+        c.challenge.stdin = None;
+        c.child = None;
+        let _ = cat3.wait();
+    }
+    engine.stop(false, false);
 }

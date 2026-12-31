@@ -218,6 +218,12 @@ fn guard() -> Option<std::sync::Arc<network_guard::Guard>> {
     network_guard::shared()
 }
 
+/// The service's regular check: picks up a grace clock whose thread could not start.
+#[no_mangle]
+pub extern "C" fn ac_guard_check_grace() {
+    if let Some(g) = guard() { g.check_grace(); }
+}
+
 /// Sets up the process's gate once (later calls change nothing).
 /// `pfctl` null = no pfctl on this host. `grace_expired` runs on its own
 /// thread when a hold outlived its last App.
@@ -242,6 +248,15 @@ pub extern "C" fn ac_guard_init(support_dir: *const c_char, boot: *const c_char,
 pub extern "C" fn ac_guard_old_state_notice_json() -> *mut c_char {
     guard().and_then(|g| g.old_state_notice())
         .map(|notice| owned(serde_json::Value::String(notice).to_string()))
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Cached sanitized snapshot of pre-protection Skywalk user-space flows
+/// (§163), O(1) without spawning any subprocess.
+#[no_mangle]
+pub extern "C" fn ac_skywalk_residuals_json() -> *mut c_char {
+    crate::skywalk_residuals::cached_snapshot_json()
+        .map(owned)
         .unwrap_or(std::ptr::null_mut())
 }
 
@@ -330,6 +345,16 @@ pub extern "C" fn ac_guard_enable_drop_protection() {
     }
 }
 
+/// Test-only explicit opt-in for stand-in system tools (DESIGN §145.2).
+/// Compiled ONLY when `--features test-stubs` is passed by a test harness;
+/// absent from all production App, Helper and CLI binaries.
+#[cfg(feature = "test-stubs")]
+#[no_mangle]
+pub extern "C" fn ac_test_set_tool_root(path: *const c_char) -> u32 {
+    let root = c_str(path).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+    u32::from(crate::child_io::set_test_tool_root(root))
+}
+
 #[no_mangle]
 pub extern "C" fn ac_guard_is_holding_locked() -> bool {
     guard().is_some_and(|g| g.is_holding_locked())
@@ -338,6 +363,11 @@ pub extern "C" fn ac_guard_is_holding_locked() -> bool {
 #[no_mangle]
 pub extern "C" fn ac_guard_is_blocking_own_snapshot() -> bool {
     guard().is_some_and(|g| g.is_blocking_own_snapshot())
+}
+
+#[no_mangle]
+pub extern "C" fn ac_guard_is_confirmed_snapshot() -> bool {
+    guard().map_or(true, |g| g.is_confirmed_snapshot())
 }
 
 /// {"holder":..,"inputs":{..}} or null.

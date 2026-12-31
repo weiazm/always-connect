@@ -30,7 +30,7 @@ LAST=$(grep -E "udp channel to gateway ready|closed after" ~/Library/Logs/Always
 check "UDP (DTLS) channel up on the current session" "$(echo "$LAST" | grep -q "udp channel to gateway ready" && echo yes || echo no)"
 
 echo "== listed names go direct"
-for name in "${DIRECT[@]}"; do
+for name in ${DIRECT[@]+"${DIRECT[@]}"}; do
     ip=$(dig @127.0.0.1 +time=3 +tries=1 +short "$name" A | grep -E '^[0-9.]+$' | head -1)
     i=$(ifc "$ip")
     t=$(curl -s -m 8 -o /dev/null -w '%{http_code} %{time_total}s' "https://$name/" || true)
@@ -38,7 +38,7 @@ for name in "${DIRECT[@]}"; do
 done
 
 echo "== other names stay in the tunnel"
-for name in "${TUNNEL[@]}"; do
+for name in ${TUNNEL[@]+"${TUNNEL[@]}"}; do
     ip=$(dig @127.0.0.1 +time=3 +tries=1 +short "$name" A | grep -E '^[0-9.]+$' | head -1)
     i=$(ifc "$ip")
     t=$(curl -s -m 8 -o /dev/null -w '%{http_code} %{time_total}s' "https://$name/" || true)

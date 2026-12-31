@@ -30,8 +30,9 @@
 //! only for that (challenge.rs).
 //!
 //! One event thread owns the state; openconnect's two output pipes have
-//! reader threads, its exit a waiter thread; timers are short sleeping
-//! threads that post an event. Idle between sessions it wakes for nothing
+//! reader threads, its exit a waiter thread; a single timer scheduler thread
+//! per engine (with engine-loop fallback on spawn failure, §158) posts
+//! scheduled events in deadline order and exits immediately on engine stop. Idle between sessions it wakes for nothing
 //! but routing changes (the physical-network follow of a split session).
 
 use crate::dns_forwarder::{self, Forwarder, Upstreams};
@@ -45,7 +46,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use crate::lock_order::{LockRank, OrderedMutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) mod challenge;
@@ -54,7 +56,9 @@ mod direct_gate;
 mod hand_back;
 mod inbox;
 mod lifecycle;
+mod redact;
 mod split;
+mod timer;
 
 // MARK: - Configuration and hooks
 
@@ -107,6 +111,21 @@ pub struct Config {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) test_input_limit: Option<f64>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_transient_max_attempts: Option<u32>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_transient_window: Option<Duration>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_transient_password_cooldown: Option<Duration>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_retry_after_cap: Option<f64>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_backoff_cap: Option<f64>,
     /// TestSeam's stand-in openconnect, when test_active.
     pub test_openconnect: Option<String>,
     pub boot_session: String,
@@ -292,6 +311,11 @@ const LOGIN_PASSWORD_OR_CODE_REJECTED: &str = "密码或验证码没有通过，
 const LOGIN_CHALLENGE_TIMEOUT: &str = "没有及时输入验证码，已停止登录。请重新连接";
 const LOGIN_CONFIG_TIMEOUT: &str = "登录已通过，但配置 Cisco 网络超时，正在保留会话重试";
 const LOGIN_CONFIG_REPEATED: &str = "登录已通过，但连续配置 Cisco 网络失败（可能有其他 VPN 占用路由或网络不稳定），正在重试";
+pub(crate) const LOGIN_SERVER_UNAVAILABLE: &str = "VPN 服务器暂时不可用，正在重试";
+/// An engine whose hold on the network went to another connection (§171).
+const LOGIN_SUPERSEDED: &str = "这次登录已经失效，请重新连接";
+/// Time for the stop of a really replaced engine to arrive.
+const SUPERSEDED_RECHECK_SECS: f64 = 2.0;
 
 /// Whom to connect to after an attempt that never reached the tunnel, and
 /// whether that is the gateway. With no gateway address known, connecting to
@@ -332,6 +356,8 @@ pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
         LOGIN_CHALLENGE_TIMEOUT,
         LOGIN_CONFIG_TIMEOUT,
         LOGIN_CONFIG_REPEATED,
+        LOGIN_SERVER_UNAVAILABLE,
+        LOGIN_SUPERSEDED,
     ]
         .into_iter().find(|label| *label == detail)
 }
@@ -382,6 +408,7 @@ enum Event {
     Barrier(mpsc::Sender<()>),
     Availability(bool),
     OfflineDeadline(u64),
+    OfflineRecheck(u64),
     Release,
     Egress(crate::egress_control::EgressConfig),
     /// The same, already in force in the controller (a country the user allowed).
@@ -400,25 +427,7 @@ type Errand = dyn FnOnce(&Arc<Shared>, &mut Core) + Send;
 /// request carries; each search resumes after the mask (the key stays in the
 /// string).
 pub fn redact(line: &str) -> String {
-    let mut out = line.to_string();
-    for key in ["webvpncontext=", "webvpn="] {
-        let mut from = 0;
-        while let Some(i) = out[from..].find(key) {
-            let start = from + i + key.len();
-            let end = out[start..].find([';', ' ', '\t']).map(|e| start + e).unwrap_or(out.len());
-            out.replace_range(start..end, "***");
-            from = start + 3;
-        }
-    }
-    let mut from = 0;
-    while let Some(i) = out[from..].find("<password>") {
-        let open_end = from + i + "<password>".len();
-        let Some(j) = out[open_end..].find("</password>") else { break };
-        out.replace_range(open_end..open_end + j, "***");
-        from = open_end + 3;
-    }
-    let out = challenge::mask_request(&out);
-    crate::split_proxy::uri::redact_uris(&out)
+    redact::redact_single(line)
 }
 
 /// The CSTP CONNECT's `Cookie: webvpn=<value>`; never "<elided>".
@@ -446,19 +455,26 @@ pub fn bundled_is_trusted(file: &str) -> bool {
     bundled_private_file(Path::new(file)) && is_executable(file)
 }
 
-fn bundled_private_file(path: &Path) -> bool {
+fn private_file_under(path: &Path, root: &Path, expected_uid: u32, check_above_root: bool) -> bool {
     use std::os::unix::fs::MetadataExt;
-    if !path.is_absolute() || !path.starts_with(BUNDLED_DIR) {
+    if !path.is_absolute() || !path.starts_with(root) {
         return false;
     }
     for (index, cursor) in path.ancestors().enumerate() {
         let Ok(meta) = std::fs::symlink_metadata(cursor) else { return false };
         let expected_type = if index == 0 { meta.is_file() } else { meta.is_dir() };
-        if !expected_type || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        if !expected_type || meta.uid() != expected_uid || meta.mode() & 0o022 != 0 {
             return false;
+        }
+        if !check_above_root && cursor == root {
+            break;
         }
     }
     true
+}
+
+fn bundled_private_file(path: &Path) -> bool {
+    private_file_under(path, Path::new(BUNDLED_DIR), 0, true)
 }
 
 fn verify_openconnect_bundle(verify: &BundledCodeVerifier) -> bool {
@@ -516,6 +532,61 @@ pub fn local_network_held_locked(support: &Path) -> bool {
     network_guard::shared().is_some_and(|g| g.is_holding_locked()) || crate::route_owner::held(support)
 }
 
+/// Restore routes, tunnel DNS and proxy redirect left by a wedged/killed
+/// session WITHOUT releasing PF / NetworkGuard, so drop protection stays armed
+/// across an abandoned-engine handover (DESIGN §156, R2-9A).
+pub fn restore_routes_keeping_guard(support: &Path, boot: Option<&str>, test_active: bool, proxy_only_active: bool) {
+    let result = crate::route_owner::restore_at_start(support, boot, test_active);
+    if result != "none" {
+        network_guard::log(&format!("route journal on handover: {result}"));
+    }
+    // A running proxy-only session owns this route and redirect now.
+    if proxy_only_active { return; }
+    crate::split_proxy::redirect::release_handover();
+    let proxied = crate::route_owner::proxy::restore(&support.join(PROXY_ROUTES), boot, test_active);
+    if proxied != "none" {
+        network_guard::log(&format!("proxy route on handover: {proxied}"));
+    }
+}
+
+/// Bounded retries when PF is already clear and only `route-ledger` remains
+/// after the last App leaves (DESIGN §153.3, R2-11A).
+pub const IDLE_LEDGER_RETRY_LIMIT: u32 = 3;
+
+/// Decide one background-service idle-exit tick:
+/// - `0`: wait (counters updated)
+/// - `1`: exit cleanly (normal idle reached >= 2 ticks)
+/// - `2`: retry `undoJournalAtStart` (PF clear, only route-ledger remains)
+/// - `3`: exit keeping route-ledger on disk after `IDLE_LEDGER_RETRY_LIMIT` retries
+pub fn idle_exit_step(
+    session_idle: bool,
+    pf_held: bool,
+    ledger_held: bool,
+    idle_checks: &mut u32,
+    ledger_retries: &mut u32,
+    allow_ledger_retry: bool,
+) -> u32 {
+    if !session_idle || pf_held {
+        *idle_checks = 0;
+        *ledger_retries = 0;
+        return 0;
+    }
+    if !ledger_held {
+        *ledger_retries = 0;
+        *idle_checks = idle_checks.saturating_add(1);
+        return if *idle_checks >= 2 { 1 } else { 0 };
+    }
+    *idle_checks = 0;
+    if !allow_ledger_retry {
+        return 0;
+    }
+    if *ledger_retries < IDLE_LEDGER_RETRY_LIMIT {
+        *ledger_retries += 1;
+        return 2;
+    }
+    3
+}
+
 /// Release with no engine running (§20.4, §25.2, §30.1): the gate, the
 /// split's routes of the session that left the set, and — only when an
 /// own session changed routes — the script's restore.
@@ -523,17 +594,7 @@ pub fn restore_without_engine(reason: &str, support: &Path, boot: Option<&str>, 
     if let Some(g) = network_guard::shared() {
         g.release(None, reason);
     }
-    let result = crate::route_owner::restore_at_start(support, boot, test_active);
-    if result != "none" {
-        network_guard::log(&format!("route journal on release: {result}"));
-    }
-    // A running proxy-only session owns this route and redirect now.
-    if proxy_only_active { return; }
-    crate::split_proxy::redirect::release_handover();
-    let proxied = crate::route_owner::proxy::restore(&support.join(PROXY_ROUTES), boot, test_active);
-    if proxied != "none" {
-        network_guard::log(&format!("proxy route on release: {proxied}"));
-    }
+    restore_routes_keeping_guard(support, boot, test_active, proxy_only_active);
 }
 
 fn state_code(s: SessionStatus) -> i32 {
@@ -600,6 +661,8 @@ pub(super) struct LiveChild {
     pub(super) alive: Arc<AtomicBool>,
     pub(super) has_tunnel: bool,
     pub(super) stop_signaled: bool,
+    /// No thread could start to end this child if it ignores the signal (§169).
+    pub(super) kill_unarmed: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -619,14 +682,19 @@ struct DirectRetry { until:Instant, delay:Duration }
 /// changes come back as events, and answering those with another try is how
 /// a route that would not settle was written four times a second (§134.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct NetworkFacts { path: Option<(String, String)>, dns: Vec<String>, tunnel_present: bool }
+struct NetworkFacts {
+    path: Option<(String, String)>,
+    local_ip: Option<std::net::Ipv4Addr>,
+    dns: Vec<String>,
+    tunnel_present: bool,
+}
 
 /// The one place that says when unfinished work is tried again.
 #[derive(Default)]
-struct Repair { failures: u32, next: Option<Instant> }
+pub(crate) struct Repair { failures: u32, next: Option<Instant> }
 impl Repair {
     /// 1, 2, 4 … 60 s after the n-th try in a row that left something open.
-    fn pause(failures: u32) -> Duration {
+    pub(crate) fn pause(failures: u32) -> Duration {
         Duration::from_secs(1u64.checked_shl(failures.saturating_sub(1)).unwrap_or(60).clamp(1, 60))
     }
 }
@@ -682,6 +750,8 @@ struct Core {
     generation: u64,
     stop_requested: bool,
     network: crate::offline::Gate,
+    offline_recheck_epoch: u64,
+    offline_recheck_step: u32,
     resume_after_exit: bool,
     hook_fired: bool,
     certificate_incident: u64,
@@ -696,10 +766,27 @@ struct Core {
     transport_error: Option<&'static str>,
     fed: Credential,
     cookie_fallback_used: bool,
-    /// The gateway answered this attempt's tunnel request (§125.1).
-    gateway_answered: bool,
+    /// One-shot override: run the next spawn with password while keeping the
+    /// old `session.json` intact on disk until a fresh cookie is actually saved.
+    force_password_once: bool,
+    /// True while the current password attempt was initiated as a transient-503
+    /// probe (so if login itself returns 503 we preserve the old session and
+    /// enforce the 10-minute cooldown).
+    transient_password_in_flight: bool,
+    /// True if `capture_cookie` saved a fresh cookie during the current attempt.
+    captured_cookie_in_attempt: bool,
+    /// Timestamp of the last transient-503 password probe whose login endpoint
+    /// itself returned a transient error (enforces 10-minute cooldown).
+    transient_password_attempted_at: Option<Instant>,
+    /// Classification of the gateway's answer on this attempt (§125.1, §151).
+    gateway_reply: hand_back::GatewayReply,
+    /// Optional Retry-After delay (seconds, already capped) observed in this attempt (§151).
+    gateway_retry_after: Option<f64>,
     /// First of the attempts on the saved session that got no answer.
     silent_since: Option<Instant>,
+    /// Consecutive transient gateway-error window & count on the saved session (§151).
+    transient_since: Option<Instant>,
+    transient_attempts: u32,
     /// Shared flag set while the App waits for the user to allow the client
     /// certificate's private key in the macOS keychain (DESIGN.md §137, F-16).
     key_permission_waiting: Arc<AtomicBool>,
@@ -712,6 +799,8 @@ struct Core {
     manual_flag_installed: bool,
     out_buffer: Vec<u8>,
     err_buffer: Vec<u8>,
+    out_redactor: redact::StreamRedactor,
+    err_redactor: redact::StreamRedactor,
     tail: Vec<String>,
     /// The last transport event logged, to keep a retry loop quiet (§114).
     transport_logged: Option<(String, Instant)>,
@@ -748,6 +837,11 @@ struct Core {
     /// Proxied sites (§69) while the split runs with proxy rules.
     proxy: Option<crate::split_proxy::RedirectSession>,
     physical_gateway: Option<String>,
+    physical_local_ip: Option<std::net::Ipv4Addr>,
+    addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget,
+    stale_route_failures: u8,
+    #[cfg(test)]
+    pub(super) reroute_log: Arc<Mutex<Vec<&'static str>>>,
     local_dns: Vec<String>,
     routed_networks: HashSet<String>,
     network_routes_error: Option<String>,
@@ -780,6 +874,8 @@ struct Core {
     route_error: Option<String>,
     /// Attempts in a row that ended before the connect hook (§81).
     unhooked_attempts: u32,
+    /// The previous start found the network hold given away (§171).
+    superseded_once: bool,
     path_probe: Option<u64>,
     last_probe_reachable: Option<bool>,
     /// Probes in a row the gateway did not answer through this router, and
@@ -805,7 +901,7 @@ struct Core {
 }
 
 pub struct Shared {
-    core: Mutex<Core>,
+    core: OrderedMutex<Core>,
     hooks: Hooks,
     guard: Arc<Guard>,
     routes: DirectRoutes,
@@ -814,13 +910,18 @@ pub struct Shared {
     proxy_routes: DirectRoutes,
     holder: String,
     inbox: inbox::Inbox,
+    timers: timer::TimerScheduler,
     /// Where DNS answers meet the direct routes, without this thread.
     gate: direct_gate::DirectGate,
     /// The running child, for stop/kill_child from another thread (§141).
-    child_pid: Mutex<Option<LiveChild>>,
+    child_pid: OrderedMutex<Option<LiveChild>>,
     /// Set atomically by Engine::stop so an in-flight network refresh aborts
     /// before touching routes or PF again (§141).
     stopping: AtomicBool,
+    /// Set by Engine::kill_child when stop was already requested (forced timeout
+    /// fallback): any late finish_manual_stop only cleans up in-process handles
+    /// and never touches shared routes, PF, reroute, or manual-disconnect.
+    abandoned: AtomicBool,
     /// Latest requested drop-protection toggle so rapid off->on / on->off->on
     /// sequences skip stale intermediate events (§144.4).
     drop_protection_epoch: AtomicU64,
@@ -829,19 +930,24 @@ pub struct Shared {
     timer_seq: AtomicU64,
     /// The last state and detail handed to the service: an unchanged one is
     /// not handed again (§80; a stuck retry once wrote ~5 lines a second).
-    last_report: Mutex<Option<(i32, String, bool)>>,
+    last_report: OrderedMutex<Option<(i32, String, bool)>>,
     /// What the service reads, published before every callback: the
     /// callbacks may read it, and must never wait for the core.
-    info: Mutex<Info>,
+    info: OrderedMutex<Info>,
     /// The gate's controller while egress protection runs (§66.5), outside
     /// the core so status and set-up probes never wait for it.
-    egress: Mutex<Option<crate::egress_control::Controller>>,
+    egress: OrderedMutex<Option<crate::egress_control::Controller>>,
     egress_probe: Mutex<Option<crate::egress_control::ProbeHook>>,
     key_permission_waiting: Arc<AtomicBool>,
     #[cfg(test)]
     clock: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
     #[cfg(test)]
     awake_clock: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
+    #[cfg(test)]
+    local_ip_hook: Mutex<Option<Arc<dyn Fn(&str) -> Option<std::net::Ipv4Addr> + Send + Sync>>>,
+    /// The caller of a stop held up right after the signal (§181).
+    #[cfg(test)]
+    after_stop_signal: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 pub struct Engine {
@@ -861,7 +967,7 @@ impl Engine {
         let key_permission_waiting = Arc::new(AtomicBool::new(false));
         let drop_protection_initial = config.drop_protection;
         let shared = Arc::new(Shared {
-            core: Mutex::new(Core {
+            core: OrderedMutex::new(LockRank::OcEngineCore, Core {
                 respawn_waiting: false,
                 respawn_deadline_ms: None,
                 respawn_epoch: 0,
@@ -872,6 +978,8 @@ impl Engine {
                 generation: 0,
                 stop_requested: false,
                 network: crate::offline::Gate::default(),
+                offline_recheck_epoch: 0,
+                offline_recheck_step: 0,
                 resume_after_exit: false,
                 hook_fired: false,
                 certificate_incident: 0,
@@ -885,8 +993,15 @@ impl Engine {
                 transport_error: None,
                 fed: Credential::Password,
                 cookie_fallback_used: false,
-                gateway_answered: false,
+                force_password_once: false,
+                transient_password_in_flight: false,
+                captured_cookie_in_attempt: false,
+                transient_password_attempted_at: None,
+                gateway_reply: hand_back::GatewayReply::None,
+                gateway_retry_after: None,
                 silent_since: None,
+                transient_since: None,
+                transient_attempts: 0,
                 key_permission_waiting: Arc::clone(&key_permission_waiting),
                 gave_back_in_login: false,
                 attempts: 0,
@@ -895,6 +1010,8 @@ impl Engine {
                 manual_flag_installed: false,
                 out_buffer: Vec::new(),
                 err_buffer: Vec::new(),
+                out_redactor: redact::StreamRedactor::default(),
+                err_redactor: redact::StreamRedactor::default(),
                 tail: Vec::new(),
                 transport_logged: None,
                 credential_sent_at_ms: None,
@@ -924,6 +1041,11 @@ impl Engine {
                 reroute: None,
                 proxy: None,
                 physical_gateway: None,
+                physical_local_ip: None,
+                addr_refresh_budget: crate::route_owner::local_addr::RouteRefreshBudget::default(),
+                stale_route_failures: 0,
+                #[cfg(test)]
+                reroute_log: Arc::new(Mutex::new(Vec::new())),
                 local_dns: Vec::new(),
                 routed_networks: HashSet::new(),
                 network_routes_error: None,
@@ -951,6 +1073,7 @@ impl Engine {
                 network_retries: RetryBook::default(),
                 route_error: None,
                 unhooked_attempts: 0,
+                superseded_once: false,
                 path_probe: None,
                 last_probe_reachable: None,
                 dead_probes: 0,
@@ -974,22 +1097,28 @@ impl Engine {
             proxy_routes,
             holder,
             inbox: inbox::Inbox::default(),
+            timers: timer::TimerScheduler::default(),
             gate: direct_gate::DirectGate::default(),
-            child_pid: Mutex::new(None),
+            child_pid: OrderedMutex::new(LockRank::OcEngineChildPid, None),
             stopping: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             drop_protection_epoch: AtomicU64::new(0),
             drop_protection_desired: AtomicBool::new(drop_protection_initial),
             manual_flag_path: support.join("manual-disconnect"),
             timer_seq: AtomicU64::new(0),
-            last_report: Mutex::new(None),
-            info: Mutex::new(Info::default()),
-            egress: Mutex::new(None),
+            last_report: OrderedMutex::new(LockRank::OcEngineLastReport, None),
+            info: OrderedMutex::new(LockRank::OcEngineInfo, Info::default()),
+            egress: OrderedMutex::new(LockRank::OcEngineEgress, None),
             egress_probe: Mutex::new(None),
             key_permission_waiting,
             #[cfg(test)]
             clock: Mutex::new(None),
             #[cfg(test)]
             awake_clock: Mutex::new(None),
+            #[cfg(test)]
+            local_ip_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_stop_signal: Mutex::new(None),
         });
         let s = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -1015,11 +1144,16 @@ impl Engine {
     pub fn stop(&self, keep_session: bool, notify: bool) {
         self.shared.stopping.store(true, Ordering::SeqCst);
         self.shared.gate.stop();
-        // Flag and signal before queueing Event::Stop so an in-flight network
-        // transition does not delay openconnect's logout or force-kill (§141).
         self.shared.install_manual_flag_file();
-        self.shared.signal_child_stop(keep_session);
+        // Queued before the signal: what openconnect says and does because of
+        // it then always finds the stop already taken, never a refused login
+        // or a drop (§181). Queueing does not wait for the engine, so an
+        // in-flight network transition still delays neither openconnect's
+        // logout nor its force-kill (§141).
         self.send(Event::Stop { keep_session, notify });
+        self.shared.signal_child_stop(keep_session);
+        #[cfg(test)]
+        if let Some(pause) = self.shared.after_stop_signal.lock().unwrap().clone() { pause(); }
     }
 
     /// Runs `work` on the engine thread, after what was asked of it before, and waits
@@ -1053,6 +1187,20 @@ impl Engine {
     #[cfg(test)]
     pub(super) fn set_test_awake_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
         *self.shared.awake_clock.lock().unwrap() = Some(clock);
+    }
+
+    /// A stop's caller loses the CPU right after the signal, until the engine
+    /// is dealing with openconnect's exit (§181).
+    #[cfg(test)]
+    pub(super) fn hold_stops_until_the_exit_is_handled(&self) {
+        let shared = Arc::downgrade(&self.shared);
+        *self.shared.after_stop_signal.lock().unwrap() = Some(Arc::new(move || {
+            let Some(shared) = shared.upgrade() else { return };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && shared.child_pid.lock().unwrap().is_some() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }));
     }
 
     /// The platform's HTTPS-through-the-tunnel probe (§66.4).
@@ -1117,6 +1265,9 @@ impl Engine {
     /// Daemon shutdown: the child must not outlive the daemon. SIGHUP (no
     /// log-off, the saved cookie still works), SIGKILL after 2 s.
     pub fn kill_child(&self) {
+        if self.shared.stopping.load(Ordering::SeqCst) {
+            self.shared.abandoned.store(true, Ordering::SeqCst);
+        }
         let Some((pid, alive)) = self.shared.child_pid.lock().unwrap().as_ref().map(|c| (c.pid, Arc::clone(&c.alive))) else { return };
         if !alive.load(Ordering::SeqCst) {
             return;
@@ -1133,8 +1284,18 @@ impl Engine {
         }
     }
 
+    /// True once `kill_child()` marked a stopping engine as abandoned so its
+    /// late `finish_manual_stop` skips route/DNS cleanup (DESIGN §156, R2-9A).
+    pub fn was_abandoned(&self) -> bool {
+        self.shared.abandoned.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn should_kill_process_group(pid: i32) -> bool {
+        pid > 1
+    }
+
     pub(super) fn kill_child_group(pid: i32) {
-        if pid > 1 {
+        if Self::should_kill_process_group(pid) {
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
         unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -1185,6 +1346,20 @@ impl Drop for Engine {
 }
 
 #[cfg(test)]
+pub(crate) fn fuzz_gateway_reply(xml: &str, line: &str) {
+    let mut login = Vec::new();
+    let _ = challenge::read_form(xml, false, &mut login);
+    let _ = challenge::read_form(xml, true, &mut login);
+    let _ = challenge::tag_text(xml, "message");
+    let _ = challenge::tag_text(xml, "error");
+    let masked = challenge::mask_request(line);
+    assert!(masked.len() <= line.len().saturating_add(64));
+    let _ = cstp_dns::is_retry_wait(line);
+    let _ = cstp_dns::transport_event(line);
+    let _ = cstp_dns::server_disconnect(line);
+}
+
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod login_resilience_tests;
@@ -1194,3 +1369,13 @@ mod recovery_tests;
 mod storm_tests;
 #[cfg(test)]
 mod egress_tests;
+#[cfg(test)]
+mod state_matrix_tests;
+#[cfg(test)]
+mod state_matrix_rest_tests;
+#[cfg(test)]
+mod transient_gateway_tests;
+#[cfg(test)]
+mod local_ip_tests;
+#[cfg(test)]
+mod r2_core_tests;

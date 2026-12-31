@@ -1,7 +1,7 @@
 """Registered lifecycle cases that need the disposable guest's console or root."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 import json
 from pathlib import Path
 import re
@@ -52,20 +52,23 @@ def _launch(guest, output, case_id):
 @contextmanager
 def _observe_detached_case(guest, output, case_id):
     reason = ""
-    try:
-        _launch(guest, output, case_id)
-        yield
-    except Exception as error:
-        reason = str(error)[:200]
-        raise
-    finally:
-        if (output / "heartbeat").is_file() and not (output / "exit-code").is_file():
-            # The guest half reports it: its result is what the reader sees first.
-            (output / "orchestration-failed").write_text(reason, encoding="utf-8")
-            # Leave the inner run enough time to disarm its recovery lease.
-            # The caller closes the clone if the runner is still unsettled.
-            with suppress(RuntimeError):
-                _await_file(output, "exit-code", 45)
+    host = _host()
+    marker_ctx = host.test_env_marker(guest) if case_id in host.GRAPHICAL_UPDATE_CASES else nullcontext()
+    with marker_ctx:
+        try:
+            _launch(guest, output, case_id)
+            yield
+        except Exception as error:
+            reason = str(error)[:200]
+            raise
+        finally:
+            if (output / "heartbeat").is_file() and not (output / "exit-code").is_file():
+                # The guest half reports it: its result is what the reader sees first.
+                (output / "orchestration-failed").write_text(reason, encoding="utf-8")
+                # Leave the inner run enough time to disarm its recovery lease.
+                # The caller closes the clone if the runner is still unsettled.
+                with suppress(RuntimeError):
+                    _await_file(output, "exit-code", 45)
 
 
 def _await_file(output, name, seconds):
@@ -259,6 +262,58 @@ def _seed_hold_account(guest):
                          "-a", "vm-fixture@account", "-w", "synthetic-vm-password", "-T", APP_EXEC)
 
 
+@contextmanager
+def _seeded_hold_account(guest):
+    had_vault = guest.graphical_call(
+        "/bin/sh", "-c",
+        '/usr/bin/security find-generic-password -s com.alwaysconnect.app -a vault >/dev/null 2>&1 && printf yes || printf no',
+        timeout=8,
+    ).stdout.strip() == "yes"
+    _seed_hold_account(guest)
+    try:
+        yield
+    finally:
+        guest.graphical_call(
+            "/bin/sh", "-c",
+            '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vm-fixture@account >/dev/null 2>&1 || true',
+        )
+        if not had_vault:
+            guest.graphical_call(
+                "/bin/sh", "-c",
+                '/usr/bin/security delete-generic-password -s com.alwaysconnect.app -a vault >/dev/null 2>&1 || true',
+            )
+
+
+@contextmanager
+def _saved_guest_config(guest):
+    """Snapshot and restore private App settings + group username around UI/fixture cases."""
+    snap_dir = guest.call("/usr/bin/mktemp", "-d", "/tmp/alwaysconnect-cfg-save.XXXXXXXX",
+                          capture_output=True, timeout=8).stdout.strip()
+    snap = f"{snap_dir}/settings.json"
+    guest.call(guest.cli, "config", "export", snap, "--snapshot", timeout=12)
+    prev_user = guest.graphical_call(
+        "/bin/sh", "-c",
+        '/usr/bin/defaults read group.com.alwaysconnect.app username 2>/dev/null || printf "__UNSET__"',
+        timeout=8,
+    ).stdout.strip()
+    try:
+        yield
+    finally:
+        with suppress(RuntimeError, OSError, subprocess.SubprocessError):
+            guest.call(guest.cli, "config", "import", snap, "--snapshot", timeout=12)
+        with suppress(RuntimeError, OSError, subprocess.SubprocessError):
+            if prev_user == "__UNSET__":
+                guest.graphical_call(
+                    "/bin/sh", "-c",
+                    '/usr/bin/defaults delete group.com.alwaysconnect.app username >/dev/null 2>&1 || true',
+                )
+            else:
+                guest.graphical_call("/usr/bin/defaults", "write", "group.com.alwaysconnect.app",
+                                     "username", "-string", prev_user)
+        with suppress(RuntimeError, OSError, subprocess.SubprocessError):
+            guest.call("/bin/rm", "-rf", snap_dir, timeout=8)
+
+
 # Start this observer over SSH before arming the hold. It checks the firewall
 # and performs the authorized disruption even if the guest's SSH link drops.
 _HOLD_OBSERVER = r"""
@@ -447,6 +502,21 @@ def _panel_frame(guest):
         return None
 
 
+def _dismiss_blocking_prompts(guest):
+    """Dismiss covering macOS system prompts (Local Network or login Keychain)
+    via one unified Guest entry point, keeping unit-test Mocks compatible.
+
+    Wait 0.5 s after dismissal before clicking the menu bar icon again: dismissing
+    a system modal collapses the panel and the App ignores clicks within 0.3 s.
+    """
+    if callable(getattr(type(guest), "dismiss_blocking_prompts", None)):
+        return guest.dismiss_blocking_prompts()
+    if guest.approve_local_network_prompt():
+        time.sleep(0.5)
+        return True
+    return False
+
+
 def _open_panel(guest):
     host = _host()
     x, y = menu_button(guest)
@@ -475,15 +545,15 @@ def _open_panel(guest):
         panel_rows = all(term in text for term in ("分流代理", "出口保护", "断线保护"))
         return toolbar or (panel_rows and any(term in text for term in ("诊断包", "恢复网络", "网络已拦截", "退出")))
 
-    # The first panel of a guest can raise the local network prompt, which
-    # closes it again. Answer that and open the panel once more.
+    # The first panel of a guest can raise a macOS Local Network or Keychain prompt,
+    # which closes or covers it. Dismiss that and open the panel once more.
     for _ in range(2):
         if not visible(read()):
             read(click=True)
         with suppress(RuntimeError):
             host.await_condition(8, "The guest menu panel did not open", lambda: visible(read()))
             return read
-        guest.approve_local_network_prompt()
+        _dismiss_blocking_prompts(guest)
     # Keep what was there: a panel without its toolbar is a product fault.
     connection, secret = guest.console()
     with connection:
@@ -545,37 +615,63 @@ def case_egr_12(guest, output):
 
 def _recover_case(guest, output, case_id, *, verify_proxy):
     host = _host()
-    with host.test_dns(guest, product_probe=True), _observe_detached_case(guest, output, case_id):
-        _await_file(output, "ready", 45)
-        (output / "recover").touch()
+    with host.test_dns(guest, product_probe=True):
+        host.trust_fixture_certificate(guest)
+        with _observe_detached_case(guest, output, case_id):
+            _await_file(output, "ready", 45)
+            (output / "recover").touch()
 
-        def approved():
-            if (output / "recovered").is_file() or (output / "exit-code").is_file():
-                raise RuntimeError("Recover completed without a verified console authorization")
-            return guest.approve_helper_prompt()
+            def approved():
+                if (output / "recovered").is_file() or (output / "exit-code").is_file():
+                    raise RuntimeError("Recover completed without a verified console authorization")
+                return guest.approve_helper_prompt()
 
-        host.await_condition(45, "The Recover authorization dialog was not approved in the guest console", approved)
-        _await_file(output, "recovered", 25)
-        panel = _open_panel(guest)
-        last_rows = []
+            host.await_condition(45, "The Recover authorization dialog was not approved in the guest console", approved)
+            _await_file(output, "recovered", 25)
+            panel = _open_panel(guest)
+            last_rows = []
 
-        def paused():
-            rows = panel()
-            last_rows[:] = rows
-            egress = _panel_state(rows, "出口保护", "已暂停")
-            proxy = _panel_state(rows, "分流代理", "关") if verify_proxy else None
-            if not egress or (verify_proxy and not proxy):
-                return None
-            return {"panel_egress": egress, **({"panel_proxy": proxy} if verify_proxy else {})}
+            def paused():
+                rows = panel()
+                last_rows[:] = rows
+                egress = _panel_state(rows, "出口保护", "已暂停")
+                proxy = _panel_state(rows, "分流代理", "关") if verify_proxy else None
+                if not egress or (verify_proxy and not proxy):
+                    return None
+                return {"panel_egress": egress, **({"panel_proxy": proxy} if verify_proxy else {})}
 
-        try:
-            captions = host.await_condition(12, "The recovered panel did not agree with the paused CLI status", paused)
-        except RuntimeError:
-            # This is OCR from the disposable guest, which uses only fixture data.
-            (output / "panel-observation.json").write_text(json.dumps(last_rows, ensure_ascii=False) + "\n")
-            raise
-        (output / "panel-verified").touch()
-        return {**_guest_result(output), **captions, "console_authorization_observed": True}
+            try:
+                captions = host.await_condition(12, "The recovered panel did not agree with the paused CLI status", paused)
+            except RuntimeError:
+                # This is OCR from the disposable guest, which uses only fixture data.
+                (output / "panel-observation.json").write_text(json.dumps(last_rows, ensure_ascii=False) + "\n")
+                raise
+            (output / "panel-verified").touch()
+            idle_network_changes = None
+            if case_id == "RCV-01":
+                # Folded from RCV-03: verify a second recover on an already-clean
+                # guest leaves routes, DNS, firewall rules, and journals unchanged.
+                _await_file(output, "idle-recover-ready", 25)
+                idle_before = _idle_recovery_network(guest)
+                _require_idle_recovery_network(guest, idle_before, after_reset=True)
+                (output / "idle-recover").touch()
+
+                def idle_approved():
+                    if (output / "idle-recovered").is_file() or (output / "exit-code").is_file():
+                        raise RuntimeError("Idle Recover completed without console authorization")
+                    return guest.approve_helper_prompt()
+
+                host.await_condition(35, "The idle Recover authorization dialog was not approved", idle_approved)
+                _await_file(output, "idle-recovered", 35)
+                idle_after = _idle_recovery_network(guest)
+                idle_network_changes = sorted(field for field in idle_before if idle_before[field] != idle_after[field])
+                (output / "idle-network-observed").touch()
+                _require(not idle_network_changes,
+                         f"Idle Recover changed guest network configuration: {idle_network_changes}")
+            result = {**_guest_result(output), **captions, "console_authorization_observed": True}
+            if idle_network_changes is not None:
+                result["idle_network_changes"] = idle_network_changes
+            return result
 
 
 def case_egr_13(guest, output):
@@ -708,10 +804,6 @@ def _run_recovery_boundary(guest, output, case_id, *, edit_rule):
             raise GuestCaseFailure(case_id, {"status": "fail", "stop_clone": True,
                                              "notes": f"Could not finish guarded Recover ({type(error).__name__})"}) from error
         return {**observed, "console_authorization_observed": True}
-
-
-def case_rcv_03(guest, output):
-    return _run_recovery_boundary(guest, output, "RCV-03", edit_rule=False)
 
 
 def case_imm_09(guest, output):

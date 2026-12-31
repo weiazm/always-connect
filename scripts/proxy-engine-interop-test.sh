@@ -14,13 +14,18 @@ umask 077
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 PIDS=()
+DONE=0
 
 cleanup() {
+    local rc=$?
+    set +e
     for p in "${PIDS[@]:-}"; do
         [ -n "$p" ] && kill "$p" 2>/dev/null || true
     done
     wait 2>/dev/null || true
     rm -rf "$WORK"
+    [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1
+    exit "$rc"
 }
 trap cleanup EXIT
 
@@ -414,3 +419,4 @@ if [ "$(uname -s)" = Darwin ]; then
     }
 fi
 echo "PASS all 7 managed proxy protocols + leaf cert pinning + shared process + classified retry"
+DONE=1

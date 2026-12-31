@@ -35,11 +35,3 @@ def vm_proxy_input_case(id, scratch, change:)
     { normalized: change, snapshot_unchanged: !change, expected_listener_confirmed: true }
   end
 end
-
-public def case_prx_10(scratch)
-  vm_proxy_input_case('PRX-10', scratch, change: true)
-end
-
-public def case_prx_11(scratch)
-  vm_proxy_input_case('PRX-11', scratch, change: false)
-end

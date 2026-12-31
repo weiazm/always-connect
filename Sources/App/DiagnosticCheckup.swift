@@ -90,6 +90,20 @@ enum DiagnosticCheckup {
             group.enter()
             manager.runLeakCheck { finish(Self.helperItems($0)) }
         }
+        if manager.helperAvailable {
+            group.enter()
+            manager.fetchObservability("pre-protection-checkup") { text in
+                if let item = text.flatMap({ try? JSONDecoder().decode(LeakCheckItem.self, from: Data($0.utf8)) }) {
+                    finish([item])
+                } else if HelperInstaller.installedHelperMatchesBundle {
+                    finish([LeakCheckItem(id: "protection.pre_flows", warning: true,
+                                          item: "开机前旧连接", passed: false,
+                                          detail: "没能确认有没有开机前的旧连接（后台服务未返回结果）。")])
+                } else {
+                    finish([])
+                }
+            }
+        }
         group.notify(queue: .main) {
             completion(rows.sorted { ($0.id ?? "", $0.item) < ($1.id ?? "", $1.item) })
         }

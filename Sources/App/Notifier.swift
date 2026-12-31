@@ -156,6 +156,12 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         post(title: "Cisco 网关证书校验失败", body: "打开 AlwaysConnect 查看网络拦截状态，或联系 IT 管理员。")
     }
 
+    /// Pre-protection Skywalk user-space flows detected when blocking starts or
+    /// VPN connects (§163): posted at most once per boot (gated by caller), never a modal alert.
+    func notifyPreProtectionFlows(_ body: String) {
+        post(title: "AlwaysConnect：发现开机前的旧连接", body: body)
+    }
+
     /// The gateway asked for an extra verification code while the screen is
     /// locked (nobody can see the menu-bar bubble or panel there, §126).
     func notifyChallengeRequired() {

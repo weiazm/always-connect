@@ -1,0 +1,30 @@
+{
+  "profile": {
+    "server": "vpn-a.example.com",
+    "group": "Staff"
+  },
+  "appSettings": {
+    "dropProtection": true,
+    "connectionMode": "own",
+    "presetsDropped": true,
+    "networksMigrated": true,
+    "proxyRoutes": [
+      {
+        "id": "00000000-0000-0000-0000-000000007290",
+        "name": "ViaCiscoSS2022",
+        "kind": "unsupported",
+        "host": "",
+        "port": 0,
+        "managedKind": "ss2022",
+        "managedHost": "203.0.113.55",
+        "managedPort": 8388,
+        "ss2022Method": "2022-blake3-aes-128-gcm",
+        "viaCisco": true,
+        "sites": [
+          "ss2022.example"
+        ],
+        "enabled": true
+      }
+    ]
+  }
+}

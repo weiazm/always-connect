@@ -25,24 +25,31 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use crate::lock_order::{LockRank, OrderedCondvar, OrderedMutex, OrderedMutexGuard};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod grace;
 mod login_deadline;
+mod login_flow;
 mod login_networks;
+mod pfctl;
+mod state_cleanup;
 pub use login_deadline::LoginDeadlineStatus;
+use grace::Grace;
 use login_deadline::LoginDeadline;
 use login_networks::{lan_left_out, own_lan_addresses, LoginNetworks};
+use pfctl::{PfStatus, Pfctl, PFCTL_UNLOAD_LIMIT};
 
 pub const ANCHOR: &str = "com.apple/300.AlwaysConnect";
 /// Budget for the whole-table fallback of the pre-login cleanup (§94.2).
 const OLD_STATE_FLUSH_LIMIT: Duration = Duration::from_secs(3);
-/// Wall-clock ceiling for normal `pfctl` mutations and fast `disconnect` flushes (§141).
-const PFCTL_LIMIT: Duration = Duration::from_secs(5);
-const PFCTL_UNLOAD_LIMIT: Duration = Duration::from_secs(2);
 pub const DIRECT_TABLE: &str = "ac_direct";
+/// Panel line when `guard.json` could not be persisted (disk full / EACCES)
+/// while PF rules were still loaded (§145.3).
+pub const PERSIST_NOTICE: &str = "断线保护已生效，但无法写入状态记录，后台服务重启后可能无法自动接管";
+pub const UNCONFIRMED_ERROR: &str = "断线保护状态未确认，正在重试确认";
 
 pub mod reason {
     pub const USER: &str = "user";
@@ -77,6 +84,9 @@ pub struct Inputs {
     pub negotiated_flow: Option<crate::relay::DatagramFlow>,
     #[serde(default)]
     pub login_generation: u64,
+    /// True when 本地局域网直连 was turned off while this policy was persisted (§154.4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lan_closed: bool,
 }
 
 impl Inputs {
@@ -203,205 +213,17 @@ pub fn text(connected: bool, i: &Inputs) -> Option<String> {
     .ok()
 }
 
-// MARK: - pfctl
-
-struct Pfctl {
-    path: Option<String>,
-    token: Option<String>,
-    #[cfg(test)]
-    bounded_load_attempts: usize,
-    #[cfg(test)]
-    audit_child_timed_out: std::cell::Cell<bool>,
-}
-
-impl Pfctl {
-    fn audit(&self, args: &[&str], deadline: Instant) -> Result<crate::pf_verify::PfOutput, ()> {
-        self.audit_input(args, None, deadline)
-    }
-
-    fn audit_input(&self, args: &[&str], input: Option<&str>, deadline: Instant) -> Result<crate::pf_verify::PfOutput, ()> {
-        use std::io::Read;
-        if Instant::now() >= deadline { return Err(()); }
-        let mut cmd = Command::new(self.path.as_deref().ok_or(())?);
-        let mut child = crate::child_io::spawn(cmd.args(args)
-            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|_| ())?;
-        fn read(pipe: impl Read) -> Result<String, ()> {
-            let mut bytes = Vec::new();
-            pipe.take(512 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| ())?;
-            if bytes.len() > 512 * 1024 { return Err(()); }
-            String::from_utf8(bytes).map_err(|_| ())
-        }
-        std::thread::scope(|scope| {
-            let writer = child.stdin.take().zip(input).map(|(mut pipe, input)| {
-                scope.spawn(move || pipe.write_all(input.as_bytes()).map_err(|_| ()))
-            });
-            let out = scope.spawn({let pipe=child.stdout.take().unwrap(); move || read(pipe)});
-            let err = scope.spawn({let pipe=child.stderr.take().unwrap(); move || read(pipe)});
-            let ok = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break status.success(),
-                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(3)),
-                    _status => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        #[cfg(test)]
-                        if matches!(_status, Ok(None)) {
-                            self.audit_child_timed_out.set(true);
-                        }
-                        break false;
-                    }
-                }
-            };
-            if !ok { return Err(()); }
-            if let Some(writer) = writer { writer.join().map_err(|_| ())??; }
-            Ok(crate::pf_verify::PfOutput { stdout: out.join().map_err(|_| ())??, stderr: err.join().map_err(|_| ())?? })
-        })
-    }
-
-    /// stderr on success, Err(stderr) on failure.
-    fn run(&self, args: &[&str]) -> Result<String, String> {
-        self.run_input(args, None)
-    }
-
-    fn run_timeout(&self, args: &[&str], limit: Duration) -> Result<String, String> {
-        self.run_output_timeout(args, None, limit).map(|(_, stderr)| stderr)
-    }
-
-    fn run_output(&self, args: &[&str], input: Option<&str>) -> Result<(String, String), String> {
-        self.run_output_timeout(args, input, PFCTL_LIMIT)
-    }
-
-    fn run_output_timeout(&self, args: &[&str], input: Option<&str>, limit: Duration) -> Result<(String, String), String> {
-        let Some(path) = &self.path else { return Err("pfctl not available on this host".into()) };
-        let mut command = Command::new(path);
-        command.args(args);
-        let out = crate::child_io::run_bounded(&mut command, input.map(str::as_bytes), limit)
-            .map_err(|e| e.to_string())?;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        if out.status.success() { Ok((stdout, stderr)) } else { Err(stderr.trim().to_string()) }
-    }
-
-    fn run_input(&self, args: &[&str], input: Option<&str>) -> Result<String, String> {
-        self.run_output(args, input).map(|(_, stderr)| stderr)
-    }
-
-    fn status_enabled(stdout: &str, stderr: &str) -> bool {
-        stdout.contains("Status: Enabled") || stderr.contains("Status: Enabled")
-    }
-
-    fn has_active_rules(text: &str) -> bool {
-        text.lines().map(str::trim).any(|line| !line.is_empty() && !line.starts_with('#'))
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.run_output(&["-s", "info"], None)
-            .is_ok_and(|(stdout, stderr)| Self::status_enabled(&stdout, &stderr))
-    }
-
-    fn is_enabled_before(&self, deadline: Instant) -> bool {
-        self.audit(&["-s", "info"], deadline)
-            .is_ok_and(|out| Self::status_enabled(&out.stdout, &out.stderr))
-    }
-
-    fn anchor_loaded(&self) -> bool {
-        self.run_output(&["-a", ANCHOR, "-s", "rules"], None)
-            .is_ok_and(|(stdout, _)| Self::has_active_rules(&stdout))
-    }
-
-    fn parse_token(text: &str) -> Option<String> {
-        text.lines().filter(|l| l.contains("Token")).find_map(|l| {
-            let v = l.rsplit(':').next()?.trim();
-            (!v.is_empty()).then(|| v.to_string())
-        })
-    }
-
-    fn acquire_enable(&mut self) -> Result<(), String> {
-        if self.token.is_some() {
-            if self.is_enabled() {
-                return Ok(());
-            }
-            log("guard: pf was disabled outside AlwaysConnect; dropping stale token and re-enabling");
-            self.token = None;
-        }
-        let out = self.run(&["-E"])?;
-        self.token = Self::parse_token(&out);
-        if self.token.is_none() {
-            log("PfController: pfctl -E gave no token; pf enabled without a releasable reference");
-        }
-        Ok(())
-    }
-
-    fn release_enable_timeout(&mut self, limit: Duration) {
-        if let Some(token) = self.token.take() {
-            let _ = self.run_timeout(&["-X", &token], limit);
-        }
-    }
-
-    fn load(&mut self, anchor_text: &str, connected: bool, inputs: &Inputs) -> Result<(), String> {
-        let result = self.acquire_enable()
-            .and_then(|()| self.run_input(&["-a", ANCHOR, "-o", "none", "-f", "-"], Some(anchor_text)));
-        crate::network_log::guard_load(anchor_text, connected, inputs, result.is_ok());
-        result.map(|_| ())
-    }
-
-    fn confirm_active(&mut self, anchor_text: &str) -> Result<(), &'static str> {
-        if !self.is_enabled() {
-            self.token = None;
-            return Err("pf is not enabled after load");
-        }
-        if Self::has_active_rules(anchor_text) && !self.anchor_loaded() {
-            return Err("pf anchor rules not active after load");
-        }
-        Ok(())
-    }
-
-    fn load_before(&mut self, anchor_text: &str, inputs: &Inputs, deadline: Instant) -> Result<(), ()> {
-        #[cfg(test)]
-        {
-            self.bounded_load_attempts += 1;
-        }
-        if self.token.is_some() && !self.is_enabled_before(deadline) {
-            log("guard: pf was disabled outside AlwaysConnect; dropping stale token and re-enabling");
-            self.token = None;
-        }
-        if self.token.is_none() {
-            let out = self.audit(&["-E"], deadline)?;
-            self.token = Self::parse_token(&out.stderr);
-            if self.token.is_none() {
-                log("guard: pfctl -E did not return a releasable reference");
-                return Err(());
-            }
-        }
-        // Callers follow load_before with verify_login_locked, which confirms
-        // both `pfctl -s info` (Status: Enabled) and exact anchor readback.
-        let result = self.audit_input(&["-a", ANCHOR, "-o", "none", "-f", "-"], Some(anchor_text), deadline);
-        crate::network_log::guard_load(anchor_text, false, inputs, result.is_ok());
-        result.map(|_| ())
-    }
-
-    fn unload(&mut self, why: &str) -> Result<(), String> {
-        let result = self.run_timeout(&["-a", ANCHOR, "-F", "rules"], PFCTL_UNLOAD_LIMIT);
-        log(&format!("[guard] flush reason={why} result={}", if result.is_ok() { "ok" } else { "failed" }));
-        result?;
-        // The anchor's tables too, scoped to our anchor; never `-F all`.
-        let _ = self.run_timeout(&["-a", ANCHOR, "-F", "Tables"], PFCTL_UNLOAD_LIMIT);
-        self.release_enable_timeout(PFCTL_UNLOAD_LIMIT);
-        Ok(())
-    }
-
-    fn table(&self, op: &str, addresses: &[String]) -> Result<(), String> {
-        let mut args = vec!["-a", ANCHOR, "-t", DIRECT_TABLE, "-T", op];
-        args.extend(addresses.iter().map(String::as_str));
-        self.run(&args).map(|_| ())
-    }
-}
-
 // MARK: - The gate
 
 struct State {
     record: Option<Record>,
+    /// True only once PF is confirmed enabled and our anchor rules are active.
+    /// False mid-first-load or when `pfctl -s info` is unreadable (`Unknown`),
+    /// so UI/status never report "已拦住" without confirmation (§145.3).
+    confirmed: bool,
+    /// True only once pre-existing PF states have been cleanly cleared for the
+    /// currently loaded blocking ruleset (§159).
+    states_cleared: bool,
     login: LoginNetworks,
     own_generation: u64,
     /// Own holders `own:<g>` with `g <= suppressed_own_generation` are blocked
@@ -409,9 +231,10 @@ struct State {
     suppressed_own_generation: u64,
     active_own: Option<String>,
     owner_present: bool,
-    /// Grace clock: Some(generation) while one runs.
-    grace: Option<u64>,
+    /// Grace clock: Some while one runs.
+    grace: Option<Grace>,
     grace_generation: u64,
+    dtls_flow_generation: u64,
     login_deadline: Option<LoginDeadline>,
     login_deadline_needs_recovery: bool,
     direct: BTreeSet<String>,
@@ -424,21 +247,26 @@ struct State {
 #[derive(Clone, Default)]
 struct Snapshot {
     record: Option<Record>,
+    confirmed: bool,
     direct: BTreeSet<String>,
     has_pending_login_deadline: bool,
 }
 
 pub struct Guard {
     settings: Settings,
-    state: Mutex<State>,
-    snapshot: Mutex<Snapshot>,
-    grace_wake: Condvar,
-    login_wake: Condvar,
+    state: OrderedMutex<State>,
+    snapshot: OrderedMutex<Snapshot>,
+    grace_wake: OrderedCondvar,
+    login_wake: OrderedCondvar,
+    dtls_wake: OrderedCondvar,
     on_grace_expired: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Set when old connections could not all be cleared before a login
     /// that went ahead anyway (§94.2); shown on the panel until the next
     /// clean check, a connected tunnel or a release.
     old_state_notice: Mutex<Option<String>>,
+    /// Set when `guard.json` could not be written to disk (disk full / EACCES)
+    /// even though PF rules were loaded (§145.3).
+    persist_notice: Mutex<Option<String>>,
 }
 
 /// Panel line when the pre-login cleanup could not confirm a clean table.
@@ -467,8 +295,10 @@ impl Guard {
         };
         Guard {
             settings,
-            state: Mutex::new(State {
+            state: OrderedMutex::new(LockRank::NetworkGuardState, State {
                 record: None,
+                confirmed: false,
+                states_cleared: false,
                 login: LoginNetworks::default(),
                 own_generation: 0,
                 suppressed_own_generation: 0,
@@ -476,15 +306,18 @@ impl Guard {
                 owner_present: false,
                 grace: None,
                 grace_generation: 0,
+                dtls_flow_generation: 0,
                 login_deadline: None,
                 login_deadline_needs_recovery: false,
                 direct: BTreeSet::new(),
                 pf,
             }),
-            snapshot: Mutex::new(Snapshot::default()),
-            grace_wake: Condvar::new(),
-            login_wake: Condvar::new(),
+            snapshot: OrderedMutex::new(LockRank::NetworkGuardSnapshot, Snapshot::default()),
+            grace_wake: OrderedCondvar::new(),
+            login_wake: OrderedCondvar::new(),
+            dtls_wake: OrderedCondvar::new(),
             old_state_notice: Mutex::new(None),
+            persist_notice: Mutex::new(None),
             on_grace_expired: Mutex::new(None),
         }
     }
@@ -516,6 +349,10 @@ impl Guard {
         self.settings.support_dir.join("guard.json")
     }
 
+    fn release_token_path(&self) -> PathBuf {
+        self.settings.support_dir.join("pf-release-token")
+    }
+
     fn release_path(&self) -> PathBuf {
         self.settings.support_dir.join("last-release.json")
     }
@@ -523,6 +360,7 @@ impl Guard {
     fn publish_snapshot(&self, s: &State) {
         let mut snap = self.snapshot.lock().unwrap();
         snap.record = s.record.clone();
+        snap.confirmed = s.confirmed;
         snap.direct = s.direct.clone();
         snap.has_pending_login_deadline = self.has_pending_deadline_locked(s);
     }
@@ -553,6 +391,20 @@ impl Guard {
 
     pub(crate) fn was_superseded_locked(&self, holder: &str) -> bool {
         Self::is_stale(&self.state.lock().unwrap(), holder)
+    }
+
+    fn is_newer_owner(other: &str, holder: &str) -> bool {
+        if other == holder { return false; }
+        let gen_of = |h: &str| h.strip_prefix("own:").and_then(|g| g.parse::<u64>().ok());
+        match (gen_of(other), gen_of(holder)) { (Some(o), Some(m)) => o > m, _ => true }
+    }
+
+    /// True when a strictly newer engine or login preparation now owns the guard.
+    pub(crate) fn has_other_active_owner_locked(&self, holder: &str) -> bool {
+        let s = self.state.lock().unwrap();
+        s.active_own.as_deref().is_some_and(|h| Self::is_newer_owner(h, holder))
+            || s.record.as_ref().is_some_and(|r| Self::is_newer_owner(&r.holder, holder))
+            || s.login_deadline.as_ref().is_some_and(|t| Self::is_newer_owner(&t.holder, holder))
     }
 
     /// Atomically suppress PF loads for all current own holders and release any
@@ -600,7 +452,7 @@ impl Guard {
         next.allow_networks = state.login.on(&inputs.physical_if);
         next.login_generation = state.own_generation;
         if let Some(error) = self.apply_locked(&mut state, holder, false, &next) { return Err(error); }
-        self.verify_login_locked(&state, holder, Instant::now() + Duration::from_secs(2))?;
+        self.verify_login_locked(&mut state, holder, Instant::now() + Duration::from_secs(2))?;
         Ok(true)
     }
 
@@ -615,7 +467,11 @@ impl Guard {
     /// The App's allowlist, pushed on every change of the switch or of the
     /// network: the login set follows 本地局域网直连 like the tunnel's sets.
     pub(crate) fn note_allow_networks(self: &Arc<Self>, networks: &[String]) -> Option<String> {
-        self.close_lan(lan_left_out(networks, &own_lan_addresses())?)
+        self.note_allow_networks_with_own(networks, &own_lan_addresses())
+    }
+
+    fn note_allow_networks_with_own(self: &Arc<Self>, networks: &[String], own: &[u32]) -> Option<String> {
+        self.close_lan(lan_left_out(networks, own)?)
     }
 
     fn close_lan(self: &Arc<Self>, closed: bool) -> Option<String> {
@@ -636,7 +492,7 @@ impl Guard {
         if !Self::is_stale(&state, holder) { state.login.gateway = networks.to_vec(); }
     }
 
-    fn login_networks_changed(self: &Arc<Self>, mut guarded: std::sync::MutexGuard<'_, State>) -> Option<String> {
+    fn login_networks_changed(self: &Arc<Self>, mut guarded: OrderedMutexGuard<'_, State>) -> Option<String> {
         let state = &mut *guarded;
         if let Some(task) = state.login_deadline.as_mut() { task.update_networks(&state.login); }
         // Only the login set (no tunnel yet, as text() decides) uses the
@@ -653,15 +509,11 @@ impl Guard {
         if let Some(error) = self.apply_locked(state, &holder, false, &next) {
             return Some(error);
         }
-        let error = if removed {
-            // Existing PF states can outlive a rules reload. Keep states
-            // still allowed by the new policy and never flush them all here.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let policy = crate::pf_verify::BlockingPolicy::new(&next.physical_if, &next.gateway_ips,
-                next.login_port.unwrap(), &next.allow_networks);
-            policy.and_then(|policy| crate::pf_verify::clear_states(&policy, |args| state.pf.audit(args, deadline)))
-                .err().map(|_| "放行规则已更新，旧连接清理未确认".to_owned())
-        } else { None };
+        let error = if removed && !state.states_cleared {
+            Some("放行规则已更新，旧连接清理未确认".to_owned())
+        } else {
+            None
+        };
         drop(guarded);
         crate::reroute::request(crate::reroute::RULES);
         error
@@ -681,98 +533,48 @@ impl Guard {
         self.snapshot.lock().unwrap().record.clone()
     }
 
-    /// Only amend the narrow login policy of this exact engine. Returning to
-    /// TCP-only must never overwrite a newer normal tunnel or another owner.
-    pub(crate) fn allow_login_flow(self: &Arc<Self>, holder: &str, flow: &crate::relay::DatagramFlow) -> bool {
-        let mut state = self.state.lock().unwrap();
-        let Some(record) = state.record.as_ref() else { return false; };
-        if !state.owner_present || record.holder != holder || Self::is_stale(&state, holder)
-            || Self::is_suppressed(&state, holder) || record.connected ||
-            !record.inputs.tunnel_if.is_empty() || record.inputs.login_port.is_none() {
-            return false;
-        }
-        if record.inputs.negotiated_flow.as_ref() == Some(flow) { return true; }
-        let mut next = record.inputs.clone();
-        next.negotiated_flow = Some(flow.clone());
-        if text(false, &next).is_none() { return false; }
-        // Arm the expiry before loading the rule. It also works while the
-        // engine queue is busy. A failed withdrawal is retried while the
-        // exact socket and owner still hold the login policy.
-        let guard = Arc::downgrade(self);
-        let expiry_holder = holder.to_owned();
-        let flow = flow.clone();
-        if std::thread::Builder::new().name("ac-dtls-bootstrap".into()).stack_size(64 * 1024).spawn(move || {
-            std::thread::sleep(Duration::from_secs(15));
-            while let Some(guard) = guard.upgrade() {
-                if guard.expire_login_flow(&expiry_holder, &flow) { break; }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }).is_err() { return false; }
-        self.apply_locked(&mut state, holder, false, &next).is_none()
-    }
-
-    pub(crate) fn expire_login_flow(self: &Arc<Self>, holder: &str, flow: &crate::relay::DatagramFlow) -> bool {
-        let mut s = self.state.lock().unwrap();
-        let Some(record) = s.record.as_ref() else { return true; };
-        if record.holder != holder || record.inputs.negotiated_flow.as_ref() != Some(flow) { return true; }
-        let mut inputs = record.inputs.clone();
-        inputs.negotiated_flow = None;
-        self.apply_locked(&mut s, holder, false, &inputs).is_none()
-    }
-
     pub fn verify_login(&self, holder: &str) -> Result<(), String> {
-        let state = self.state.lock().unwrap();
-        self.verify_login_locked(&state, holder, Instant::now() + Duration::from_secs(2))
+        let mut state = self.state.lock().unwrap();
+        self.verify_login_locked(&mut state, holder, Instant::now() + Duration::from_secs(2))
     }
 
-    fn verify_login_locked(&self, state: &State, holder: &str, deadline: Instant) -> Result<(), String> {
+    fn verify_login_locked(&self, state: &mut State, holder: &str, deadline: Instant) -> Result<(), String> {
         let record = state.record.as_ref().ok_or("登录保护未装载")?;
-        let inputs = &record.inputs;
+        let inputs = record.inputs.clone();
         if record.holder != holder || record.connected || inputs.login_port.is_none()
-            || !inputs.tunnel_if.is_empty() || Self::is_stale(&state, holder) {
+            || !inputs.tunnel_if.is_empty() || Self::is_stale(state, holder) {
             return Err("登录保护已变化".into());
         }
-        let rules = text(false, inputs).ok_or("登录保护规则无效")?;
+        let rules = text(false, &inputs).ok_or("登录保护规则无效")?;
         let path = self.settings.pfctl.as_deref().ok_or("系统防火墙不可用")?;
         crate::network_check::confirm_login_rules(path, &rules)?;
         crate::pf_verify::verify_rule_chain(|args| state.pf.audit(args, deadline))
             .map_err(|_| "防火墙调用顺序未确认，已停止登录")?;
-        let policy = crate::pf_verify::BlockingPolicy::new(&inputs.physical_if, &inputs.gateway_ips,
+        let _ = crate::pf_verify::BlockingPolicy::new(&inputs.physical_if, &inputs.gateway_ips,
             inputs.login_port.unwrap(), &inputs.allow_networks).map_err(|_| "登录保护规则无效")?;
-        // Exact cleanup first: it keeps allowed LAN and gateway states. When
-        // it cannot finish (unfamiliar rows such as a VM's NAT, ambiguous
-        // address pairs, a short deadline), clear the whole table outside
-        // loopback. If even that is unconfirmed, the strict rules stay
-        // loaded and login goes ahead with a notice: stopping here left the
-        // network blocked with no login at all (§94.1).
-        let notice = match crate::pf_verify::clear_states(&policy, |args| state.pf.audit(args, deadline)) {
-            Ok(()) => None,
-            Err(exact) => {
-                let flush_deadline = Instant::now() + OLD_STATE_FLUSH_LIMIT;
-                match crate::pf_verify::flush_states(|args| state.pf.audit(args, flush_deadline)) {
-                    Ok(()) => {
-                        log(&format!("guard: old connections cleared as a whole ({exact:?})"));
-                        None
-                    }
-                    Err(flush) => {
-                        log(&format!("guard: old connections not all cleared ({exact:?}, {flush:?}); login continues"));
-                        Some(OLD_STATE_NOTICE.to_owned())
-                    }
-                }
-            }
-        };
-        *self.old_state_notice.lock().unwrap() = notice;
+        // Unified state cleanup (§94.2, §159): skips if `apply_locked` already
+        // cleared states for this blocking set; otherwise clears (with
+        // whole-table fallback) and sets `states_cleared` only when clean.
+        self.ensure_blocking_states_cleared_locked(state, &inputs, deadline);
         Ok(())
     }
 
     /// The panel's notice about old connections left by the last pre-login
-    /// cleanup, if any (§94.2).
+    /// cleanup (§94.2), or a guard.json persistence failure (§145.3).
     pub fn old_state_notice(&self) -> Option<String> {
-        self.old_state_notice.lock().unwrap().clone()
+        self.old_state_notice
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| self.persist_notice.lock().unwrap().clone())
     }
 
     fn clear_old_state_notice(&self) {
         *self.old_state_notice.lock().unwrap() = None;
+    }
+
+    fn clear_persist_notice(&self) {
+        *self.persist_notice.lock().unwrap() = None;
     }
 
     /// Minute-level check: if another program disabled pf (`pfctl -d`) or
@@ -783,19 +585,25 @@ impl Guard {
         if Self::is_stale(&state, holder) || Self::is_suppressed(&state, holder) { return None; }
         let Some(record) = state.record.clone() else { return None; };
         if record.holder != holder { return None; }
-        let enabled = state.pf.is_enabled();
+        let status = state.pf.pf_status();
+        let enabled = status == PfStatus::Enabled;
         let expected_active = text(record.connected, &record.inputs)
             .is_some_and(|rules| Pfctl::has_active_rules(&rules));
         let loaded = !expected_active || state.pf.anchor_loaded();
         if enabled && loaded {
+            if !state.confirmed {
+                state.confirmed = true;
+                self.publish_snapshot(&state);
+            }
             return None;
         }
         log(&format!(
             "guard: periodic pf check found enabled={enabled} anchor_loaded={loaded}; restoring our anchor"
         ));
-        if !enabled {
+        if status == PfStatus::Disabled {
             state.pf.token = None;
         }
+        state.states_cleared = false;
         self.apply_locked(&mut state, &record.holder, record.connected, &record.inputs)
     }
 
@@ -807,7 +615,7 @@ impl Guard {
             return None;
         }
         self.clear_login_deadline(&mut s);
-        self.apply_locked(&mut s,holder,connected,inputs)
+        self.apply_locked(&mut s, holder, connected, inputs)
     }
 
     pub(crate) fn refresh_proxy_interface(self: &Arc<Self>) -> bool {
@@ -818,28 +626,44 @@ impl Guard {
 
     fn apply_locked(self:&Arc<Self>,s:&mut State,holder:&str,connected:bool,inputs:&Inputs)->Option<String> {
         if connected { self.clear_old_state_notice(); }
+        let mut inputs = inputs.clone();
+        inputs.lan_closed = s.login.lan_closed;
+        let inputs = &inputs;
         let Some(anchor)=text(connected,inputs) else {return Some("pf 兜底未生效：规则生成被拒".into())};
+        Self::prepare_state_cleanup_for_load(s, connected, inputs);
         if inputs.direct_table && !inputs.block_direct {
             let mut base=inputs.clone();base.block_direct=true;
             let staged=s.record.as_ref().is_some_and(|r|r.holder==holder&&r.connected==connected&&r.inputs==base);
             if !staged {
                 let Some(base_text)=text(connected,&base) else {return Some("基础保护规则被拒".into())};
-                if s.pf.load(&base_text,connected,&base).is_err(){return Some("基础断线保护未能装载".into());}
-                self.record_applied(s,holder,connected,&base);
+                if self.load_and_persist(s, holder, connected, &base, &base_text).is_err() {
+                    return Some("基础断线保护未能装载".into());
+                }
             }
             let all:Vec<_>=s.direct.iter().cloned().collect();
             let op=if all.is_empty(){"flush"}else{"replace"};
             if s.pf.table(op,&all).is_err(){return Some("基础保护保持，直连表尚未就绪".into());}
         }
-        if s.pf.load(&anchor,connected,inputs).is_err(){return Some("pf 兜底未生效，断线时无法封网".into());}
-        self.record_applied(s,holder,connected,inputs);
-        if let Err(reason) = s.pf.confirm_active(&anchor) {
-            log(&format!("guard: {reason}"));
-            if s.pf.token.is_none() {
-                if let Some(record) = s.record.as_mut() { record.token = None; }
-                self.persist(s);
-            }
+        if self.load_and_persist(s, holder, connected, inputs, &anchor).is_err() {
             return Some("pf 兜底未生效，断线时无法封网".into());
+        }
+        match s.pf.confirm_active(&anchor) {
+            Ok(()) => {
+                s.confirmed = true;
+                self.publish_snapshot(s);
+                self.dtls_wake.notify_all();
+            }
+            Err(unconfirmed) => {
+                log(&format!("guard: {}", unconfirmed.log_reason()));
+                s.confirmed = false;
+                s.states_cleared = false;
+                if s.pf.token.is_none() {
+                    if let Some(record) = s.record.as_mut() { record.token = None; }
+                    let _ = self.persist(s);
+                }
+                self.publish_snapshot(s);
+                return Some(unconfirmed.user_error().into());
+            }
         }
         // A persist declaration normally retains its table. Re-establish the
         // exact contents after load too, so either kernel behaviour is safe.
@@ -847,21 +671,86 @@ impl Guard {
             let all:Vec<_>=s.direct.iter().cloned().collect();
             let op=if all.is_empty(){"flush"}else{"replace"};
             if s.pf.table(op,&all).is_err() {
+                s.states_cleared = false;
                 let mut base=inputs.clone();base.block_direct=true;
                 if let Some(rules)=text(connected,&base) {
-                    if s.pf.load(&rules,connected,&base).is_ok() {self.record_applied(s,holder,connected,&base);}
+                    if s.pf.load(&rules,connected,&base).is_ok() {
+                        let confirmed = s.pf.confirm_active(&rules).is_ok();
+                        self.record_applied(s,holder,connected,&base,confirmed);
+                        if !connected && confirmed {
+                            self.ensure_blocking_states_cleared_default(s, &base);
+                        }
+                    }
                 }
                 return Some("直连表重载未确认；已尝试保留基础保护".into());
             }
         }
+        if !connected {
+            self.ensure_blocking_states_cleared_default(s, inputs);
+            crate::skywalk_residuals::refresh_async(true);
+        }
         None
     }
 
-    fn record_applied(self: &Arc<Self>, s: &mut State, holder: &str, connected: bool, inputs: &Inputs) {
-        s.record=Some(Record {boot_session:self.settings.boot.clone().unwrap_or_default(),token:s.pf.token.clone(),holder:holder.into(),connected,inputs:inputs.clone(),direct:Some(s.direct.iter().cloned().collect())});
+    /// Persists `guard.json` (with token) atomically before `pfctl -f -` so a
+    /// crash mid-load adopts protection + token instead of flushing via
+    /// `startup-no-record` (§145.3). If writing `guard.json` fails (disk full /
+    /// EACCES), PF rules are still loaded and a notice is surfaced.
+    fn load_and_persist(
+        self: &Arc<Self>, s: &mut State, holder: &str, connected: bool, inputs: &Inputs, anchor: &str,
+    ) -> Result<(), String> {
+        s.pf.acquire_enable()?;
+        let candidate = Record {
+            boot_session: self.settings.boot.clone().unwrap_or_default(),
+            token: s.pf.token.clone(),
+            holder: holder.into(),
+            connected,
+            inputs: inputs.clone(),
+            direct: Some(s.direct.iter().cloned().collect()),
+        };
+        if self.persist_record(&candidate).is_ok() {
+            let _ = std::fs::remove_file(self.release_token_path());
+        }
+        let result = s.pf.load_rules_only(anchor, connected, inputs);
+        if result.is_err() {
+            if let Some(prior) = s.record.as_mut() {
+                prior.token = s.pf.token.clone();
+                let _ = self.persist_record(prior);
+                self.publish_snapshot(s);
+            } else {
+                let _ = std::fs::remove_file(self.record_path());
+                self.clear_persist_notice();
+                if s.pf.unload("load-failed").is_err() {
+                    log("guard: unload after failed initial load also failed; partial anchor rules may remain");
+                    s.pf.release_enable_timeout(PFCTL_UNLOAD_LIMIT);
+                }
+                if s.pf.token.is_none() {
+                    let _ = std::fs::remove_file(self.release_token_path());
+                } else if let Some(token) = s.pf.token.as_deref() {
+                    let _ = self.write_release_token(token);
+                }
+            }
+            return result;
+        }
+        s.record = Some(candidate);
         self.publish_snapshot(s);
-        self.persist(s);
-        if !s.owner_present {self.start_grace(s);}
+        if !s.owner_present { self.start_grace(s); }
+        Ok(())
+    }
+
+    fn record_applied(self: &Arc<Self>, s: &mut State, holder: &str, connected: bool, inputs: &Inputs, confirmed: bool) {
+        s.record = Some(Record {
+            boot_session: self.settings.boot.clone().unwrap_or_default(),
+            token: s.pf.token.clone(),
+            holder: holder.into(),
+            connected,
+            inputs: inputs.clone(),
+            direct: Some(s.direct.iter().cloned().collect()),
+        });
+        s.confirmed = confirmed;
+        self.publish_snapshot(s);
+        let _ = self.persist(s);
+        if !s.owner_present { self.start_grace(s); }
     }
 
     /// Let go of `holder`'s set; None = whatever is held. A stale or
@@ -893,6 +782,16 @@ impl Guard {
 
     pub(crate) fn is_blocking_own_snapshot(&self) -> bool {
         self.snapshot.lock().unwrap().record.as_ref().is_some_and(Record::blocks_own)
+    }
+
+    /// True when no hold exists or the active hold's PF status was confirmed
+    /// active (`Status: Enabled` + anchor readback). False only when a hold is
+    /// recorded while PF status is unconfirmed (`PfStatus::Unknown`), so UI
+    /// and CLI show "正在确认" instead of "已拦住" without hiding the hold or
+    /// the restore-direct escape hatch (§145.3).
+    pub fn is_confirmed_snapshot(&self) -> bool {
+        let snap = self.snapshot.lock().unwrap();
+        snap.record.is_none() || snap.confirmed
     }
 
     pub fn held_snapshot(&self) -> Option<(String, Inputs)> {
@@ -937,6 +836,11 @@ impl Guard {
         self.state.lock().unwrap().direct.contains(address)
     }
 
+    #[cfg(test)]
+    pub(crate) fn states_cleared_for_test(&self) -> bool {
+        self.state.lock().unwrap().states_cleared
+    }
+
     /// Atomically inspect and either release (drop protection off) or take over
     /// (drop protection on) any already-held set under a single state lock (§144).
     pub(crate) fn take_over_held_set(
@@ -958,7 +862,7 @@ impl Guard {
             return TakeOverOutcome::None;
         }
         self.clear_login_deadline(&mut s);
-        let mut inputs = current.inputs;
+        let mut inputs = current.inputs.clone();
         if let Some(gw) = relay_gateway {
             inputs.gateway_ips = vec![gw.to_owned()];
         }
@@ -968,6 +872,7 @@ impl Guard {
         inputs.block_direct = inputs.direct_table;
         let tunnel_if = inputs.tunnel_if.clone();
         let gateway_ips = inputs.gateway_ips.clone();
+        s.states_cleared = false;
         let error = self.apply_locked(&mut s, holder, false, &inputs);
         TakeOverOutcome::TakenOver { prior_holder, tunnel_if, gateway_ips, error }
     }
@@ -1042,7 +947,7 @@ impl Guard {
             return login_held;
         }
         current.inputs.allow_networks = networks.to_vec();
-        let _=self.apply_locked(&mut s,&current.holder,current.connected,&current.inputs);
+        let _ = self.apply_locked(&mut s, &current.holder, current.connected, &current.inputs);
         false
     }
 
@@ -1082,7 +987,7 @@ impl Guard {
             r.direct = Some(all);
         }
         self.publish_snapshot(&s);
-        self.persist(&s);
+        let _ = self.persist(&s);
         true
     }
 
@@ -1097,12 +1002,13 @@ impl Guard {
         for g in &gone {
             s.direct.remove(g);
         }
+        s.states_cleared = false;
         let all: Vec<String> = s.direct.iter().cloned().collect();
         if let Some(r) = s.record.as_mut() {
             r.direct = Some(all);
         }
         self.publish_snapshot(&s);
-        self.persist(&s);
+        let _ = self.persist(&s);
         true
     }
 
@@ -1111,12 +1017,15 @@ impl Guard {
         if s.record.as_ref().is_some_and(|r| r.inputs.direct_table) {
             let _ = s.pf.table("flush", &[]);
         }
+        if !s.direct.is_empty() {
+            s.states_cleared = false;
+        }
         s.direct.clear();
         if let Some(r) = s.record.as_mut() {
             r.direct = Some(Vec::new());
         }
         self.publish_snapshot(&s);
-        self.persist(&s);
+        let _ = self.persist(&s);
     }
 
     fn reload_direct(s: &State) {
@@ -1169,6 +1078,8 @@ impl Guard {
     /// grace clock. Another boot: drop it, block nothing. Files of older
     /// builds (pf-state.json) are dropped too.
     pub fn adopt_at_start(self: &Arc<Self>) {
+        crate::skywalk_residuals::record_before_first_anchor_touch();
+        let _skywalk_after_start = crate::skywalk_residuals::AfterStartGuard;
         self.clear_legacy_proxy_at_start();
         let mut s = self.state.lock().unwrap();
         let legacy = self.settings.support_dir.join("pf-state.json");
@@ -1181,9 +1092,24 @@ impl Guard {
         let saved: Option<Record> = std::fs::read(self.record_path()).ok().and_then(|d| serde_json::from_slice(&d).ok());
         let Some(mut saved) = saved else {
             let _ = std::fs::remove_file(self.record_path());
+            let mut stale_boot_token = false;
+            if s.pf.token.is_none() {
+                match self.read_release_token_state() {
+                    ReleaseToken::Current(token) => s.pf.token = Some(token),
+                    ReleaseToken::StaleBoot => {
+                        stale_boot_token = true;
+                        let _ = std::fs::remove_file(self.release_token_path());
+                    }
+                    ReleaseToken::Empty => {}
+                }
+            }
             // No record, nothing may be held: a crash between a load and
-            // its record must not leave an invisible block.
+            // its record (or mid-release after guard.json removal) must not
+            // leave an invisible block or leaked PF enable token.
             let _ = s.pf.unload("startup-no-record");
+            if s.pf.token.is_none() && !stale_boot_token {
+                let _ = std::fs::remove_file(self.release_token_path());
+            }
             return;
         };
         let current = matches!(&self.settings.boot, Some(b) if *b == saved.boot_session);
@@ -1191,6 +1117,7 @@ impl Guard {
             // pf, its references and our routes did not survive the
             // reboot; only the file did.
             let _ = std::fs::remove_file(self.record_path());
+            let _ = std::fs::remove_file(self.release_token_path());
             let _ = s.pf.unload(reason::REBOOT);
             self.write_release(reason::REBOOT);
             log("guard: record from an earlier boot dropped; network direct");
@@ -1200,34 +1127,45 @@ impl Guard {
             s.pf.token = saved.token.clone();
         }
         s.direct = saved.direct.clone().unwrap_or_default().into_iter().collect();
-        // No owner yet and the tunnel's fate unknown: fail closed.
-        if let Some(port) = saved.inputs.login_port {
+        // No owner yet and the tunnel's fate unknown: fail closed. Always load
+        // the complete blocking rules from `saved` so crashes right after
+        // writing guard.json (initial load or server/allowlist reload) install
+        // the exact new blocking policy rather than an empty or stale anchor (§145.3).
+        let confirmed = if let Some(mut next) = s.login.adopt(&saved.inputs, saved.inputs.login_port) {
             s.own_generation = s.own_generation.max(saved.inputs.login_generation);
-            saved.inputs = Inputs::login(&saved.inputs.physical_if, saved.inputs.gateway_ips.clone(), port);
-            saved.inputs.login_generation = s.own_generation;
+            next.login_generation = s.own_generation;
+            saved.inputs = next;
             saved.connected = false;
             saved.direct = None;
             s.direct.clear();
-            if text(false, &saved.inputs).is_none_or(|rules| s.pf.load(&rules, false, &saved.inputs).is_err()) {
+            let loaded = text(false, &saved.inputs).is_some_and(|rules| {
+                s.pf.load(&rules, false, &saved.inputs).is_ok() && s.pf.confirm_active(&rules).is_ok()
+            });
+            if !loaded {
                 log("guard: restored login policy could not be confirmed");
             }
-        } else if saved.connected || saved.inputs.direct_table {
-            // A restarted daemon has not reconciled the old session's route
-            // ownership or DNS policy. Keep base protection without bypasses.
-            if saved.inputs.direct_table { saved.inputs.block_direct=true; }
-            if let Some(anchor) = text(false, &saved.inputs) {
-                let _ = s.pf.load(&anchor, false, &saved.inputs);
-                saved.connected = false;
-            }
-        }
+            loaded
+        } else {
+            if saved.inputs.direct_table { saved.inputs.block_direct = true; }
+            saved.connected = false;
+            text(false, &saved.inputs).is_some_and(|anchor| {
+                s.pf.load(&anchor, false, &saved.inputs).is_ok() && s.pf.confirm_active(&anchor).is_ok()
+            })
+        };
         if saved.inputs.direct_table {
             Self::reload_direct(&s);
         }
         saved.token = s.pf.token.clone();
         let holder = saved.holder.clone();
+        let adopted_inputs = saved.inputs.clone();
         s.record = Some(saved);
+        s.confirmed = confirmed;
+        s.states_cleared = false;
+        if confirmed {
+            self.ensure_blocking_states_cleared_default(&mut s, &adopted_inputs);
+        }
         self.publish_snapshot(&s);
-        self.persist(&s);
+        let _ = self.persist(&s);
         self.start_grace(&mut s);
         log(&format!("guard: adopted {holder} hold after a restart; {} s for an App", self.settings.grace.as_secs()));
     }
@@ -1238,74 +1176,70 @@ impl Guard {
         self.clear_login_deadline(s);
         s.grace = None;
         s.grace_generation += 1;
+        s.dtls_flow_generation = s.dtls_flow_generation.wrapping_add(1);
         self.grace_wake.notify_all();
+        self.dtls_wake.notify_all();
         if s.record.is_none() && !self.record_path().exists() {
-            // Nothing recorded; still make sure our anchor is empty.
-            if s.pf.unload(why).is_ok() { s.login_deadline_needs_recovery = false; }
+            // Nothing recorded; still make sure our anchor is empty and any
+            // deferred release token is returned.
+            if s.pf.unload(why).is_ok() {
+                s.login_deadline_needs_recovery = false;
+                if s.pf.token.is_none() {
+                    let _ = std::fs::remove_file(self.release_token_path());
+                }
+            }
             return;
         }
+        // Invalidate the persisted record BEFORE clearing PF rules (§145.3):
+        // save any active PF enable token to a separate `pf-release-token`
+        // file first so a SIGKILL between removing guard.json and finishing
+        // `pfctl -X` keeps the network open on restart AND still returns the
+        // kernel PF token without leaking it.
+        if let Some(token) = s.pf.token.as_deref() {
+            let _ = self.write_release_token(token);
+        }
+        let _ = std::fs::remove_file(self.record_path());
         if s.pf.unload(why).is_err() {
-            // Keep the record: never a blocked network that claims to be
-            // open. With no App, the grace clock tries again.
+            // Still alive and PF flush failed: re-persist so disk and memory
+            // stay truthful ("still holding") and the grace clock retries.
+            // Keep `pf-release-token` if re-persisting guard.json also fails
+            // (e.g. disk full) so a subsequent crash can still return the token.
+            if self.persist(s).is_ok() {
+                let _ = std::fs::remove_file(self.release_token_path());
+            }
             log("guard: pf unload failed, still holding");
             if !s.owner_present {
                 self.start_grace(s);
             }
             return;
         }
+        if s.pf.token.is_none() {
+            let _ = std::fs::remove_file(self.release_token_path());
+        }
         s.record = None;
+        s.confirmed = false;
+        s.states_cleared = false;
         s.login_deadline_needs_recovery = false;
         s.direct.clear();
+        self.clear_persist_notice();
         self.publish_snapshot(s);
-        let _ = std::fs::remove_file(self.record_path());
         if why != reason::USER {
             self.write_release(why);
         }
         crate::network_snapshot::guard_released();
-        let detail = match why {
+        let detail = Self::release_detail(why);
+        crate::event_history::record(crate::event_history::Code::GuardRelease, Some(detail), None);
+        log(&format!("guard: released ({why})"));
+    }
+
+    fn release_detail(why: &str) -> crate::event_history::Detail {
+        match why {
             reason::USER => crate::event_history::Detail::User,
             reason::APP_GONE => crate::event_history::Detail::AppGone,
             reason::REBOOT => crate::event_history::Detail::Reboot,
             reason::UPGRADE => crate::event_history::Detail::Upgrade,
             _ => crate::event_history::Detail::Other,
-        };
-        crate::event_history::record(crate::event_history::Code::GuardRelease, Some(detail), None);
-        log(&format!("guard: released ({why})"));
-    }
-
-    fn start_grace(self: &Arc<Self>, s: &mut State) {
-        if s.grace.is_some() {
-            return;
         }
-        s.grace_generation += 1;
-        let generation = s.grace_generation;
-        s.grace = Some(generation);
-        let me = Arc::clone(self);
-        let grace = self.settings.grace;
-        let _ = std::thread::Builder::new().name("ac-guard-grace".into()).stack_size(64 * 1024).spawn(move || {
-            let deadline = std::time::Instant::now() + grace;
-            let mut st = me.state.lock().unwrap();
-            loop {
-                if st.grace != Some(generation) {
-                    return; // cancelled or replaced
-                }
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                st = me.grace_wake.wait_timeout(st, left).unwrap().0;
-            }
-            st.grace = None;
-            if st.owner_present {
-                return;
-            }
-            drop(st);
-            log(&format!("guard: no App for {} s, releasing", grace.as_secs()));
-            let hook = me.on_grace_expired.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                std::thread::spawn(move || hook());
-            }
-        });
     }
 
     fn ensure_dir(&self) {
@@ -1313,15 +1247,71 @@ impl Guard {
         let _ = std::fs::set_permissions(&self.settings.support_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    fn persist(&self, s: &State) {
-        let Some(record) = &s.record else { return };
-        let Ok(data) = serde_json::to_vec(record) else { return };
+    fn atomic_write(&self, path: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<()> {
         self.ensure_dir();
-        let path = self.record_path();
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &data).is_ok() {
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            let _ = std::fs::rename(&tmp, &path);
+        std::fs::write(&tmp, data)?;
+        if let Some(m) = mode {
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m));
+        }
+        std::fs::rename(&tmp, path)
+    }
+
+    fn persist_record(&self, record: &Record) -> std::io::Result<()> {
+        let data = serde_json::to_vec(record)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let res = self.atomic_write(&self.record_path(), &data, Some(0o600));
+        match &res {
+            Ok(()) => self.clear_persist_notice(),
+            Err(err) => {
+                log(&format!("guard: failed to persist guard.json ({err}); PF rules remain active"));
+                *self.persist_notice.lock().unwrap() = Some(PERSIST_NOTICE.to_owned());
+            }
+        }
+        res
+    }
+
+    fn persist(&self, s: &State) -> std::io::Result<()> {
+        let Some(record) = &s.record else { return Ok(()) };
+        self.persist_record(record)
+    }
+
+    fn write_release_token(&self, token: &str) -> std::io::Result<()> {
+        // Line 1 stays a bare decimal token so shell recovery scripts
+        // (`reset-network.sh`, `uninstall.sh`) can read it with `IFS= read -r`;
+        // optional line 2 records `boot=<uuid>` so `adopt_at_start` drops
+        // expired tokens from an earlier boot without poisoning `s.pf.token` (R2-1A).
+        let body = match self.settings.boot.as_deref() {
+            Some(boot) if !boot.is_empty() => format!("{token}\nboot={boot}\n"),
+            _ => format!("{token}\n"),
+        };
+        self.atomic_write(&self.release_token_path(), body.as_bytes(), Some(0o600))
+    }
+
+    fn read_release_token_state(&self) -> ReleaseToken {
+        let Ok(raw) = std::fs::read_to_string(self.release_token_path()) else {
+            return ReleaseToken::Empty;
+        };
+        let mut lines = raw.lines();
+        let token = lines.next().unwrap_or("").trim();
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+            return ReleaseToken::Empty;
+        }
+        if let Some(boot_line) = lines.next().map(str::trim) {
+            if let Some(saved_boot) = boot_line.strip_prefix("boot=") {
+                if !matches!(self.settings.boot.as_deref(), Some(cur) if cur == saved_boot) {
+                    return ReleaseToken::StaleBoot;
+                }
+            }
+        }
+        ReleaseToken::Current(token.to_owned())
+    }
+
+    #[cfg(test)]
+    fn read_release_token(&self) -> Option<String> {
+        match self.read_release_token_state() {
+            ReleaseToken::Current(token) => Some(token),
+            ReleaseToken::Empty | ReleaseToken::StaleBoot => None,
         }
     }
 
@@ -1329,13 +1319,15 @@ impl Guard {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let release = Release { reason: why.to_string(), at: crate::relay_log::stamp(now) };
         let Ok(data) = serde_json::to_vec(&release) else { return };
-        self.ensure_dir();
-        let path = self.release_path();
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &data).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = self.atomic_write(&self.release_path(), &data, None);
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReleaseToken {
+    Empty,
+    Current(String),
+    StaleBoot,
 }
 
 #[cfg(test)]

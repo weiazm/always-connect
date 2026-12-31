@@ -22,7 +22,7 @@ UI_FILENAME = re.compile(r"(?:Page|Panel|View|Window)s?$")
 HELPER_READS = set("""
     certificateDER evaluateRule fetchConnections fetchEgressJSON
     fetchNetworkHeld fetchObservability fetchSessionInfo fetchSplitStatusForDiagnostics fetchStats fetchTrustedLoginGateway
-    probeManagedProxy refreshEgress refreshSplitActivity refreshStatus remoteSnapshot runLeakCheck
+    probeManagedProxy refreshEgress refreshPreProtectionFlows refreshSplitActivity refreshStatus remoteSnapshot runLeakCheck
     sampleDNSCandidate storedPassword waitUntilServiceAnswers
 """.split())
 STORE_READS = set("""
@@ -80,6 +80,8 @@ def violations(root):
     store_source = code_text((app / "ProfileStore.swift").read_text(encoding="utf-8"))
     helper_methods = methods(helper_source, "class", "HelperClient")
     for path in sorted(app.glob("HelperClient+*.swift")):
+        if path.name.endswith("+FFI.swift"):
+            continue
         extension_source = code_text(path.read_text(encoding="utf-8"))
         helper_methods.update(methods(extension_source, "extension", "HelperClient"))
     helper_writes = helper_methods - HELPER_READS

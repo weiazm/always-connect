@@ -271,7 +271,21 @@ def case_rcv_01(scratch)
       lifecycle_mark(id, 'route-observation.json',
                      left.merge(curl_exit: stale.exitstatus, curl_signal: stale.termsig, curl_error: safe_error(stderr)))
       check(left.values.all? { |value| [false, 0].include?(value) }, 'The old synthetic address still used the proxy')
-      { before: before, recovered: recovered, old_proxy_https_exit: stale.exitstatus }.merge(left)
+      # Folded from RCV-03: running recover again when already clean must be idempotent
+      # and preserve both App settings and guest network configuration.
+      idle_before = lifecycle_status
+      idle_snapshot = cli_case_snapshot(scratch, 'before-idle-recover')
+      lifecycle_mark(id, 'idle-recover-ready')
+      lifecycle_wait(id, 'idle-recover', 30)
+      cli('recover')
+      idle_after = lifecycle_status
+      idle_after_snapshot = cli_case_snapshot(scratch, 'after-idle-recover')
+      lifecycle_mark(id, 'idle-recovered')
+      lifecycle_wait(id, 'idle-network-observed', 30)
+      check(idle_after == idle_before, "Idle Recover changed CLI status (#{idle_before} -> #{idle_after})")
+      check(File.read(idle_after_snapshot) == File.read(idle_snapshot), 'Idle Recover altered saved settings')
+      { before: before, recovered: recovered, old_proxy_https_exit: stale.exitstatus,
+        idle_recover_idempotent: true }.merge(left)
     end
   end
 end
