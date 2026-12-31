@@ -9,7 +9,9 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # install.sh compares versions with osascript -l JavaScript; the sandbox still blocks Apple events.
-TEST_JAIL_ARGS=(--allow-tool /usr/bin/osascript)
+# lib-test-identity.sh needs `security` for a throwaway signing keychain: its search list follows
+# HOME, which is a scratch directory below, and it names no other keychain.
+TEST_JAIL_ARGS=(--allow-tool /usr/bin/osascript --allow-tool /usr/bin/security)
 . "$ROOT/scripts/test-jail.sh"
 WORK=$(mktemp -d)
 export TMPDIR="$WORK/tmp"

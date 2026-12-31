@@ -21,7 +21,7 @@
 #   5 the App itself: the running bundle and /Applications/AlwaysConnect.app,
 #     each only when its bundle identifier is ours
 #
-# Runs from a root-only copy in /private/tmp, so removing the App bundle
+# Runs from a root-only copy in /private/var/root, so removing the App bundle
 # (where this file lives) cannot cut it short; the copy removes itself.
 #
 # Usage:
@@ -72,7 +72,7 @@ fi
 
 if [ $TESTING = 0 ] && [ $DRY = 0 ] && [ "$(id -u)" != 0 ]; then
     echo "需要管理员权限，请输入这台电脑的开机密码："
-    exec sudo /bin/bash "$0" "${ORIG[@]}"
+    exec sudo /bin/bash "$0" ${ORIG[@]+"${ORIG[@]}"}
 fi
 
 say() { echo "• $*"; }
@@ -116,8 +116,10 @@ note_failed() {
     esac
 }
 collect_tree_pids() {
-    local root_pid=$1 ps_table="" queue=" $1 " visited="" cur="" children="" child=""
-    ps_table=$(/bin/ps -axo pid=,ppid= 2>/dev/null || true)
+    local ps_table="" queue=" $1 " visited="" cur="" children="" child="" p=""
+    # Waits 2 s at most, for the end of the list: a ps that fails or hangs only
+    # costs the descendants (the direct child is still ended), never the recovery.
+    IFS= read -r -d '' -t 2 ps_table < <(/bin/ps -axo pid=,ppid= 2>/dev/null) || true
     while :; do
         cur=""
         for p in $queue; do cur=$p; break; done
@@ -410,19 +412,25 @@ if [ $FINISH = 0 ] && [ $DRY = 0 ]; then
     [ $KEEP_PASSWORD = 1 ] && ARGS+=(--keep-password)
     if [ $FROM_APP = 1 ]; then
         # Detached: the App is still running and quits once we return.
-        /bin/bash "$STAGE/uninstall.sh" "${ARGS[@]}" </dev/null >/dev/null 2>&1 &
+        /bin/bash "$STAGE/uninstall.sh" ${ARGS[@]+"${ARGS[@]}"} </dev/null >/dev/null 2>&1 &
         echo "== 卸载已开始：AlwaysConnect 退出后几秒内完成。"
         exit 0
     fi
-    exec /bin/bash "$STAGE/uninstall.sh" "${ARGS[@]}"
+    exec /bin/bash "$STAGE/uninstall.sh" ${ARGS[@]+"${ARGS[@]}"}
 fi
 
 MY_UID=$(id -u)
+# A run that ends before its last line must never look like a finished
+# uninstall, whatever status Bash hands to the EXIT trap.
+DONE=0
 on_uninstall_exit() {
+    local rc=$?
+    [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1
     trap '' HUP INT TERM
     [ -n "${UNINST_TMP:-}" ] && /bin/rm -rf "$UNINST_TMP" 2>/dev/null || true
     case "${STAGE:-}" in */alwaysconnect-uninstall.*) /bin/rm -rf "$STAGE" 2>/dev/null || true ;; esac
     trap - HUP INT TERM EXIT
+    exit "$rc"
 }
 if [ "$DRY" = 0 ]; then
     trap on_uninstall_exit EXIT
@@ -552,15 +560,44 @@ remove "$R/Library/Application Support/AlwaysConnect-hysteria"
 remove "$R/Library/Application Support/AlwaysConnect-test-env"
 remove "$R/Library/Application Support/AlwaysConnect"
 remove "$R/Library/Logs/AlwaysConnect"
-# Clean any leftover private temp directories from earlier uninstall/reset runs,
-# skipping symlinks and any directory whose owner process is alive or undetermined (§145.4).
+# Clean any leftover private temp directories of earlier runs that were cut
+# short (§145.4, §168): uninstall/reset scratch, the uninstaller's staged copy
+# and the App snapshots of RootBootstrap.swift (tens of MB each). Never a
+# symlink, never another user's, never one whose owner is alive or unknown.
+STALE_PS=""
+temp_dir_in_use() {
+    # Our own process and its children are not "in use"; the shells that
+    # started us (sudo runs two of them) carry our script name but use no
+    # directory of ours. A command line naming the directory always counts,
+    # and any running RootBootstrap keeps every snapshot: its text names the
+    # template before the directory's own name shows up anywhere.
+    local live=""
+    live=$(printf '%s\n' "$STALE_PS" | /usr/bin/awk -v self="$$" -v name="$1" '
+        { parent[$1] = $2; line[$1] = $0
+          script[$1] = ($3 ~ /(^|\/)(ba)?sh$/ || $3 ~ /(^|\/)sudo$/) && $4 != "-c" && $4 != "-n" }
+        END {
+            for (p = self; p > 1 && !(p in above); p = parent[p]) above[p] = 1
+            for (pid in line) {
+                own = 0; hops = 0
+                for (p = pid; p > 1 && hops < 64; p = parent[p]) { if (p == self) { own = 1; break } hops++ }
+                if (own) continue
+                hit = index(line[pid], name) > 0
+                if (name ~ /^alwaysconnect-root\./) hit = hit || index(line[pid], "alwaysconnect-root.") > 0
+                else if (script[pid] && !(pid in above)) {
+                    # ps escapes the Chinese part of the Desktop copy under LANG=C.
+                    if (name ~ /^alwaysconnect-reset\./) hit = hit || line[pid] ~ /reset-network\.sh|AlwaysConnect [^\/]*\.command/
+                    else hit = hit || line[pid] ~ /uninstall\.sh/
+                }
+                if (hit) { print pid; exit }
+            }
+        }' 2>/dev/null) || return 0
+    [ -n "$live" ]
+}
 temp_dir_safe_to_remove() {
-    local dir=$1 base_name="" owner_pid="" ps_table="" live_match=""
+    local dir=$1 base_name="" owner_pid=""
     [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
-    [ -n "${UNINST_TMP:-}" ] && [ "$dir" = "$UNINST_TMP" ] && return 1
-    if [ $TESTING = 0 ] && [ "$(/usr/bin/stat -f '%u' "$dir" 2>/dev/null)" != "$MY_UID" ]; then
-        return 1
-    fi
+    [ "$dir" != "${UNINST_TMP:-}" ] && [ "$dir" != "${STAGE:-}" ] || return 1
+    [ "$(/usr/bin/stat -f '%u' "$dir" 2>/dev/null)" = "$MY_UID" ] || return 1
     if [ -e "$dir/owner.pid" ] || [ -L "$dir/owner.pid" ]; then
         [ -f "$dir/owner.pid" ] && [ ! -L "$dir/owner.pid" ] || return 1
         IFS= read -r owner_pid < "$dir/owner.pid" 2>/dev/null || return 1
@@ -574,46 +611,41 @@ temp_dir_safe_to_remove() {
         fi
         return 0
     fi
-    # No owner.pid (older version or mid-creation): only delete when /bin/ps
-    # confirms no matching script is currently running; otherwise keep.
-    ps_table=$(/bin/ps -axo pid=,ppid=,command= 2>/dev/null) || return 1
-    [ -n "$ps_table" ] || return 1
+    # No owner.pid (older version, a staged copy, or mid-creation): the
+    # process table has to show that nobody uses it.
+    [ -n "$STALE_PS" ] || return 1
     base_name=$(basename "$dir")
     case "$base_name" in
-        alwaysconnect-reset.*)
-            live_match=$(printf '%s\n' "$ps_table" | /usr/bin/awk -v self="$$" -v parent="$PPID" '
-                $1 != self && $2 != self && $1 != parent && $4 != "-c" && $4 != "-n" &&
-                ($3 ~ /(^|\/)(ba)?sh$/ || $3 ~ /(^|\/)sudo$/) &&
-                ($0 ~ /reset-network\.sh/ || $0 ~ /AlwaysConnect 恢复网络\.command/) { print $1; exit }
-            ' 2>/dev/null) || return 1
-            [ -z "$live_match" ] || return 1
-            ;;
-        alwaysconnect-uninst.*)
-            live_match=$(printf '%s\n' "$ps_table" | /usr/bin/awk -v self="$$" -v parent="$PPID" '
-                $1 != self && $2 != self && $1 != parent && $4 != "-c" && $4 != "-n" &&
-                ($3 ~ /(^|\/)(ba)?sh$/ || $3 ~ /(^|\/)sudo$/) &&
-                $0 ~ /uninstall\.sh/ { print $1; exit }
-            ' 2>/dev/null) || return 1
-            [ -z "$live_match" ] || return 1
-            ;;
-        *)
-            return 1
-            ;;
+        alwaysconnect-reset.*|alwaysconnect-uninst.*) ;;
+        alwaysconnect-uninstall.*|alwaysconnect-root.*)
+            [ "$(/usr/bin/stat -f '%Lp' "$dir" 2>/dev/null)" = 700 ] || return 1 ;;
+        *) return 1 ;;
     esac
-    return 0
+    ! temp_dir_in_use "$base_name"
 }
 if [ $TESTING = 1 ]; then
     TEMP_BASES=("$R/tmp")
 else
     TEMP_BASES=(/private/var/root /private/tmp)
 fi
-for tb in "${TEMP_BASES[@]}"; do
+STALE_DIRS=()
+for tb in ${TEMP_BASES[@]+"${TEMP_BASES[@]}"}; do
     [ -d "$tb" ] && [ ! -L "$tb" ] || continue
-    for stale_tmp in "$tb"/alwaysconnect-uninst.* "$tb"/alwaysconnect-reset.*; do
-        temp_dir_safe_to_remove "$stale_tmp" || continue
-        say "remove $stale_tmp"
-        if [ $DRY = 1 ]; then echo "  [dry-run] rm -rf $stale_tmp"; else /bin/rm -rf "$stale_tmp"; fi
+    for stale_tmp in "$tb"/alwaysconnect-uninst.* "$tb"/alwaysconnect-reset.* \
+                     "$tb"/alwaysconnect-uninstall.* "$tb"/alwaysconnect-root.*; do
+        [ -d "$stale_tmp" ] && [ ! -L "$stale_tmp" ] && STALE_DIRS+=("$stale_tmp")
     done
+done
+# List the directories first and the processes second: whoever made a listed
+# directory was started before this snapshot, so a live owner is always seen.
+if [ -n "${STALE_DIRS[0]:-}" ]; then
+    # A list cut off by the time limit is not kept: no list, nothing removed.
+    IFS= read -r -d '' -t "$CMD_TIMEOUT" STALE_PS < <(/bin/ps -axwwo pid=,ppid=,command= 2>/dev/null) || true
+fi
+for stale_tmp in ${STALE_DIRS[@]+"${STALE_DIRS[@]}"}; do
+    temp_dir_safe_to_remove "$stale_tmp" || continue
+    say "remove $stale_tmp"
+    if [ $DRY = 1 ]; then echo "  [dry-run] rm -rf $stale_tmp"; else /bin/rm -rf "$stale_tmp"; fi
 done
 
 # ---- 4 the user's files
@@ -691,4 +723,5 @@ if [ $FROM_APP = 1 ]; then
 fi
 # The staged copy goes last (bash already holds this file open).
 case "$STAGE" in */alwaysconnect-uninstall.*) rm -rf "$STAGE";; esac
+DONE=1
 exit 0

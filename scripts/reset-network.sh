@@ -114,8 +114,10 @@ note_failed() {
     esac
 }
 collect_tree_pids() {
-    local root_pid=$1 ps_table="" queue=" $1 " visited="" cur="" children="" child=""
-    ps_table=$(/bin/ps -axo pid=,ppid= 2>/dev/null || true)
+    local ps_table="" queue=" $1 " visited="" cur="" children="" child="" p=""
+    # Waits 2 s at most, for the end of the list: a ps that fails or hangs only
+    # costs the descendants (the direct child is still ended), never the recovery.
+    IFS= read -r -d '' -t 2 ps_table < <(/bin/ps -axo pid=,ppid= 2>/dev/null) || true
     while :; do
         cur=""
         for p in $queue; do cur=$p; break; done
@@ -832,7 +834,10 @@ if [ -z "$TOKEN" ] && [ -f "$SUPPORT/pf-release-token" ] && [ ! -L "$SUPPORT/pf-
             ;;
     esac
 fi
-PROXY_TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/proxy-pf-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
+PROXY_TOKEN=""
+if [ -f "$SUPPORT/proxy-pf-token" ] && [ ! -L "$SUPPORT/proxy-pf-token" ]; then
+    PROXY_TOKEN=$(/usr/bin/head -n 1 "$SUPPORT/proxy-pf-token" 2>/dev/null | /usr/bin/tr -cd '0-9' || true)
+fi
 for f in guard.json pf-release-token pf-state.json; do
     [ -e "$SUPPORT/$f" ] && { say "forget held state $f"; run rm -f "$SUPPORT/$f" || note_failed "删除 $f"; }
 done

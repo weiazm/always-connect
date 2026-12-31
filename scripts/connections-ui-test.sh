@@ -29,5 +29,7 @@ defaults delete "$WORK/settings" >/dev/null 2>&1 || true
 rm -f "$WORK/settings.plist"
 
 codesign --force --sign - --identifier com.example.proxy-health-test "$WORK/ConnectionsUITest"
+# The two processes below must agree on one saved proxy: start without the settings of the checks above.
+rm -f "$WORK/settings.plist"
 AC_PROXY_HEALTH_MARKER="$WORK/health-result" "$WORK/ConnectionsUITest"
 DONE=1

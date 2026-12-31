@@ -255,6 +255,19 @@ gone "$S/pf-release-token"
 no_stage_left
 rm -rf "$R"
 
+# The stale-directory cases ask who is running. Show the script only what this
+# test started, so another uninstall or recovery test on this Mac cannot interfere.
+mkdir -p "$WORK/iso"
+cat > "$WORK/iso/ps" <<PS
+#!/bin/bash
+case "\$1" in -ax*) ;; *) exec /bin/ps "\$@";; esac
+/bin/ps "\$@" | /usr/bin/awk -v top=$$ '{ parent[\$1] = \$2; row[\$1] = \$0 }
+    END { for (pid in row) { n = 0; for (p = pid; p > 1 && n < 64; p = parent[p]) { if (p == top) { print row[pid]; break } n++ } } }'
+PS
+chmod +x "$WORK/iso/ps"
+sed "s#/bin/ps#$WORK/iso/ps#g" "$UNINSTALL" > "$WORK/iso/uninstall.sh"
+[ "$(grep -c "$WORK/iso/ps" "$WORK/iso/uninstall.sh")" -ge 3 ] || fail "process list redirect"
+UNINSTALL_ISO="$WORK/iso/uninstall.sh"
 echo "== 7 stale temp dir cleanup, root env gate, and FINISH=0 subshells"
 setup
 STALE_ROOT="$R/tmp"
@@ -278,7 +291,7 @@ ln -s "$WORK/victim-reset/keep.txt" "$STALE_ROOT/alwaysconnect-reset.PIDLINK/own
 sleep 30 & LIVE_OWNER_PID=$!
 printf '%s\n' "$LIVE_OWNER_PID" > "$STALE_ROOT/alwaysconnect-reset.LIVE/owner.pid"
 printf '%s\n' "$LIVE_OWNER_PID" > "$STALE_ROOT/alwaysconnect-uninst.LIVE/owner.pid"
-bash "$UNINSTALL" >/dev/null 2>&1
+bash "$UNINSTALL_ISO" >/dev/null 2>&1
 kill "$LIVE_OWNER_PID" 2>/dev/null || true
 wait "$LIVE_OWNER_PID" 2>/dev/null || true
 # 1) Stale directories are removed
@@ -306,7 +319,7 @@ printf '#!/bin/bash\nsleep 30\n' > "$WORK/reset-network.sh"
 chmod +x "$WORK/reset-network.sh"
 /bin/bash "$WORK/reset-network.sh" </dev/null >/dev/null 2>&1 & CONCURRENT_RESET_PID=$!
 sleep 0.1
-bash "$UNINSTALL" >/dev/null 2>&1
+bash "$UNINSTALL_ISO" >/dev/null 2>&1
 kill "$CONCURRENT_RESET_PID" 2>/dev/null || true
 wait "$CONCURRENT_RESET_PID" 2>/dev/null || true
 kept "$STALE_ROOT/alwaysconnect-reset.CONCURRENT_NOPID"
@@ -357,9 +370,13 @@ for tool, real in (("dscl", "/usr/bin/dscl"), ("id", "/usr/bin/id")):
 stage_only = work / "uninstall-stage-only.sh"
 stage_base = work / "stage-base"
 stage_base.mkdir(exist_ok=True)
-patched = s.replace('if [ $TESTING = 0 ] && [ $DRY = 0 ] && [ "$(id -u)" != 0 ]; then', 'if false; then')
-patched = patched.replace('BASE=/private/tmp', f'BASE="{stage_base}"')
-patched = patched.replace('exec /bin/bash "$STAGE/uninstall.sh" "${ARGS[@]}"', 'echo "STAGED_OK"; exit 0')
+# A missed redirect would run the real uninstall on this Mac: refuse (§168; the whole test is jailed too).
+def swap(text, old, new):
+    assert text.count(old) == 1, f"redirect no longer matches uninstall.sh: {old!r}"
+    return text.replace(old, new)
+patched = swap(s, 'if [ $TESTING = 0 ] && [ $DRY = 0 ] && [ "$(id -u)" != 0 ]; then', 'if false; then')
+patched = swap(patched, 'BASE=/private/tmp', f'BASE="{stage_base}"')
+patched = swap(patched, 'exec /bin/bash "$STAGE/uninstall.sh" ${ARGS[@]+"${ARGS[@]}"}', 'echo "STAGED_OK"; exit 0')
 stage_only.write_text(patched)
 env = dict(os.environ)
 env["PATH"] = f"{spy_dir}:/usr/bin:/bin"
@@ -369,9 +386,112 @@ assert res.returncode == 0 and "STAGED_OK" in res.stdout, f"stage-only failed: {
 calls = [line for line in spy_log.read_text().splitlines() if line.strip()]
 assert not any(c.startswith("dscl ") for c in calls), f"FINISH=0 called dscl unnecessarily: {calls}"
 assert not any(c == "id -u someone" for c in calls), f"FINISH=0 called id -u TARGET_USER unnecessarily: {calls}"
+# §168: an ordinary user running it bare must reach sudo (Bash 3.2 aborted on the empty
+# array), and options must survive the hop. sudo is a stub that only records its arguments.
+sudo_log = work / "sudo.log"
+(spy_dir / "sudo").write_text(f"#!/bin/bash\nprintf '[%s]' \"$@\" > '{sudo_log}'\n")
+os.chmod(spy_dir / "sudo", 0o755)
+for args in ([], ["--keep-settings", "--user", "some one"]):
+    sudo_log.unlink(missing_ok=True)
+    res = subprocess.run(["/bin/bash", sys.argv[1], *args], capture_output=True, text=True, env=env, timeout=10)
+    want = "".join(f"[{a}]" for a in ["/bin/bash", sys.argv[1], *args])
+    got = sudo_log.read_text() if sudo_log.exists() else None
+    assert res.returncode == 0 and got == want, f"non-root args={args}: rc={res.returncode} sudo={got!r} {res.stderr!r}"
+print("  PASS non-root run without arguments reaches sudo")
 PY
 [ $? -eq 0 ] && pass "root env gate and FINISH=0 subshell checks" || fail "root env gate / FINISH=0 subshell check"
 rm -rf "$R"
+
+echo "== 7b leftovers of interrupted runs: staged copies and App snapshots (§168)"
+setup
+T="$R/tmp"
+mkdir -p "$T"
+mkdir -m 700 "$T/alwaysconnect-uninstall.OLD" "$T/alwaysconnect-root.OLD" "$T/alwaysconnect-root.NAMED" "$WORK/victim-root"
+mkdir -m 755 "$T/alwaysconnect-root.OPEN" "$T/alwaysconnect-uninstall.OPEN"
+mkdir -m 700 "$T/alwaysconnect-other.OLD"
+app_bundle "$T/alwaysconnect-root.OLD/AlwaysConnect.app" com.alwaysconnect.app
+touch "$WORK/victim-root/keep.txt"
+ln -s "$WORK/victim-root" "$T/alwaysconnect-root.LINK"
+ln -s "$WORK/victim-root" "$T/alwaysconnect-uninstall.LINK"
+cp -R "$T" "$WORK/leftovers"   # the same set again, for the case with a running bootstrap
+rm -rf "$T/alwaysconnect-root.NAMED"
+# Started the way sudo does it: two ancestors whose command line names uninstall.sh.
+mkdir -p "$WORK/anc"
+printf '#!/bin/bash\nif [ "$1" = outer ]; then /bin/bash "$0" inner "$2"; else /bin/bash "$2"; fi\nexit $?\n' > "$WORK/anc/sudo-uninstall.sh"
+/bin/bash "$WORK/anc/sudo-uninstall.sh" outer "$UNINSTALL_ISO" >/dev/null 2>&1
+gone "$T/alwaysconnect-uninstall.OLD"
+gone "$T/alwaysconnect-root.OLD"
+kept "$T/alwaysconnect-root.OPEN"        # not made by mktemp -d: not ours
+kept "$T/alwaysconnect-uninstall.OPEN"
+kept "$T/alwaysconnect-other.OLD"
+kept "$T/alwaysconnect-root.LINK"
+kept "$T/alwaysconnect-uninstall.LINK"
+kept "$WORK/victim-root/keep.txt"
+no_stage() { ls -d "$T"/alwaysconnect-uninstall.?????? >/dev/null 2>&1 && fail "staged copy left behind" || pass "staged copy removed"; }
+no_stage
+rm -rf "$R"
+# A directory named on a live command line stays; so does every snapshot
+# while any RootBootstrap runs; a second uninstaller keeps staged copies.
+for live in named bootstrap uninstaller; do
+    setup
+    cp -R "$WORK/leftovers" "$R/tmp"
+    T="$R/tmp"
+    case $live in
+        named) /bin/bash -c 'sleep 30; :' "$T/alwaysconnect-root.NAMED/AlwaysConnect.app/run" >/dev/null 2>&1 & ;;
+        bootstrap) /bin/bash -c 'sleep 30; : mktemp -d alwaysconnect-root.XXXXXXXX' >/dev/null 2>&1 & ;;
+        uninstaller) mkdir -p "$WORK/other"; printf 'sleep 30\n:\n' > "$WORK/other/uninstall.sh"
+            /bin/bash "$WORK/other/uninstall.sh" >/dev/null 2>&1 & ;;
+    esac
+    LIVE=$!
+    sleep 0.1
+    bash "$UNINSTALL_ISO" >/dev/null 2>&1
+    pkill -P "$LIVE" 2>/dev/null; kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+    echo "-- live: $live"
+    case $live in
+        named) kept "$T/alwaysconnect-root.NAMED"; kept "$T/alwaysconnect-root.OLD"; gone "$T/alwaysconnect-uninstall.OLD" ;;
+        bootstrap) kept "$T/alwaysconnect-root.OLD"; gone "$T/alwaysconnect-uninstall.OLD" ;;
+        uninstaller) gone "$T/alwaysconnect-root.OLD"; kept "$T/alwaysconnect-uninstall.OLD" ;;
+    esac
+    rm -rf "$R"
+done
+python3 - "$UNINSTALL" "$WORK" <<'PY'
+from pathlib import Path
+import os, subprocess, sys
+s = Path(sys.argv[1]).read_text()
+work = Path(sys.argv[2])
+funcs = s[s.index("temp_dir_in_use() {"):s.index("if [ $TESTING = 1 ]; then\n    TEMP_BASES=")]
+d = work / "alwaysconnect-root.Foreign"
+d.mkdir(mode=0o700)
+def safe(uid, table, name=d):
+    # $$ is the shell itself; the table is a made-up process list.
+    return subprocess.run(["/bin/bash", "-c", "set -u\nTESTING=1 MY_UID=$1 UNINST_TMP='' STAGE='' STALE_PS=$2\n"
+                           + funcs + '\ntemp_dir_safe_to_remove "$3"', "t", str(uid), table, str(name)]).returncode == 0
+quiet = "    1     0 /sbin/launchd\n"
+assert safe(os.getuid(), quiet), "an unused private directory of ours must be removable"
+assert not safe(os.getuid() + 1, quiet), "another user's directory must be kept"
+assert not safe(os.getuid(), ""), "unreadable process list must keep everything"
+r = work / "alwaysconnect-reset.Desktop"
+r.mkdir(mode=0o700)
+# ps escapes the Chinese file name when LANG is unset, as it is for root.
+for shown in ("恢复网络", r"\M-f\M^A\M-"):
+    row = quiet + f"  777     1 /bin/bash /Users/someone/Desktop/AlwaysConnect {shown}.command\n"
+    assert not safe(os.getuid(), row, r), f"a running Desktop recovery must keep its directory: {shown}"
+print("  PASS foreign owner, unreadable process list and Desktop recovery keep directories")
+# A run that stops halfway must not exit 0, whether it crashed or merely ended early.
+mark = 'echo "== AlwaysConnect 卸载 '
+assert s.count(mark) == 1
+root = work / "crash-root"
+root.mkdir()
+env = {**os.environ, "ALWAYSCONNECT_UNINSTALL_ROOT": str(root), "ALWAYSCONNECT_UNINSTALL_HOME": str(root)}
+for name, stop in (("crash", ': "$NOT_SET_ANYWHERE"'), ("early", "exit 0")):
+    broken = work / name / "uninstall.sh"
+    broken.parent.mkdir()
+    broken.write_text(s.replace(mark, stop + "\n" + mark))
+    res = subprocess.run(["/bin/bash", str(broken)], capture_output=True, text=True, env=env, timeout=10)
+    assert "AlwaysConnect 卸载" not in res.stdout and res.returncode != 0, f"{name}: stopped uninstall exited {res.returncode}"
+print("  PASS an aborted uninstall is not reported as finished")
+PY
+[ $? -eq 0 ] && pass "directory ownership and abort status" || fail "directory ownership / abort status"
 
 echo "== 8 capture_bounded timeout kills grandchildren, preserves partial output, leaves no orphan sleep/subshell (file + diskless)"
 python3 - "$UNINSTALL" "$WORK" <<'PY'

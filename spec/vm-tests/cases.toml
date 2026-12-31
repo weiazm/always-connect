@@ -7173,6 +7173,57 @@ refs = ["DESIGN §145.4"]
 notes = "针对 §145.4 四项安全与容错加固的来宾真内核端到端回归（交虚拟机批次执行）。"
 
 [[case]]
+id = "FLT-06"
+feature = "network-recovery"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/reset-network-test.sh"
+timeout_sec = 300
+title = "恢复与卸载脚本读不到进程表也能走完，普通用户直接卸载不报错，中断残留被清掉"
+run = [
+  "scripts/reset-network-test.sh",
+  "scripts/uninstall-test.sh",
+]
+expect = [
+  "命令超时后结束整棵进程树；ps 失败或卡住时只结束直接子进程，每条命令仍在时限内返回",
+  "proxy-pf-token 是命名管道、目录或软链接时不读取，恢复照常走完",
+  "普通用户不带参数运行 uninstall.sh 能走到 sudo；没跑到结尾的卸载返回非 0",
+  "只删自己所有、权限 0700、不是软链接、没有进程在用的 alwaysconnect-uninstall.* 与 alwaysconnect-root.*；读不到进程表时全部保留",
+]
+refs = ["DESIGN §168.2"]
+notes = "真实现象：卸载脚本不带参数时报 ORIG[@]: unbound variable；中断的安装会在 /private/tmp 留下几十 MB 的 App 快照。以 root 清理真实目录仍需虚拟机实测。"
+
+[[case]]
+id = "FLT-07"
+feature = "network-recovery"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:python3 scripts/test-jail-test.py"
+timeout_sec = 120
+title = "会执行卸载与恢复脚本的测试碰不到真实 App、用户文件和外部进程"
+run = [
+  "python3 scripts/test-jail-test.py",
+  "python3 scripts/test-jail-guard.py",
+]
+expect = [
+  "卸载脚本被误指向沙箱外的假 Mac 时，内核写保护、记账 rm、前后对照各自都能拦住或报出",
+  "沙箱内不能给外部进程发信号，不能执行 security、defaults、launchctl 等工具",
+  "执行安装、卸载、恢复脚本或写用户偏好的测试没有进沙箱时，静态门禁报错",
+]
+refs = ["DESIGN §168.1"]
+notes = "真实现象：2026-12-30 与 12-31 故障注入测试两次在宿主机上执行真实卸载，删掉用户支持目录、日志、桌面恢复工具和 /Applications 里的 App，并报告全部通过。"
+
+[[case]]
 id = "OBS-00"
 feature = "network-incidents"
 type = "functional"

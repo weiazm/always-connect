@@ -67,10 +67,13 @@ PY
                 mkdir -p "$RDIR"
                 : > "$RDIR/calls"
                 run() { printf '%s\n' "$*" >> "$RDIR/calls"; }
+                # Without this the extracted function falls back to the real /usr/sbin/scutil.
+                scutil_run_script() { printf '%s\n' "$1" >> "$RDIR/calls"; }
                 printf '%s\n' 'boot boot-1' 'tunnel {"tunnel":{"name":"utun8","index":107,"address":"10.8.0.2"},"gateway":"203.0.113.5","gateway_owners":[{"interface":"en0","router":"192.0.2.1"}]}' > "$RDIR/ledger"
                 restore_ledger_without_helper "$RDIR/ledger" boot-1
                 grep -Fxq '/sbin/route -n delete default' "$RDIR/calls" || { echo "FAIL reset[$st] default route not restored"; exit 1; }
                 grep -Fxq '/sbin/route -n delete -host 203.0.113.5' "$RDIR/calls" || { echo "FAIL reset[$st] gateway route not restored"; exit 1; }
+                grep -Fxq 'remove State:/Network/Service/utun8/DNS' "$RDIR/calls" || { echo "FAIL reset[$st] tunnel DNS entry not removed"; exit 1; }
                 ! grep -q 'pfctl -d' "$RDIR/calls" || { echo "FAIL reset[$st] disabled shared pf"; exit 1; }
                 echo "ok   reset-network[$st]: V2 owned routes restored cleanly without pfctl -d"
             done
