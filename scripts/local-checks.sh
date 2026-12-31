@@ -88,7 +88,7 @@ check_on-demand() { "$REPO/scripts/on-demand-test.sh" && pass on-demand || fail 
 check_gateway() {
 local smoke="$WORK/smoke" gateway="$WORK/gateway"
 mkdir "$smoke" "$gateway"
-OUT=$(printf 'x\n' | "$HELPER" run-once --server https://127.0.0.1:9 --user nobody --max-attempts 2 --no-routes --cookie-store "$smoke/session.json" --support-dir "$smoke" 2>&1); E=$?
+OUT=$(printf 'x\n' | "$HELPER" run-once --server https://127.0.0.1:9 --user nobody --script /usr/bin/true --max-attempts 2 --no-routes --cookie-store "$smoke/session.json" --support-dir "$smoke" 2>&1); E=$?
 [ $E -eq 3 ] && echo "$OUT" | grep -q "STATE authenticating" && echo "$OUT" | grep -q "TERMINAL attempts-exhausted" && pass smoke || { fail smoke; echo "$OUT" | tail -20; }
 D="$WORK/ac-mock"; mkdir "$D"
 openssl req -x509 -newkey rsa:2048 -keyout "$D/ca-key.pem" -out "$D/ca-cert.pem" -days 2 -nodes -subj "/CN=Mock Test CA" 2>/dev/null
@@ -98,7 +98,7 @@ openssl x509 -req -in "$D/server.csr" -CA "$D/ca-cert.pem" -CAkey "$D/ca-key.pem
 python3 "$REPO/core/scripts/mock-anyconnect.py" 4444 "$D/server-cert.pem" "$D/server-key.pem" "$D/ca-cert.pem" >"$D/mock.log" 2>&1 & MP=$!
 for _ in $(seq 1 20); do nc -z 127.0.0.1 4444 2>/dev/null && break; sleep 0.5; done
 O="$gateway/out.txt"
-printf 'testpass\n' | "$HELPER" run-once --server https://127.0.0.1:4444 --user testuser --cafile "$D/ca-cert.pem" --max-attempts 3 --no-routes --debug-child-output --cookie-store "$gateway/session.json" --support-dir "$gateway" > "$O" 2>&1 & RP=$!
+printf 'testpass\n' | "$HELPER" run-once --server https://127.0.0.1:4444 --user testuser --cafile "$D/ca-cert.pem" --script /usr/bin/true --max-attempts 3 --no-routes --debug-child-output --cookie-store "$gateway/session.json" --support-dir "$gateway" > "$O" 2>&1 & RP=$!
 ( sleep 120; kill $RP 2>/dev/null ) & WP=$!
 wait $RP; E=$?; kill $WP 2>/dev/null; kill $MP 2>/dev/null
 [ "$E" = 3 ] && grep -q "credential password" "$O" && grep -q "credential cookie" "$O" && grep -q "TERMINAL attempts-exhausted" "$O" && grep -q mockcookie123 "$gateway/session.json" && pass mock-gateway || { fail "mock-gateway exit=$E"; tail -30 "$O"; }

@@ -59,7 +59,7 @@ run_profile() {
     local started=$SECONDS
     ( printf 'testpass\n' | ALWAYSCONNECT_TEST_APPROVAL_MIN=${APPROVAL_MIN:-2} ALWAYSCONNECT_TEST_PUSH_BACKOFF=1 \
         "$HELPER" run-once --server "https://127.0.0.1:$port" --user testuser "${extra[@]+"${extra[@]}"}" \
-        --cafile "$W/ca.pem" --max-attempts "$attempts" --no-routes --debug-child-output \
+        --cafile "$W/ca.pem" --script /usr/bin/true --max-attempts "$attempts" --no-routes --debug-child-output \
         --cookie-store "$W/$name/session.json" --support-dir "$W/$name" \
         > "$W/$name.out" 2>&1 ) &
     local rp=$!
@@ -91,7 +91,7 @@ run_profile html-200-portal 2 --html-status 200 & pids+=("$!")
     entry_mp=${entry_info%% *}; entry_port=${entry_info##* }
     mkdir -p "$W/redirect-302"
     ( printf 'testpass\n' | "$HELPER" run-once --server "https://127.0.0.1:$entry_port" --user testuser \
-        --cafile "$W/ca.pem" --max-attempts 2 --no-routes --debug-child-output \
+        --cafile "$W/ca.pem" --script /usr/bin/true --max-attempts 2 --no-routes --debug-child-output \
         --cookie-store "$W/redirect-302/session.json" --support-dir "$W/redirect-302" \
         > "$W/redirect-302.out" 2>&1 ) &
     rp=$!

@@ -68,7 +68,7 @@ run() {
     ( printf 'testpass\n%s' "${ANSWERS:-}" | ALWAYSCONNECT_TEST_APPROVAL_MIN=${APPROVAL_MIN:-2} ALWAYSCONNECT_TEST_PUSH_BACKOFF=1 \
         ALWAYSCONNECT_TEST_APPROVAL_UNANSWERED="${APPROVAL_UNANSWERED:-}" \
         "$HELPER" run-once --server "https://127.0.0.1:$port" --user testuser "${extra[@]+"${extra[@]}"}" --cafile "$W/ca.pem" \
-        --max-attempts "$attempts" --no-routes --debug-child-output --cookie-store "$W/$name/session.json" --support-dir "$W/$name" \
+        --script /usr/bin/true --max-attempts "$attempts" --no-routes --debug-child-output --cookie-store "$W/$name/session.json" --support-dir "$W/$name" \
         > "$W/$name.out" 2>&1 ) &
     local rp=$!
     ( sleep 60; kill $rp 2>/dev/null ) & local wp=$!

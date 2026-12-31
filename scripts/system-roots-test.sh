@@ -54,7 +54,7 @@ if [ -x "$HELPER" ]; then
     # Control: Apple roots alone must reject the private CA gateway.
     set +e
     printf 'testpass\n' | "$HELPER" run-once --server "https://localhost:$PORT" --user testuser \
-        ${OCARG[@]+"${OCARG[@]}"} --cafile "$WORK/apple-only.pem" --max-attempts 1 --no-routes \
+        ${OCARG[@]+"${OCARG[@]}"} --cafile "$WORK/apple-only.pem" --script /usr/bin/true --max-attempts 1 --no-routes \
         --cookie-store "$WORK/rej.json" --support-dir "$WORK/rej" > "$WORK/rej.out" 2>&1
     set -e
     grep -q '^STATE .*Cisco 网关证书校验失败' "$WORK/rej.out" || {
@@ -67,7 +67,7 @@ if [ -x "$HELPER" ]; then
     # Merged bundle: Apple roots + admin-trusted private CA succeeds and captures cookie.
     set +e
     printf 'testpass\n' | "$HELPER" run-once --server "https://localhost:$PORT" --user testuser \
-        ${OCARG[@]+"${OCARG[@]}"} --cafile "$WORK/merged.pem" --max-attempts 1 --no-routes \
+        ${OCARG[@]+"${OCARG[@]}"} --cafile "$WORK/merged.pem" --script /usr/bin/true --max-attempts 1 --no-routes \
         --cookie-store "$WORK/ok.json" --support-dir "$WORK/ok" > "$WORK/ok.out" 2>&1
     set -e
     grep -q mockcookie123 "$WORK/ok.json" 2>/dev/null || {

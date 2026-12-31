@@ -627,7 +627,7 @@ slow_driver = (
     + "  dt=$(( SECONDS - t0 ))\n"
     + "  printf 'SLOW %s rc=%s dt=%s\\n' \"$fn\" \"$rc\" \"$dt\"\n"
     + "  [ \"$rc\" = 124 ] || exit 1\n"
-    + "  [ \"$dt\" -le 3 ] || { echo \"FAIL_SLOW_DRIFT $fn dt=$dt\"; exit 1; }\n"
+    + "  [ \"$dt\" -le 4 ] || { echo \"FAIL_SLOW_DRIFT $fn dt=$dt\"; exit 1; }\n"
     + "done\n"
 )
 res3 = subprocess.run(["/bin/bash", "-c", slow_driver], capture_output=True, text=True, timeout=30)

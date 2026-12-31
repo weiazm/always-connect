@@ -243,14 +243,14 @@ start_relay 4463 4464
 OCARG=(); [ -n "${ALWAYSCONNECT_TEST_OPENCONNECT:-}" ] && OCARG=(--openconnect "$ALWAYSCONNECT_TEST_OPENCONNECT")
 # Direct OpenConnect, using a test CA which did not sign this gateway.
 printf 'testpass\n' | "$HELPER" run-once --server https://localhost:4464 --user testuser ${OCARG[@]+"${OCARG[@]}"} \
-    --cafile untrusted.pem --max-attempts 1 --no-routes --cookie-store "$W/rejected.json" --support-dir "$W/direct-rejected" > "$W/rejected.out" 2>&1
+    --cafile untrusted.pem --script /usr/bin/true --max-attempts 1 --no-routes --cookie-store "$W/rejected.json" --support-dir "$W/direct-rejected" > "$W/rejected.out" 2>&1
 if grep -q '^STATE .*Cisco 网关证书校验失败' "$W/rejected.out" && ! grep -q '^STATE connected ' "$W/rejected.out"; then
     pass "direct engine reports the gateway certificate failure before connection"
 else
     fail "direct engine certificate failure status"
 fi
 printf 'testpass\n' | "$HELPER" run-once --server https://localhost:4463 --user testuser ${OCARG[@]+"${OCARG[@]}"} \
-    --relay-ip "$RELAY_IP" --relay-pin "$RELAY_PIN" --max-attempts 3 --no-routes --debug-child-output \
+    --relay-ip "$RELAY_IP" --relay-pin "$RELAY_PIN" --script /usr/bin/true --max-attempts 3 --no-routes --debug-child-output \
     --cookie-store "$W/session.json" --support-dir "$W/support" > "$W/engine.out" 2>&1 &
 RP=$!
 ( sleep 120; kill $RP 2>/dev/null ) & WP=$!
@@ -273,7 +273,7 @@ grep -qE 'testpass|mockcookie123|webvpn=' "$W/relay.log" && fail "relay log leak
     pass "relay log carries no password or cookie"
 # Straight to the mock without the relay: refused for want of a certificate.
 printf 'testpass\n' | "$HELPER" run-once --server https://127.0.0.1:4464 --user testuser --cafile ca.pem \
-    --max-attempts 1 --no-routes --cookie-store "$W/direct.json" --support-dir "$W/direct" > "$W/direct.out" 2>&1
+    --script /usr/bin/true --max-attempts 1 --no-routes --cookie-store "$W/direct.json" --support-dir "$W/direct" > "$W/direct.out" 2>&1
 grep -q "credential password" "$W/direct.out" && ! grep -q mockcookie123 "$W/direct.json" 2>/dev/null &&
     pass "without the relay the gateway refuses openconnect" || fail "direct login unexpectedly worked"
 

@@ -801,7 +801,9 @@ GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c
             esac
             dt=$(( SECONDS - t0 ))
             [ "$rc" = 124 ] || { echo "FAIL slow-tick $fn expected rc=124, got $rc"; exit 1; }
-            [ "$dt" -le 3 ] || { echo "FAIL slow-tick $fn drifted to ${dt}s (>3s)"; exit 1; }
+            # wall_limit=2s + stretched terminate_tree sleep (0.5s) + 2x ps/awk can round
+            # up to 4s on loaded runners; an uncapped 10-tick loop still takes >=5.5s.
+            [ "$dt" -le 4 ] || { echo "FAIL slow-tick $fn drifted to ${dt}s (>4s)"; exit 1; }
         done
     )
 )
