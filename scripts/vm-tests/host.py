@@ -15,6 +15,7 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -98,6 +99,13 @@ CSTP_SECOND_NAME = "vm-cstp-b.example"
 CSTP_KEYCHAIN_PASSWORD = "cstp-fixture"
 CSTP_FIXTURE_PASSWORD = "synthetic-cstp-fixture"
 CSTP_CLIENT_LABEL = "AlwaysConnect CSTP fixture client"
+# Unambiguous lowercase letters only (no 0/o, 1/i/l, 2/z, 5/s, 6/g/q, 8/b) so
+# macOS Vision OCR never misreads the temporary CSTP keychain stem in prompts.
+CSTP_KEYCHAIN_ALPHABET = "acdefhkmnprtuvwxy"
+
+
+def _new_cstp_keychain_stem():
+    return "cstp-" + "".join(secrets.choice(CSTP_KEYCHAIN_ALPHABET) for _ in range(10))
 GUI_KEYCHAIN_CASES = ("PRX-07", "CFG-07", *sorted(OWN_TUN_CASES))
 ISOLATED_CASES = {"RCV-03", "IMM-09", "GEO-01", "GEO-02", "UNI-02", "DIAG-11",
                   "SEC-06", "SEC-09", "CFG-12", "DNS-21", "DNS-23", "UI-03",
@@ -626,12 +634,16 @@ class Guest:
         return False
 
     def approve_password_prompt(self, matches, *, submit=True, input_password=None,
-                                confirm_labels=("ok", "好", "update settings", "allow access"), require_button=False):
+                                confirm_labels=("ok", "好", "update settings", "allow access"),
+                                require_button=False, incidental=None):
         connection, secret = self.console()
         with connection:
             screen = Console(connection, secret)
             rows = screen.text(str(OCR))
             if Guest._dismiss_local_network_prompt(screen, rows):
+                print("Dismissed incidental local-network prompt", flush=True)
+                if incidental is not None:
+                    incidental["local_network"] = incidental.get("local_network", 0) + 1
                 time.sleep(0.5)
                 return False
             if Guest._submit_password_prompt(
@@ -643,22 +655,32 @@ class Guest:
                 screen, rows, Guest._is_fixture_keychain_prompt,
                 confirm_labels=("always allow", "始终允许"), require_button=True,
             ):
+                print("Approved incidental fixture vault prompt", flush=True)
+                if incidental is not None:
+                    incidental["vault"] = incidental.get("vault", 0) + 1
                 time.sleep(0.1)
                 return False
             return False
 
-    def approve_cstp_key(self):
-        return self.approve_password_prompt(
-            # macOS says "access" when only the version of the App is new to it.
-            lambda text: (re.search(r"alwaysconnect wants to (?:sign using|access) key", text)
-                          and (CSTP_CLIENT_LABEL.casefold() in text or re.search(r'["“]client["”]', text))
-                          and re.search(r"\bcstp-[a-f0-9]{10}\b", text)),
-            input_password=CSTP_KEYCHAIN_PASSWORD, confirm_labels=("always allow", "始终允许"), require_button=True)
+    @staticmethod
+    def _is_cstp_key_prompt(text):
+        # macOS says "access" when only the version of the App is new to it.
+        return bool(
+            re.search(r"alwaysconnect wants to (?:sign using|access) key", text)
+            and (CSTP_CLIENT_LABEL.casefold() in text or re.search(r'["“]client["”]', text))
+            and re.search(r"\bcstp-[a-z0-9]{10}\b", text)
+        )
 
-    def approve_fixture_vault(self):
+    def approve_cstp_key(self, *, incidental=None):
+        return self.approve_password_prompt(
+            Guest._is_cstp_key_prompt,
+            input_password=CSTP_KEYCHAIN_PASSWORD, confirm_labels=("always allow", "始终允许"),
+            require_button=True, incidental=incidental)
+
+    def approve_fixture_vault(self, *, incidental=None):
         return self.approve_password_prompt(
             Guest._is_fixture_keychain_prompt,
-            confirm_labels=("always allow", "始终允许"), require_button=True)
+            confirm_labels=("always allow", "始终允许"), require_button=True, incidental=incidental)
 
     def approve_local_network_prompt(self):
         connection, secret = self.console()
@@ -1599,7 +1621,9 @@ def cstp_guest_identity(guest, p12):
     security = ("/usr/bin/security",)
     original = shlex.split(guest.graphical_call(*security, "list-keychains", "-d", "user").stdout)
     password_val = CSTP_KEYCHAIN_PASSWORD
-    keychain = f"/Users/vmtest/Library/Keychains/cstp-{uuid.uuid4().hex[:10]}.keychain-db"
+    stem = _new_cstp_keychain_stem()
+    keychain = f"/Users/vmtest/Library/Keychains/{stem}.keychain-db"
+    print(f"Created guest CSTP keychain {stem}", flush=True)
     signed = guest.call("/usr/bin/codesign", "-dv", "--verbose=4", batch.APP_EXECUTABLE,
                         capture_output=True, timeout=8).stderr
     cdhash = re.search(r"^CDHash=([0-9a-f]{40})$", signed, re.M)

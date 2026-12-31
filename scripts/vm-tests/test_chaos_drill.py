@@ -943,14 +943,14 @@ v_normal = chaos_check_invariants(
   nil, s, 'CHAOS-01',
   {{ connected: false, dns_down: false, second_net: false, second_mode: 'other-router', second_rank: 'primary',
      proxy_on: false, egress_on: false }},
-  0, 0, -> {{ seq += 1 }}
+  0, 0, -> {{ seq += 1 }}, direct_probe_limit: 0
 )
 # Disconnected + other-router secondary (en0 remains primary): must still require online? and fail when false.
 v_other_secondary = chaos_check_invariants(
   nil, s, 'CHAOS-01',
   {{ connected: false, dns_down: false, second_net: true, second_mode: 'other-router', second_rank: 'secondary',
      proxy_on: false, egress_on: false }},
-  0, 0, -> {{ seq += 1 }}
+  0, 0, -> {{ seq += 1 }}, direct_probe_limit: 0
 )
 puts JSON.generate({{
   other_primary_ok: v_other_primary[:ok],
