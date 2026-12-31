@@ -530,7 +530,8 @@ def chaos_verify_proxy_site(scratch, conn_state, state_label, limit: CHAOS_PROXY
 end
 
 def chaos_check_invariants(scratch, session, id, expected, step_route_changes, total_route_changes,
-                           sample_seq, disconnect_result: nil, action: nil, restore_dhcp: nil)
+                           sample_seq, disconnect_result: nil, action: nil, restore_dhcp: nil,
+                           direct_probe_limit: 10.0)
   # 1. Status must respond within 1 second.
   st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
   parsed = st[:ok] ? (JSON.parse(st[:out]) rescue nil) : nil
@@ -723,7 +724,13 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
     end
     anchor = protection_anchor(id, "sample-#{sample_seq.call}")
     restore_dhcp&.call if anchor.fetch('rules', anchor.fetch('block_rules')).zero?
-    direct_ok = chaos_direct_dns_unavailable?(expected) ? protection_https(session.address, seconds: 4).zero? : online?
+    direct_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + direct_probe_limit.to_f
+    direct_ok = false
+    loop do
+      direct_ok = chaos_direct_dns_unavailable?(expected) ? protection_https(session.address, seconds: 4).zero? : online?
+      break if direct_ok || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= direct_deadline
+      sleep 0.5
+    end
     unless anchor.fetch('block_rules').zero? && direct_ok
       return {
         ok: false,
@@ -882,10 +889,14 @@ def case_chaos_01(scratch)
       stopped_for_budget = false
       overlapped_steps = 0
       link_down_dirty = false
+      restore_dhcp_seq = 0
       lag = GuestLag.new
       restore_dhcp_if_dirty = lambda do
         next unless link_down_dirty
-        protection_request(id, 'restore-dhcp-service', seconds: 28)
+        restore_dhcp_seq += 1
+        reply = protection_request(id, "restore-dhcp-service-#{restore_dhcp_seq}", seconds: 28)
+        check(reply['original_dhcp_route'] == true && reply['configured_resolver_active'] == true,
+              "restore-dhcp-service-#{restore_dhcp_seq} did not confirm address and default route restoration: #{reply.inspect}")
         link_down_dirty = false
       end
 
@@ -1134,7 +1145,8 @@ def case_chaos_01(scratch)
         second_lease&.close rescue nil
         router_lease&.close rescue nil
         if link_down_dirty
-          protection_request(session.id, 'restore-dhcp-service', seconds: 28) rescue nil
+          restore_dhcp_seq += 1
+          protection_request(session.id, "restore-dhcp-service-#{restore_dhcp_seq}", seconds: 28) rescue nil
           link_down_dirty = false
         end
       end

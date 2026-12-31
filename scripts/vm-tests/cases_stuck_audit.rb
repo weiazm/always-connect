@@ -89,25 +89,31 @@ def case_own_tun_34(scratch)
 end
 
 # OWN-TUN-35 (stuck-audit #4a): Saving a changed username + new password in Settings while drop
-# protection is on and App is waiting for physical network (protectedLoginRetryPending).
-# On unfixed code, retry cancels itself on username mismatch while leaving the network held.
+# protection is on and App is genuinely waiting for physical network (protectedLoginRetryPending).
+# Staying connected and restarting the background service during link-down triggers an automatic
+# recovery login (`start: .automatic`), which pauses on missing physical network instead of settling
+# like a manual `cli('connect')` (DESIGN §106). On unfixed code, retry cancels itself on username
+# mismatch while leaving the network held.
 def case_own_tun_35(scratch)
   connected_case(scratch, 'OWN-TUN-35') do |session|
     begin
       cli('drop-protection', 'on')
-      cli('disconnect')
-      wait_until(12, 'OWN-TUN-35: initial disconnect did not settle') do
-        connected_state == 'disconnected' && !own_tun_interface
-      end
+      check(connected_state == 'connected' && own_tun_interface, 'OWN-TUN-35: expected live VPN before link-down')
 
       # Open Settings -> 账号 and cache button coordinates while SSH is still reachable.
       lifecycle_mark(session.id, 'settings-open-ready')
       lifecycle_wait(session.id, 'settings-ready', 35)
 
-      VMFaults.with_fault('link-down', seconds: 25) do
-        cli('connect')
-        wait_until(8, 'OWN-TUN-35: App did not hold network while waiting for physical network') do
-          cli_json('status').dig('drop_protection', 'holding') == true
+      log_baseline = own_helper_log
+      restart_info = nil
+      VMFaults.with_fault('link-down', seconds: 35) do
+        restart_info = protection_request(session.id, 'restart-helper', seconds: 15)
+        wait_until(15, 'OWN-TUN-35: App did not enter automatic waiting-for-network retry after helper restart') do
+          st = cli_json('status')
+          holding = st.dig('drop_protection', 'holding') == true
+          state = st.dig('connection', 'state')
+          paused = own_new_log(log_baseline).any? { |line| line.include?('protected login paused:') }
+          holding && %w[connecting reconnecting].include?(state) && paused
         end
         lifecycle_mark(session.id, 'waiting-for-network')
         lifecycle_wait(session.id, 'account-saved', 18)
@@ -128,7 +134,8 @@ def case_own_tun_35(scratch)
       end
       elapsed = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2)
       own_tun_dns(session.directory, session.options)
-      { saved_username: saved_user.strip, reconnected_after_account_save_seconds: elapsed, state: connected_state }
+      { saved_username: saved_user.strip, helper_restart: restart_info,
+        reconnected_after_account_save_seconds: elapsed, state: connected_state }
     ensure
       cli('disconnect') rescue nil
       wait_until(10, 'OWN-TUN-35: cleanup disconnect did not settle') { connected_state == 'disconnected' } rescue nil
@@ -139,8 +146,10 @@ def case_own_tun_35(scratch)
 end
 
 # OWN-TUN-37 (stuck-audit #4b): Changing ONLY username with blank password while waiting for network.
-# On unfixed d12fb6cf, saveCredentialsFromUI checks hasCredentials against the OLD username, skips
-# KeychainStore.save, overwrites username to one with no keychain entry, and stalls auto-reconnect.
+# Staying connected and restarting the background service during link-down enters genuine automatic
+# waiting-for-network (`protectedLoginRetryPending`, DESIGN §106). On unfixed d12fb6cf,
+# saveCredentialsFromUI checks hasCredentials against the OLD username, skips KeychainStore.save,
+# overwrites username to one with no keychain entry, and stalls auto-reconnect.
 # Fixed code rejects the save with a password prompt, keeps the original account, and reconnects.
 def case_own_tun_37(scratch)
   connected_case(scratch, 'OWN-TUN-37') do |session|
@@ -150,18 +159,21 @@ def case_own_tun_37(scratch)
       check(!original_user.empty?, 'OWN-TUN-37: original stored username is empty')
 
       cli('drop-protection', 'on')
-      cli('disconnect')
-      wait_until(12, 'OWN-TUN-37: initial disconnect did not settle') do
-        connected_state == 'disconnected' && !own_tun_interface
-      end
+      check(connected_state == 'connected' && own_tun_interface, 'OWN-TUN-37: expected live VPN before link-down')
 
       lifecycle_mark(session.id, 'settings-open-ready')
       lifecycle_wait(session.id, 'settings-ready', 35)
 
-      VMFaults.with_fault('link-down', seconds: 25) do
-        cli('connect')
-        wait_until(8, 'OWN-TUN-37: App did not hold network while waiting for physical network') do
-          cli_json('status').dig('drop_protection', 'holding') == true
+      log_baseline = own_helper_log
+      restart_info = nil
+      VMFaults.with_fault('link-down', seconds: 35) do
+        restart_info = protection_request(session.id, 'restart-helper', seconds: 15)
+        wait_until(15, 'OWN-TUN-37: App did not enter automatic waiting-for-network retry after helper restart') do
+          st = cli_json('status')
+          holding = st.dig('drop_protection', 'holding') == true
+          state = st.dig('connection', 'state')
+          paused = own_new_log(log_baseline).any? { |line| line.include?('protected login paused:') }
+          holding && %w[connecting reconnecting].include?(state) && paused
         end
         lifecycle_mark(session.id, 'waiting-for-network')
         lifecycle_wait(session.id, 'account-saved', 18)
@@ -182,7 +194,7 @@ def case_own_tun_37(scratch)
       end
       elapsed = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2)
       own_tun_dns(session.directory, session.options)
-      { original_username: original_user, kept_username: saved_user.strip,
+      { original_username: original_user, kept_username: saved_user.strip, helper_restart: restart_info,
         reconnected_with_original_account_seconds: elapsed, state: connected_state }
     ensure
       cli('disconnect') rescue nil

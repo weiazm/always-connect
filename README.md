@@ -230,21 +230,21 @@ xattr -dr com.apple.quarantine /Applications/AlwaysConnect.app
 - 发现安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要开公开 Issue；反馈问题前请先把服务器地址、账号、内网地址换成示例值。
 
 <details>
-<summary><b>验证状态</b></summary>
+<summary><b>验证状态（0.7.36）</b></summary>
 
 | 项目 | 状态 |
 | --- | --- |
-| 真实网关连接（App 内证书转接，手机确认登录） | ✅ 本机实测 |
-| 断线期间不漏网 | ✅ 本机实测：逐秒探测零泄漏，DNS 与局域网可用 |
-| 掉线后自动连回 | ✅ 本机实测：8 秒自动连回、不需要手机再确认，退出干净 |
-| 从旧版「经 Cisco」升级 | ✅ 整环模拟与安装脚本断言；⏳ 真实网关待实测（I50、I51） |
-| 分流代理（SOCKS5 / HTTP / Hysteria2 / Trojan）、只开代理 | ✅ CI 验证虚拟网卡 TCP/UDP 通路、代理互通及只开代理交接，Trojan 与备用切换有整环测试；⏳ 真机与签名来宾复测见 L47、L68、L90 和 HY-02 |
-| 出口保护 | ✅ CI 整环；⏳ 真实网关待实测（清单 K 节） |
-| 分享配置（导出、导入、撤销） | ✅ CI 整环（隔离的设置与钥匙串）；⏳ 两台 Mac 之间待实测（L36） |
-| 编译、引擎整环、脚本分支、pf 规则解析、证书转接 | ✅ CI（Linux + macOS） |
-| App 未运行时后台服务自行封网 | ⏳ 待实测 |
+| 真实网关连接（App 内证书转接，手机确认登录） | ✅ 历史真机实测；Linux CI `ocserv` 对照（`SIM-01`）与模拟整环（`OWN-31`/`OWN-32`）持续回归 |
+| 断线期间不漏网、开机前旧连接提醒 | ✅ 历史真机实测零泄漏；签名来宾全套保护回归与 `DROP-23`（含真 Safari HTTP/3 对照）通过 |
+| 掉线自动连回、换网/睡眠恢复与长跑稳定性 | ✅ 历史真机实测；签名来宾 237 条完整回归、`SOAK-02` 200 轮与 `CHAOS-01` 26 种子通过 |
+| 从旧版升级（含 0.7.33 → 0.7.36 与旧原生设置迁移） | ✅ 签名来宾实测（`MIG-05`～`07`、`UPD-05`、`UPD-07`）与安装脚本断言通过 |
+| 分流直连、七种分流代理与只开代理 | ✅ CI 与签名来宾实测（含 `PRX-41` 路由就绪门控、备用切换与跨语言托管代理回归） |
+| 出口保护 | ✅ CI 整环与签名来宾实测（`EGR-01`～`32`） |
+| 分享配置（导出、导入、撤销、命令行导入） | ✅ CI 整环与签名来宾实测（`CFG-01`～`13`） |
+| 编译、Rust 核心单测、脚本故障注入、pf 解析与多系统实装卸载 | ✅ GitHub CI 11/11 全绿（Linux + macOS 15 arm64/Intel + macOS 26 实装卸载） |
+| 尚未覆盖项 | ⏳ 多显示器；macOS 15/26 上图标点击事件顺序；真实公司网关多天连续使用 |
 
-完整清单见 [docs/mac-proof-checklist.md](docs/mac-proof-checklist.md)。
+完整自动化对照与历史真机记录见 [docs/mac-proof-checklist.md](docs/mac-proof-checklist.md) 与 [spec/no-real-mac.md](spec/no-real-mac.md)。
 </details>
 
 <details>
