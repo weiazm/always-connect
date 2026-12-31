@@ -7783,6 +7783,28 @@ notes = "2026-12-22 离屏台量出：内容多时面板向上顶出屏幕，开
 # ───────────────────────── 首次安装引导 ─────────────────────────
 
 [[case]]
+id = "UI-08"
+feature = "own-connection"
+type = "regression"
+priority = "P2"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/connections-ui-test.sh"
+timeout_sec = 180
+title = "点面板外关掉面板后立刻点图标能打开，点图标关面板不闪回（模拟）"
+run = ["scripts/connections-ui-test.sh"]
+expect = [
+  "点面板外关闭后 100、150、272 毫秒再点图标，面板都打开",
+  "按在图标上关掉面板，按住 10、80、600 毫秒松手都不重新打开，下一次点击正常打开",
+  "右键点图标、系统弹窗抢走焦点之后的第一次点击都打开面板",
+]
+refs = ["DESIGN §一百六十四"]
+notes = "虚拟机 CFG-12 点掉本地网络授权窗后 272 毫秒再点图标，面板没有打开；v0.7.33 对照隔 150 毫秒十次全被吞掉。"
+
+[[case]]
 id = "WIZ-01"
 feature = "setup-wizard"
 type = "regression"
