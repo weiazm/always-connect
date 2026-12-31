@@ -427,9 +427,11 @@ enum ControlStatus {
     }
 
     private static func egress(_ settings: AppSettings, _ manager: HelperClient) -> [String: Any] {
-        [
-            "on": manager.protectsDrops && settings.egressProtection?.isActive == true,
-            "active": manager.egressActiveNow,
+        let on = manager.protectsDrops && settings.egressProtection?.isActive == true
+        return [
+            "on": on,
+            // The proxies alone keep egressActiveNow true: off is never in force (§176).
+            "active": on && manager.egressActiveNow,
             "level": manager.egressLevel.rawValue,
             "alerts": manager.egressNotices.map { ["rule": $0.id] },
         ]

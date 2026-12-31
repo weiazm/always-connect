@@ -1489,6 +1489,27 @@ refs = ["DESIGN §一百六十六"]
 notes = "面板写着已暂停自动连接，命令行的 last_error 是 null，脚本无从知道为什么不再自动连接。"
 
 [[case]]
+id = "CLI-12"
+feature = "cli-control"
+type = "regression"
+priority = "P2"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/display-consistency-test.sh"
+timeout_sec = 180
+title = "出口保护关着时，status 不说它在生效（模拟）"
+run = ["scripts/display-consistency-test.sh"]
+expect = [
+  "没开出口保护时，任何连接状态下 egress.active 都是 false，分流代理在运行也一样",
+  "分流代理运行时打开出口保护报 true，暂停后立即报 false",
+]
+refs = ["DESIGN §一百七十六"]
+notes = "EGR-16 暂停出口保护后 active 一直是 true，8 遍里 4 遍等超时；代理没来得及重启的几遍才碰巧通过。"
+
+[[case]]
 id = "RUN-01"
 feature = "cli-control"
 type = "smoke"

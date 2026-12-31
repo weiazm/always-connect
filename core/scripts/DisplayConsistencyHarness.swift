@@ -403,6 +403,9 @@ struct DisplayConsistencyHarness {
                   "[\(row.id)] CLI network == \(row.expectedNetwork) (got \(cliNetwork))")
 
             // Global hard invariants on every row:
+            let egress = cli["egress"] as? [String: Any] ?? [:]
+            check(egress["on"] as? Bool == false && egress["active"] as? Bool == false,
+                  "[\(row.id)] INVARIANT: exit protection that is off is never reported in force, proxies running or not (§176)")
             if cliNetwork == "down" {
                 check(effectiveBadge == .alert && dotLabel == "red",
                       "[\(row.id)] INVARIANT: network=down never shows connected/green on icon or settings")
@@ -463,6 +466,21 @@ struct DisplayConsistencyHarness {
             clear()
             check(ControlStatus.snapshot()["last_error"] is NSNull, "[authRefused] \(what) clears CLI last_error")
         }
+
+        // §176: on, it is in force while the service runs the proxies; pausing it ends that at once.
+        client.applyRemoteSnapshot("{\"state\":0,\"detail\":\"\",\"helperAvailable\":true,\"proxyOnlyRunning\":true}")
+        let savedForEgress = ProfileStore.loadAppSettings()
+        for on in [true, false] {
+            var changed = savedForEgress
+            changed.dropProtection = true
+            changed.egressProtection = EgressProtection(enabled: on, groups: [
+                EgressProtection.Group(id: 7, name: "Example", enabled: on, sites: ["example.com"])])
+            ProfileStore.saveAppSettings(changed, updatingEgress: true)
+            let egress = ControlStatus.snapshot()["egress"] as? [String: Any] ?? [:]
+            check(egress["on"] as? Bool == on && egress["active"] as? Bool == on,
+                  "[§176] with the proxies running, exit protection \(on ? "on" : "paused") reports on=\(on) active=\(on) (got \(egress))")
+        }
+        ProfileStore.saveAppSettings(savedForEgress, updatingEgress: true)
 
         // Notification:ControlPrompt.changed -> ControlStatus.observe() + snapshot()["waiting"]
         client.applyRemoteSnapshot("{\"state\":0,\"detail\":\"\",\"helperAvailable\":true}")
