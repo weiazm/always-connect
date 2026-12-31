@@ -58,6 +58,7 @@ def case_own_tun_33(scratch)
       own_tun_dns(session.directory, session.options)
       { recovered_and_connected: reconnected, recover_exit: recover_out[2].exitstatus }
     ensure
+      cli('disconnect') rescue nil
       cli('drop-protection', 'on') rescue nil
     end
   end
@@ -99,13 +100,17 @@ def case_own_tun_35(scratch)
         connected_state == 'disconnected' && !own_tun_interface
       end
 
-      VMFaults.with_fault('link-down', seconds: 32) do
+      # Open Settings -> 账号 and cache button coordinates while SSH is still reachable.
+      lifecycle_mark(session.id, 'settings-open-ready')
+      lifecycle_wait(session.id, 'settings-ready', 35)
+
+      VMFaults.with_fault('link-down', seconds: 25) do
         cli('connect')
         wait_until(8, 'OWN-TUN-35: App did not hold network while waiting for physical network') do
           cli_json('status').dig('drop_protection', 'holding') == true
         end
         lifecycle_mark(session.id, 'waiting-for-network')
-        lifecycle_wait(session.id, 'account-saved', 26)
+        lifecycle_wait(session.id, 'account-saved', 18)
       end
       protection_request(session.id, 'restore-dhcp-service', seconds: 28)
 
@@ -129,6 +134,12 @@ def case_own_tun_36(scratch)
   connected_case(scratch, 'OWN-TUN-36') do |session|
     begin
       cli('drop-protection', 'on')
+      # Drop the tunnel first so no stale utun triggers the 30 s no-internet self-check while Helper is frozen.
+      protection_request(session.id, 'kill-openconnect-1')
+      wait_until(8, 'OWN-TUN-36: did not enter reconnecting+holding after tunnel drop') do
+        st = cli_json('status')
+        st.dig('connection', 'state') == 'reconnecting' && st.dig('drop_protection', 'holding') == true
+      end
       protection_request(session.id, 'freeze-helper', seconds: 10)
 
       # Trigger servicePatience timeout (~5 s) so helperUnresponsive becomes true while networkHeld.
