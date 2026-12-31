@@ -44,7 +44,10 @@ members = [
     declaration(client_src, 'private func performHelperInstall('),
     declaration(client_src, 'func waitUntilServiceAnswers(', optional=True),
     on_test_clock(declaration(client_src, 'func scheduleRestartRecovery(wasActive: Bool, attempt: Int = 0)')),
-    declaration(client_src, 'private func recoverAfterInterruption(wasActive: Bool)'),
+    declaration(client_src, 'private func recoverAfterInterruption()'),
+    declaration(client_src, 'func giveUpOnService()'),
+    declaration(client_src, 'func endRestartRecovery()'),
+    declaration(client_src, 'func serviceAnswered()'),
 ]
 
 has_service_sync = (repo / 'Sources/App/ServiceSync.swift').is_file()
@@ -195,7 +198,9 @@ final class HelperClient {
     var loginIntentActive = false
     // The login side of §175 has its own fixture (login-continuity-test.sh).
     enum LoginTurn { case late, recovered }
-    var loginSettled = false, sessionLostWithService = false
+    var loginSettled = false, sessionLostWithService = false, restartRecoveryAsking = false, serviceGivenUp = false
+    var dropProtectionUntold = false
+    func stopLogin(_ notice: String?) {}
     func dropLoginIntent() { loginIntentActive = false }
     func continueLogin(after turn: LoginTurn) {}
     func pushDropProtection(completion: @escaping () -> Void) { completion() }
@@ -363,7 +368,7 @@ final class HelperClient {
     }
 
     func testRecoverAfterInterruption(wasActive: Bool) {
-        recoverAfterInterruption(wasActive: wasActive)
+        recoverAfterInterruption()
     }
 
     func runNextScheduledRetry() -> Bool {

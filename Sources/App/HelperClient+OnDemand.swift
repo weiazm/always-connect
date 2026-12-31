@@ -29,8 +29,8 @@ extension HelperClient {
         setupOnDemandDisconnection()
         setupReachability()
         onDemand.disconnect = { [weak self] in
+            // Still asked for: a service that is gone cannot end the session itself.
             self?.awaitingRestartRecovery = false
-            self?.restartRecoveryPending = false
             self?.sessions.invalidate(.onDemandStop)
             self?.onDemandDisconnect.begin()
         }
@@ -46,8 +46,7 @@ extension HelperClient {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
         onDemand.refreshService = { [weak self] in
-            self?.awaitingRestartRecovery = false
-            self?.restartRecoveryPending = false
+            self?.endRestartRecovery()
             self?.markHelperReachable()
             self?.onDemandDisconnect.recover()
             self?.refreshStatus()

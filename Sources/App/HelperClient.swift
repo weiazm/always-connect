@@ -107,6 +107,14 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var loginLookupEnds = DispatchTime.now()
     /// 正在重连 set by the App for a session that ended with its service.
     var sessionLostWithService = false
+    /// The App stopped the relay the running engine uses, and no other took over yet.
+    var engineCutOff = false
+    /// The relay of a connect the service never answered: it may still carry it out.
+    var unansweredRelay: CertificateRelay?
+    /// The keychain refused the password; only the user's next step reads it again.
+    var keychainRefused = false
+    /// The service did not come back in time; its next answer goes on from there.
+    var serviceGivenUp = false
     /// The service showed this login under way: its end is this login's end.
     var loginReachedEngine = false
     /// The App itself ended the session on the way to another start.
@@ -403,6 +411,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             return
         }
         passwordCache.invalidate()
+        keychainRefused = false
         onDemand.credentialsChanged()
         applyCredentialsToRunningSession(certificateChanged: certificateChanged)
         continueLogin(after: .accountSaved)
@@ -466,9 +475,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         helperAvailable = true
         helperConnectionRefused = false
         helperUnavailableReason = nil
-        restartRecoveryPending = false
         if lastError.flatMap(Self.ownLoginError) == nil { lastError = nil }
         helperUnresponsive = false
+        serviceAnswered()
     }
 
     func markHelperUnreachable() {
@@ -934,6 +943,15 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             guard pending else { return }
             pending = false
             completion(result)
+            switch result {
+            case .timedOut: serviceMissed = true
+            case .value where serviceMissed && !resettingNetwork:
+                // It answers again: what it did meanwhile was never heard (§175.5).
+                serviceMissed = false
+                refreshStatus()
+                refreshHeld()
+            default: break
+            }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + limit) { finish(.timedOut) }
         ensureConnection(onError: { DispatchQueue.main.async { finish(.transportError) } }) { proxy in
@@ -961,6 +979,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// Bounded retry loop in flight after an XPC interruption, for both active
     /// VPN sessions and disconnected states such as proxy-only or held (§153.3).
     var restartRecoveryPending = false
+    var restartRecoveryAsking = false
+    /// 断线保护 went off and the service running now has not taken it.
+    var dropProtectionUntold = false
+    /// A request ran out of time, so the service's state may differ from ours.
+    var serviceMissed = false
     /// The user's disconnect, until the service has confirmed it: a service
     /// that went away meanwhile takes the request with it (§134.4).
     var stopUnconfirmed = false
@@ -1076,6 +1099,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         clearLoginChallenge()
         // The engine it started for this login is gone with it (§175).
         if engineAccepted { engineAccepted = false; preparingEngine = false }
+        // A new process starts with protection on: a hold of the old one stays until it is told.
+        dropProtectionUntold = !ProfileStore.loadAppSettings().isDropProtectionOn
         // Nothing is left to log out through a detached relay (§134.4).
         retiringRelay?.stop()
         retiringRelay = nil

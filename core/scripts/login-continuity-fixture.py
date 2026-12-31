@@ -36,6 +36,22 @@ BROKEN = {
         networkResetCancelled()''', '''    func forcedRestoreAbandoned() {
         resettingNetwork = false
         onDemandDisconnect.recover()''')],
+    # What the independent review found (§175.5).
+    # A relay that failed to start left the engine without one, and nobody tried again.
+    'r1': [('HelperClient+Connection.swift', 'if relay != nil, state != .disconnected { engineCutOff = true }  // prepareRelay stops it first.', ''),
+           ('HelperClient+Connection.swift', 'engineCutOff = state != .disconnected  // Its relay leads nowhere, also behind a dialog.', '')],
+    # The restarted service's first "disconnected" counted as an explained end.
+    'r2': [('HelperClient+LoginContinuity.swift', 'let ended = !detail.isEmpty && (', 'let ended = ('),
+           ('HelperClient+LoginContinuity.swift', 'loginSettled = loginExplained', '')],
+    # Its first message ended the recovery's timers without recovering.
+    'r3': [('HelperClient.swift', 'serviceAnswered()\n', 'restartRecoveryPending = false; restartRecoveryGeneration += 1\n')],
+    # Every try began with the shortest pause.
+    'r4': [('HelperClient+DropProtection.swift', 'self.letGoAndStart()', 'self.continueWithoutProtection()')],
+    # A refused keychain was read again by the login watch.
+    'r5': [('HelperClient+Connection.swift', 'watchLogin(again ? "failed" : "stopped")', 'watchLogin("failed")'),
+           ('HelperClient+Connection.swift', 'self.keychainRefused = true', '')],
+    # An answer after the disconnect still changed what the App believed.
+    'r6': [('HelperClient+Connection.swift', 'if self.pendingProtectedStart == session {  // Not after a disconnect.', 'if self.loginSession == session {')],
     # A late refusal cleared the login started since.
     'refusal': [('HelperClient.swift', ', self.loginSession == ended else', ' else')],
 }
@@ -81,7 +97,7 @@ methods = [
     'private func startOwnConnection(', 'func resumeOwnSessionIfOrphaned(', 'func refreshHeld()', 'private var mayPrepareLoginGateway:',
     'func resetGatewayPreparation(', 'func prepareGatewayForConnection(', 'func prepareGatewayWhileDirect(',
     'private func isGatewayPreparationCurrent(', 'private func prepareUncachedGateway(', 'func fetchTrustedLoginGateway(',
-    'func scheduleRestartRecovery(', 'private func recoverAfterInterruption(',
+    'func scheduleRestartRecovery(', 'private func recoverAfterInterruption(', 'func giveUpOnService()', 'func endRestartRecovery()', 'func serviceAnswered()', 'private func gatewayUnreachable(',
     # HelperClient+ServiceAdmin.swift, +OnDemand.swift
     'func prepareForForcedRestore()', 'func forcedRestoreAbandoned()', 'func prepareForNetworkReset()', 'func networkResetCancelled()',
     'func networkResetFinished(', 'func cancelServiceSync()', 'func applyAuthoritativeNetworkHeld(', 'func syncStateAfterServiceRestart(',

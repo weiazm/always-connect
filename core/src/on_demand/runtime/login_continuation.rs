@@ -18,6 +18,9 @@ pub enum Engine {
     /// The App shows 正在重连 for a session that went away with the service;
     /// no engine stands behind it, so it needs a driver like `Idle` does.
     LostWithService,
+    /// The engine runs, but the App has stopped the relay it reached the
+    /// gateway through: it cannot come back before it gets another one.
+    CutOff,
     /// The service is logging in or reconnecting by itself.
     Working,
     Connected,
@@ -34,7 +37,7 @@ pub struct Facts {
     pub settled: bool,
     pub ending: bool,
     pub resetting: bool,
-    /// The service went away and has not answered since.
+    /// The service went away; the App is asking for it on a timer.
     pub recovering: bool,
     pub service_available: bool,
     pub engine: Engine,
@@ -46,7 +49,7 @@ pub struct Facts {
     pub asking: bool,
     /// The service may still close the network for a start nobody finished.
     pub unfinished: bool,
-    /// Waiting to try again: a timer, the network or the previous stop.
+    /// A timer will try again (it also covers the network and the previous stop).
     pub retrying: bool,
     /// Reading the password or preparing the relay.
     pub preparing: bool,
@@ -60,6 +63,9 @@ pub struct Facts {
     pub auth_refused: bool,
     pub trust_failed: bool,
     pub credentials: bool,
+    /// The keychain did not give out the password; asking again puts its
+    /// question on screen once more, so only the user starts that.
+    pub keychain_refused: bool,
     /// Only for `failed`: another try can help.
     pub retryable: bool,
 }
@@ -96,6 +102,7 @@ pub enum Reason {
     TrustFailed,
     OnDemand,
     NoCredentials,
+    Keychain,
     /// The step's own failure text is the reason.
     Failed,
 }
@@ -142,13 +149,16 @@ impl Facts {
         if !self.credentials && !self.engine_runs() {
             return Stop(Reason::NoCredentials);
         }
+        if self.keychain_refused && !self.engine_runs() {
+            return Stop(Reason::Keychain);
+        }
         let waiting = self.pending || self.retrying;
         match after {
             "server_switched" | "account_saved" if self.asking => Wait,
             "server_switched" => {
                 if self.settled && !self.held && !self.engine_runs() {
                     Stop(Reason::Settled) // Off on the panel: only the choice changes.
-                } else if self.engine_runs()
+                } else if self.engine != Engine::Idle
                     || self.restarting
                     || (self.pending || self.unfinished) && !self.held
                     || self.held && !waiting && !self.preparing
@@ -166,13 +176,17 @@ impl Facts {
             "protection_on" if self.settled => Stop(Reason::Settled),
             // No login goes on over a path nobody has checked.
             "protection_on" => Connect(How::Start),
+            // A session still on screen as 正在重连 was stopped by the hold that goes now.
             "protection_off"
-                if !(self.engine_runs() || self.preparing || self.restarting || self.on_demand_busy || self.settled) =>
+                if !(self.engine_runs() || self.preparing || self.restarting || self.on_demand_busy)
+                    && (!self.settled || self.engine == Engine::CutOff) =>
             {
                 Connect(How::Release)
             }
+            "failed" if !self.retryable => Stop(Reason::Failed),
+            // A session that was up is brought back however long it takes, less and less often.
+            "failed" if matches!(self.engine, Engine::LostWithService | Engine::CutOff) => Connect(How::Later),
             "failed" if self.watched => Wait, // The watch tries again or gives up.
-            "failed" if self.retryable && self.engine == Engine::LostWithService => Connect(How::Later),
             "failed" => Stop(Reason::Failed),
             _ if self.engine_runs() || self.driven() => Wait,
             _ if self.settled => Stop(Reason::Settled),
@@ -192,6 +206,7 @@ impl Facts {
     fn notice(&self, reason: Reason) -> Option<String> {
         let text = match reason {
             Reason::NoCredentials => "还没有填写账号或密码，已停止登录",
+            Reason::Keychain => "未能读取钥匙串中的登录密码",
             Reason::OnDemand if self.held => "按需连接规则已暂停连接",
             // The panel has its own line for each of these.
             _ => return None,
@@ -335,7 +350,32 @@ mod tests {
         assert_eq!(lost.decide("failed"), Connect(How::Later));
         assert_eq!(Facts { retryable: false, ..lost }.decide("failed"), Stop(Reason::Failed));
         assert_eq!(Facts { retryable: true, ..login() }.decide("failed"), Stop(Reason::Failed));
-        assert_eq!(Facts { watched: true, ..login() }.decide("failed"), Wait);
+        assert_eq!(Facts { watched: true, retryable: true, ..login() }.decide("failed"), Wait);
+        assert_eq!(Facts { watched: true, ..login() }.decide("failed"), Stop(Reason::Failed), "a refusal is not tried again");
+    }
+
+    /// The service says 正在重连, its relay is gone: that is nobody.
+    #[test]
+    fn an_engine_without_its_relay_needs_somebody() {
+        let cut = Facts { engine: Engine::CutOff, retryable: true, ..login() };
+        assert_eq!(cut.decide("failed"), Connect(How::Later));
+        assert_eq!(cut.decide("late"), Connect(How::Start));
+        assert_eq!(cut.decide("server_switched"), Connect(How::Restart));
+        assert_eq!(Facts { settled: true, ..cut.clone() }.decide("protection_off"), Connect(How::Release));
+        assert_eq!(Facts { preparing: true, ..cut.clone() }.decide("late"), Wait);
+        assert_eq!(Facts { retrying: true, ..cut }.decide("late"), Wait);
+    }
+
+    #[test]
+    fn a_refused_keychain_waits_for_the_user() {
+        for after in ["late", "resumed", "recovered", "account_saved", "protection_on", "protection_off", "failed"] {
+            for engine in [Engine::Idle, Engine::LostWithService, Engine::CutOff] {
+                let refused = Facts { keychain_refused: true, engine, ..login() };
+                assert_eq!(refused.decide(after), Stop(Reason::Keychain), "{after}");
+            }
+        }
+        let running = Facts { keychain_refused: true, engine: Engine::Working, ..login() };
+        assert_eq!(running.decide("late"), Wait, "the running session has its password");
     }
 
     #[test]
@@ -359,11 +399,12 @@ mod tests {
         assert_eq!(answer["quiet"], false);
         let notice = answer["notice"].as_str().unwrap();
         assert!(notice.contains("账号") && notice.contains("恢复直连网络"));
-        for notice in [notice, "按需连接规则已暂停连接。网络仍处拦截，可点「断开 Cisco，恢复直连网络」"] {
+        let keychain = Facts { held: true, ..Facts::default() }.notice(Reason::Keychain).unwrap();
+        for notice in [notice, &keychain, "按需连接规则已暂停连接。网络仍处拦截，可点「断开 Cisco，恢复直连网络」"] {
             assert_eq!(crate::app_notice::known(notice).as_deref(), Some(notice));
         }
         // The engine's names are the App's words for its states.
-        for (name, kind) in [("idle", "connect"), ("lost_with_service", "connect"), ("working", "wait"), ("connected", "wait")] {
+        for (name, kind) in [("idle", "connect"), ("lost_with_service", "connect"), ("cut_off", "connect"), ("working", "wait"), ("connected", "wait")] {
             let context = json!({"wanted":true, "service_available":true, "permitted":true, "credentials":true, "engine":name});
             assert_eq!(ask(context)["kind"], kind, "{name}");
         }

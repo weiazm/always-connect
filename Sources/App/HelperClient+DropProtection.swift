@@ -33,6 +33,10 @@ extension HelperClient {
     /// asks again while the service does not answer (it may be restarting).
     func continueWithoutProtection() {
         dropLoginSteps()
+        letGoAndStart()
+    }
+
+    private func letGoAndStart() {
         guard let delay = protectedLoginRetry.wait(for: .service, start: .automatic) else { return }
         let session = sessions.start()
         loginSession = session
@@ -41,30 +45,33 @@ extension HelperClient {
             return self.sessions.isCurrent(session) && self.protectedLoginRetryPending && self.loginIntentActive
                 && !self.endingApp && !self.resettingNetwork && !self.gatewayTrustFailed && self.onDemand.permitsConnection()
         }
-        // No timer stands behind this wait any more: it must not look alive.
         let outdated = { [weak self] in
             guard let self else { return }
             if self.sessions.isCurrent(session) { self.cancelProtectedLoginRetry() }
             self.continueLogin(after: .late)
         }
+        // A timer stands behind this wait from the start; the pauses grow.
+        let tryAgain = { [weak self] (seconds: TimeInterval) in
+            let timer = DispatchWorkItem { [weak self] in
+                guard current(), let self else { outdated(); return }
+                self.protectedLoginRetryTimer = nil
+                _ = self.protectedLoginRetry.timerFired(physicalReady: true)
+                self.letGoAndStart()
+            }
+            self?.protectedLoginRetryTimer?.cancel()
+            self?.protectedLoginRetryTimer = timer
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: timer)
+        }
+        tryAgain(delay + 7)  // Longer than both questions below may take.
         pushDropProtection { [weak self] in
             self?.refreshAfterDropSetting()
             guard current() else { outdated(); return }
             self?.fetchNetworkHeld { [weak self] held in
                 guard current(), let self else { outdated(); return }
-                if let held {
-                    if self.state == .disconnected { self.networkHeld = held }
-                    self.cancelProtectedLoginRetry()
-                    if !self.startStoredConnection(allowLookup: self.loginAllowsLookup) { self.stopLogin(nil) }
-                    return
-                }
-                let timer = DispatchWorkItem { [weak self] in
-                    guard current(), let self else { outdated(); return }
-                    _ = self.protectedLoginRetry.timerFired(physicalReady: true)
-                    self.continueWithoutProtection()
-                }
-                self.protectedLoginRetryTimer = timer
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timer)
+                guard let held else { tryAgain(delay); return }
+                if self.state == .disconnected { self.networkHeld = held }
+                self.cancelProtectedLoginRetry()
+                if !self.startStoredConnection(allowLookup: self.loginAllowsLookup) { self.stopLogin(nil) }
             }
         }
     }
@@ -80,7 +87,9 @@ extension HelperClient {
             completion?()
             return
         }
+        dropProtectionUntold = false
         ask({ $0.setDropProtection(on, withReply: $1) }) { answer in
+            if answer == nil { self.dropProtectionUntold = !ProfileStore.loadAppSettings().isDropProtectionOn }
             // Only an outdated helper ignores drop protection; a 3 s timeout on a
             // matching helper is transient and must not lock the UI into the
             // outdated-helper warning (DESIGN §155).

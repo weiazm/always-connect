@@ -27,8 +27,9 @@ extension HelperClient {
                 pendingProtectedStart = nil
                 if !startStoredConnection(allowLookup: loginAllowsLookup) { stopLogin(loginStepFailure) }
             case "give_up":
-                RelayLog.write("login: the engine did not start after fresh starts, stopped")
                 loginWatchRetrying = false
+                if continueLogin(after: .failed, facts: loginFacts(retryable: true)) { return }
+                RelayLog.write("login: the engine did not start after fresh starts, stopped")
                 loginProtectionNotice = "没能开始登录" + (loginStepFailure.map { "：" + $0 } ?? "：后台服务没有启动 Cisco")
                     + "。网络仍处拦截，可点「断开 Cisco，恢复直连网络」，或关掉开关再打开重试"
                 stopLogin(nil)
@@ -44,7 +45,7 @@ extension HelperClient {
 
     /// A login with the network closed for it, still waiting for the engine.
     private var loginAwaitsEngine: Bool {
-        (state == .disconnected || sessionLostWithService) && loginIntentActive && networkHeld && pendingProtectedStart == nil
+        (state == .disconnected || sessionLostWithService || engineCutOff) && loginIntentActive && networkHeld && pendingProtectedStart == nil
             && !protectedLoginRetryPending && !endingApp && !resettingNetwork && !gatewayTrustFailed
     }
 
@@ -54,7 +55,10 @@ extension HelperClient {
         RelayLog.write("login: step failed: " + reason)
         Observability.record(.loginPreparationFailed, kind)
         let facts = loginFacts(retryable: kind != .credentialUnavailable)
-        watchLogin("failed")
+        // Only a first login is started afresh at once; a session being brought
+        // back waits longer each time, a refused keychain for the user.
+        let again = kind != .credentialUnavailable && !["lost_with_service", "cut_off"].contains(facts["engine"] as? String)
+        watchLogin(again ? "failed" : "stopped")
         // The watch covers a login that holds the network. Without a hold a
         // session being recovered keeps trying too (§173); a password the
         // keychain does not give out needs the user.
@@ -157,19 +161,23 @@ extension HelperClient {
 
     private func connect(server: String, group: String, username: String, password: String, session: UInt64,
                          onAccepted: (() -> Void)? = nil, onRefused: (() -> Void)? = nil) {
-        guard onDemand.permitsConnection(), sessions.isCurrent(session) else { lateLogin(session); return }
+        // Behind the restore dialog nothing new is started: the restore would not end it.
+        guard onDemand.permitsConnection(), !resettingNetwork, sessions.isCurrent(session) else { lateLogin(session); return }
         activeConnectionCredentials = AppliedCredentials(
             server: server, group: group, username: username,
             passwordDigest: Self.credentialDigest(password))
         autoStopNotice = nil
+        let used = relay
         // Longer than a busy service ever took: giving up on a login that did
         // start would begin a second one, and ask on the phone again.
         ask(within: 12, {
             $0.connect(server: server, group: group, username: username, password: password, withReply: $1)
         }) { [weak self] accepted in
+            self?.unansweredRelay = accepted == nil ? used : nil
             guard self?.sessions.isCurrent(session) == true else { self?.lateLogin(session); return }
             if accepted == true {
                 if self?.state == .disconnected { self?.engineAccepted = true }
+                self?.engineCutOff = false
                 onAccepted?()
                 return
             }
@@ -218,6 +226,8 @@ extension HelperClient {
         clearLoginChallenge()
         sessions.invalidate(.disconnect)
         dropTracker.noteUserStop()
+        // The service may still run its engine if this request never arrives.
+        if relay != nil, state != .disconnected { engineCutOff = true }
         let relay = takeRelay()
         if !managed {
             awaitingRestartRecovery = false
@@ -366,7 +376,7 @@ extension HelperClient {
             SettingsLink.shared.send("connect")
             return true
         }
-        if manual { cancelProtectedLoginRetry() }
+        if manual { cancelProtectedLoginRetry(); keychainRefused = false }
         onDemand.requestConnection(manual: manual) { [weak self] in
             _ = self?.startStoredConnection(allowLookup: manual, start: manual ? .manual : .automatic)
         }
@@ -398,6 +408,11 @@ extension HelperClient {
         if let pending = pendingProtectedStart, loginIntentActive, sessions.isCurrent(pending),
            activePreparationKey == nil || activePreparationKey == preparationKey { return true }
         if !retry { cancelProtectedLoginRetry() }
+        if keychainRefused, start == .automatic, !enginePreparationCurrent {
+            noteLoginRequest(allowLookup: allowLookup, start: start)
+            continueLogin(after: .late)  // Says so; nothing is held for it.
+            return true
+        }
         activePreparationKey = preparationKey
         clearOwnLoginError()
         let allowPreparation = allowLookup && state == .disconnected && !networkHeld && !gatewayTrustFailed
@@ -472,7 +487,7 @@ extension HelperClient {
         }
         var submitted = false
         func protected(_ result: (Bool, [String], String)?, failure: LoginGatewayReadiness?) {
-            if loginSession == session {
+            if pendingProtectedStart == session {
                 loginAnswerDue = false
                 // For a login replaced meanwhile, too: what the service closed stays closed.
                 if result?.0 == true || (submitted && result != nil) { networkHeld = true }
@@ -491,7 +506,8 @@ extension HelperClient {
                                             start: start, allowLookup: allowLookup, recheckNow: !retry)
                 return
             }
-            cancelProtectedLoginRetry()
+            // The pauses keep growing until the engine is back.
+            if retry { protectedLoginRetryTimer?.cancel(); protectedLoginRetryTimer = nil } else { cancelProtectedLoginRetry() }
             if let reason = pendingReason, reason == .service || reason == .previousStop {
                 loginProtectionNotice = ProtectedLoginRetryMachine.exhaustedNotice(for: reason)
                 refreshHeld()
@@ -550,7 +566,7 @@ extension HelperClient {
             }
         }) { [weak self] (opening: Opening?) in
             guard let self else { return }
-            if self.loginSession == session {
+            if self.pendingProtectedStart == session {  // Not after a disconnect.
                 self.loginAnswerDue = false
                 self.loginStartUnfinished = opening.map { $0.ticket != 0 } ?? false
                 self.loginLookupEnds = deadline
@@ -671,7 +687,7 @@ extension HelperClient {
             guard let self else { return }
             self.protectedLoginRetryTimer?.cancel(); self.protectedLoginRetryTimer = nil
             self.wakeProtectedLoginForNetwork = nil; self.wakeProtectedLoginForPreviousStop = nil
-            guard self.loginIntentActive, (self.state == .disconnected || self.state == .reconnecting),
+            guard self.loginIntentActive, (self.state == .disconnected || self.state == .reconnecting || self.engineCutOff),
                   !self.preparingEngine, self.pendingProtectedStart == nil, self.sessions.isCurrent(session),
                   !self.endingApp, !self.resettingNetwork, (!requireDropProtection || self.protectsDrops),
                   !self.gatewayTrustFailed, self.onDemand.permitsConnection() else {
@@ -716,6 +732,7 @@ extension HelperClient {
                 guard self.sessions.isCurrent(session), self.onDemand.permitsConnection() else { self.lateLogin(session); return }
                 guard let password else {
                     self.lastError = "未能读取钥匙串中的登录密码"
+                    self.keychainRefused = true
                     self.loginStepFailed("未能读取钥匙串中的登录密码", kind: .credentialUnavailable)
                     return
                 }
@@ -735,6 +752,7 @@ extension HelperClient {
                                     server: String, addresses: [String]?, session: UInt64) {
         activeConnectionServer = server
         activeConnectionProfileServer = profile.server
+        if relay != nil, state != .disconnected { engineCutOff = true }  // prepareRelay stops it first.
         // Keychain stays keyed by the entry name the user typed; only
         // the Helper gets the resolved address (DESIGN.md §20.6).
         prepareRelay(server: server, authorisedAddresses: addresses) { [weak self] failure in
@@ -1053,6 +1071,7 @@ extension HelperClient {
         guard !others.isEmpty else { return }
         RelayLog.write("gateway address unreachable three times in a row: switching to another address of the gateway")
         gatewayToAvoid = silent
+        engineCutOff = state != .disconnected  // Its relay leads nowhere, also behind a dialog.
         GatewayMemory.save(host, last: others[0], addresses: others)
         _ = connectWithStoredCredentials()
     }
@@ -1260,6 +1279,8 @@ extension HelperClient {
         }
     }
 
+    /// Asks the service every seven seconds, six times, and at once when it
+    /// makes itself heard; `restartRecoveryPending` is true exactly as long.
     func scheduleRestartRecovery(wasActive: Bool, attempt: Int = 0) {
         if attempt == 0 {
             restartRecoveryGeneration += 1
@@ -1269,37 +1290,67 @@ extension HelperClient {
         let generation = restartRecoveryGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, generation == self.restartRecoveryGeneration, !self.resettingNetwork else { return }
-            if attempt > 0, !self.restartRecoveryPending { return }
-            self.recoverAfterInterruption(wasActive: wasActive)
+            self.recoverAfterInterruption()
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-                guard let self, generation == self.restartRecoveryGeneration,
-                      !self.resettingNetwork, self.restartRecoveryPending else { return }
+                guard let self, generation == self.restartRecoveryGeneration, !self.resettingNetwork else { return }
                 if attempt < 5 {
                     self.scheduleRestartRecovery(wasActive: wasActive, attempt: attempt + 1)
                 } else {
-                    // Never answered: stop waiting; the panel shows the
-                    // service as not running and the restore button.
-                    self.restartRecoveryPending = false
-                    self.awaitingRestartRecovery = false
-                    self.loginSettled = true
+                    self.giveUpOnService()
                 }
             }
         }
     }
 
-    private func recoverAfterInterruption(wasActive: Bool) {
+    /// Nobody waits for the service any more: its timers end, too.
+    func endRestartRecovery() {
+        awaitingRestartRecovery = false
+        restartRecoveryPending = false
+        restartRecoveryGeneration += 1
+    }
+
+    /// Never answered. The session went with it, so 已连接 or 正在重连 would be
+    /// wrong; the restore button stays (`helperAvailable` is false).
+    func giveUpOnService() {
+        endRestartRecovery()
+        sessionLostWithService = state != .disconnected
+        guard loginIntentActive else { stopLogin(nil); return }
+        serviceGivenUp = true
+        loginProtectionNotice = "后台服务没有恢复运行，已停止重连。网络可能仍被拦截，可点「恢复网络」"
+        stopLogin(loginProtectionNotice)
+    }
+
+    /// Any sign of life from the service.
+    func serviceAnswered() {
+        guard !AppRole.isSettings, !resettingNetwork else { return }
+        // Turned off while it was away: a hold of the old one goes, too (§175).
+        if dropProtectionUntold { pushDropProtection { [weak self] in self?.refreshHeld() } }
+        if restartRecoveryPending {
+            recoverAfterInterruption()
+        } else if serviceGivenUp {
+            serviceGivenUp = false
+            loginSettled = false
+            loginProtectionNotice = nil
+            scheduleRestartRecovery(wasActive: loginIntentActive)
+        }
+    }
+
+    private func recoverAfterInterruption() {
+        guard !restartRecoveryAsking else { return }
+        restartRecoveryAsking = true
+        let generation = restartRecoveryGeneration
         askDetailed({ proxy, done in proxy.getStatus { done(($0, $1)) } }) { [weak self] (outcome: AskOutcome<(Int, String)>) in
             guard let self else { return }
+            self.restartRecoveryAsking = false
             if case .transportError = outcome { self.resetConnection() }
             // Silent: the caller asks again (scheduleRestartRecovery).
             guard case .value(let (stateCode, detail)) = outcome else { return }
-            guard !self.resettingNetwork else { return }
-            // Turned off while the service was away: a hold of the old one goes, too (§175).
-            if !ProfileStore.loadAppSettings().isDropProtectionOn { self.pushDropProtection { [weak self] in self?.refreshHeld() } }
+            guard !self.resettingNetwork, generation == self.restartRecoveryGeneration else { return }
+            let awaited = self.awaitingRestartRecovery
+            self.restartRecoveryPending = false
+            self.restartRecoveryGeneration += 1  // Answered: the timers end here.
             self.onDemand.serviceRecovered { [weak self] in
                 guard let self else { return }
-                self.restartRecoveryPending = false
-                let awaited = self.awaitingRestartRecovery
                 self.awaitingRestartRecovery = false
                 self.markHelperReachable()
                 // A restarted service starts empty: what should run
@@ -1311,7 +1362,7 @@ extension HelperClient {
                     // instead of connecting for them.
                     self.applyState(stateCode: stateCode, detail: detail)
                     self.disconnect()
-                } else if wasActive, awaited, self.loginIntentActive, stateCode == State.disconnected.rawValue {
+                } else if awaited, self.loginIntentActive, stateCode == State.disconnected.rawValue {
                     // The service restarted under a live session (an
                     // update, a crash): a drop being recovered, not
                     // the end of one. Applied as "disconnected" it

@@ -233,9 +233,10 @@ extension HelperClient {
         loginProtectionNotice = nil
         helperUnresponsive = false
         resettingNetwork = false
-        awaitingRestartRecovery = false
-        restartRecoveryPending = false
+        endRestartRecovery()
         if confirmedCleared {
+            // The restore ended the session, whether or not the service comes back to say so.
+            if state != .disconnected { applyState(stateCode: State.disconnected.rawValue, detail: "") }
             networkHeld = false
             pfConfirmed = true
             updateHoldReminder()
@@ -312,12 +313,13 @@ extension HelperClient {
         dropLoginIntent()
         loginProtectionNotice = nil
         helperUnresponsive = false
-        awaitingRestartRecovery = false
-        restartRecoveryPending = false
+        endRestartRecovery()
         proxyOnlyRunning = false
         proxyOnlyError = nil
         resettingNetwork = false
         if confirmedCleared {
+            // The restore ended the session, whether or not the service comes back to say so.
+            if state != .disconnected { applyState(stateCode: State.disconnected.rawValue, detail: "") }
             networkHeld = false
             pfConfirmed = true
             updateHoldReminder()
@@ -397,7 +399,11 @@ extension HelperClient {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
             case .exhausted:
                 self.serviceSyncWorkItem = nil
-                if !statusOk { self.markHelperUnreachable() }
+                if !statusOk {
+                    self.markHelperUnreachable()
+                    // Restored, and the service does not come back: 已连接 would be wrong (§175.5).
+                    if !self.loginIntentActive && self.state != .disconnected { self.giveUpOnService() }
+                }
                 if !self.helperAvailable {
                     self.probeHelperUnavailable(connectionRefused: self.helperConnectionRefused)
                 }
@@ -426,6 +432,8 @@ extension HelperClient {
             self.serviceSyncInFlight = true
             self.applyState(stateCode: stateCode, detail: detail)
             self.serviceSyncInFlight = false
+            // A connect sent before the restore can reach the new service: off stays off (§175.5).
+            if self.state != .disconnected && !self.loginIntentActive { self.disconnect() }
             if pushRules { self.pushDirectDomains() }
             let phase = self.state
             if phase == .connected {

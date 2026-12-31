@@ -43,6 +43,9 @@ final class ProtectedLoginRetryMachine {
         }
     }
 
+    /// The engine is under way: the next failure starts from the short pause again.
+    func noteProgress() { if !pending { reset() } }
+
     func reset() { ac_protected_login_retry_reset(handle) }
 
     /// Effective wait delay after arming the path watcher: if the physical path

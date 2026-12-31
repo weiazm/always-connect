@@ -29,7 +29,7 @@ def block(text, marker):
 
 methods = [
     'func setupOnDemandDisconnection()', 'func verifyOnDemandIdle(',
-    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'enum AskOutcome<Value>', 'func ask<Value>(', 'func askDetailed<Value>(', 'func retire(', 'func scheduleRestartRecovery(', 'func recoverAfterInterruption(',
+    'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'enum AskOutcome<Value>', 'func ask<Value>(', 'func askDetailed<Value>(', 'func retire(', 'func scheduleRestartRecovery(', 'func recoverAfterInterruption(', 'func giveUpOnService()', 'func endRestartRecovery()', 'func serviceAnswered()',
     'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'func protectedLoginPreviousStopFinished()', 'func scheduleProtectedLoginRetry(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
     'func forcedRestoreAbandoned()', 'func forcedRestoreDone(', 'func disconnectByUser()',
@@ -41,7 +41,7 @@ methods = [
     'func watchLogin(', 'var loginAwaitsEngine:', 'func loginStepFailed(',
     'static func ownLoginError(', 'func clearOwnLoginError(', 'private func updateOwnLoginError(',
     'func refreshStatus()', 'func refreshHeld()', 'func resumeOwnSessionIfOrphaned(',
-    'func dropProtectionChanged()', 'func continueWithoutProtection()',
+    'func dropProtectionChanged()', 'func continueWithoutProtection()', 'private func letGoAndStart()',
     'func updateNetworkHeld(for', 'func applyCredentialsToRunningSession(', 'func whenOwnEngineStopped(', 'func retryLoginLater()',
 ]
 body = '\n'.join(block(source, marker) for marker in methods)
@@ -301,7 +301,9 @@ final class Client {
     var loginIntentActive = false, loginSettled = false, loginSession: UInt64 = 0, loginAllowsLookup = false, loginAnswerDue = false
     var loginStart = ProtectedLoginStart.automatic, loginStartUnfinished = false, loginLookupEnds = DispatchTime.now()
     var sessionLostWithService = false, sessionStopExpected = false, loginReachedEngine = false, sessionRestarting = false
-    var serverSwitchDeferred = false, engineAccepted = false
+    var serverSwitchDeferred = false, engineAccepted = false, engineCutOff = false, keychainRefused = false
+    var serviceGivenUp = false, unansweredRelay: Relay?, serviceMissed = false, dropProtectionUntold = false, restartRecoveryAsking = false
+    func recoverAfterInterruption(wasActive: Bool) { recoverAfterInterruption() }
     func fetchSessionInfo(completion: @escaping ((Int, Int)?) -> Void) { completion((1, 0)) }
     var gatewayTrustFailed = false
     var rejectedLoginHeld = false

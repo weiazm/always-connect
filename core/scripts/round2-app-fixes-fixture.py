@@ -133,6 +133,7 @@ final class HelperClient {
     var protectedLoginRetryPending: Bool = false
     var loginProtectionNotice: String?
     var helperIgnoresDropSetting: Bool = false
+    var dropProtectionUntold = false
     var protectsDrops: Bool { ProfileStore.loadAppSettings().isDropProtectionOn || helperIgnoresDropSetting }
     var relay: AnyObject?
     var retiringRelay: AnyObject?

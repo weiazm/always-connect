@@ -17,6 +17,7 @@ extension HelperClient {
         profile.server = target
         ProfileStore.saveProfile(profile)
         serverSwitchDeferred = resettingNetwork
+        keychainRefused = false
         if loginIntentActive { gatewayTrustFailed = false }  // The old server's.
         if !continueLogin(after: .serverSwitched) { prepareGatewayWhileDirect() }
     }
@@ -106,20 +107,23 @@ extension HelperClient {
         let engine: String
         switch state {
         case .disconnected: engine = "idle"
+        case _ where engineCutOff: engine = "cut_off"
         case .connected: engine = "connected"
         default: engine = sessionLostWithService ? "lost_with_service" : "working"
         }
+        // Whoever counts as moving the login on has a timer or a request
+        // behind it, not just a flag (§175.5).
         return [
             "wanted": loginIntentActive, "settled": loginSettled, "ending": endingApp, "resetting": resettingNetwork,
-            "recovering": restartRecoveryPending || awaitingRestartRecovery, "service_available": helperAvailable,
+            "recovering": restartRecoveryPending, "service_available": helperAvailable,
             "engine": engine, "held": networkHeld, "pending": loginStartPending,
             "asking": loginStartPending && loginAnswerDue, "unfinished": loginStartUnfinished,
-            "retrying": protectedLoginRetryPending, "preparing": enginePreparationCurrent,
+            "retrying": protectedLoginRetryTimer != nil, "preparing": enginePreparationCurrent,
             "watched": loginWatch.state["armed"] as? Bool == true || loginWatch.state["awaiting_keychain"] as? Bool == true,
             "restarting": sessionRestarting, "on_demand_busy": onDemand.connectionPending || onDemandDisconnect.waiting,
             "permitted": onDemand.permitsConnection(), "auth_refused": authRefused,
             "trust_failed": gatewayTrustFailed, "credentials": hasCredentials && ProfileStore.loadUsername() != nil,
-            "retryable": retryable,
+            "keychain_refused": keychainRefused, "retryable": retryable,
         ]
     }
 
@@ -181,6 +185,7 @@ extension HelperClient {
         restartSessionGeneration &+= 1
         sessionRestarting = false
         serverSwitchDeferred = false
+        serviceGivenUp = false
         pendingProtectedStart = nil
         forgetLoginProgress()
     }
@@ -218,15 +223,28 @@ extension HelperClient {
         if state != .disconnected {
             engineAccepted = false
             loginStartUnfinished = false
+            if let given = unansweredRelay {
+                // A connect given up on was carried out after all, with a relay long gone.
+                unansweredRelay = nil
+                if relay !== given { engineCutOff = true }
+            }
+            if !engineCutOff { protectedLoginRetry.noteProgress() }
             if !sessionStopExpected { loginReachedEngine = true }
             // A session from before this App was launched: the user's, too.
             if sessions.untouched { loginIntentActive = true }
+            if state == .connected {
+                loginSettled = false  // Whatever it said before is gone from the screen.
+            } else if engineCutOff {
+                continueLogin(after: .late)  // Its engine cannot come back by itself.
+            }
             return
         }
+        engineCutOff = false
         guard !isDisconnecting else { return }
         let failedAtOnce = engineAccepted && !detail.isEmpty
         guard old != .disconnected || wasDisconnecting || failedAtOnce else { return }
-        let ended = loginReachedEngine || failedAtOnce
+        // A service that was replaced says "disconnected", too, but no reason with it.
+        let ended = !detail.isEmpty && (loginReachedEngine || failedAtOnce)
         sessionStopExpected = false
         loginReachedEngine = false
         if failedAtOnce { engineAccepted = false; preparingEngine = false }
@@ -242,7 +260,7 @@ extension HelperClient {
     /// The login is over; `notice` is why. The panel never keeps showing a
     /// wait that has nobody behind it.
     func stopLogin(_ notice: String?) {
-        loginSettled = true
+        loginSettled = true  // Until it is known whether anything says why.
         cancelProtectedLoginRetry()
         if pendingProtectedStart != nil { pendingProtectedStart = nil }
         preparingEngine = false
@@ -253,6 +271,14 @@ extension HelperClient {
         }
         // Without an engine nobody else would ever end this "reconnecting".
         if sessionLostWithService { applyState(stateCode: State.disconnected.rawValue, detail: notice ?? "") }
+        loginSettled = loginExplained
+    }
+
+    /// Something on screen says why there is no connection.
+    private var loginExplained: Bool {
+        loginProtectionNotice.map { !Self.loginProgress.contains($0) } ?? false
+            || state == .disconnected && !detail.isEmpty && !isDisconnecting
+            || gatewayTrustFailed || authRefused || onDemandPaused
     }
 
     private func dropProgressNotice() {
@@ -270,6 +296,7 @@ extension HelperClient {
     /// login still waiting goes on with the new one, a running one stays.
     func loginSettingsSaved() {
         if AppRole.isSettings { SettingsLink.shared.send("loginSettingsSaved"); return }
+        keychainRefused = false
         continueLogin(after: .accountSaved)
     }
 }
