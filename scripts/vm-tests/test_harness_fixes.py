@@ -547,6 +547,17 @@ puts JSON.generate(cases)
         body = src[start:end]
         self.assertIn("id == 'OFF-01' ||", body)
         self.assertNotIn("(id == 'OFF-01' && !https_probe", body)
+        obs_src = (Path(__file__).parent / "protection_cases.py").read_text()
+        obs_start = obs_src.index("when 'restore-dhcp-service'")
+        obs_end = obs_src.index("rescue StandardError", obs_start)
+        obs_body = obs_src[obs_start:obs_end]
+        self.assertIn("target_route = route || (case_id == 'OFF-01' ? network : nil)", obs_body)
+
+        q_src = (Path(__file__).parent / "cases_quality.rb").read_text()
+        q_start = q_src.index("def case_egr_16(")
+        q_end = q_src.index("def case_egr_17(", q_start)
+        q_body = q_src[q_start:q_end]
+        self.assertIn("st if !st['on'] && !st['active']", q_body)
 
     def test_modal_dismissal_waits_past_panel_cooldown_and_open_preview_uses_open_panel(self):
         import host
