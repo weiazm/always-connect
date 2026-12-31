@@ -9255,6 +9255,56 @@ refs = ["DESIGN §153.5"]
 notes = "R4-C2：原来只检查源码文字。"
 
 [[case]]
+id = "DROP-26"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh drop-off-right-after-egress-on-still-connects"
+timeout_sec = 180
+title = "开出口保护后马上关断线保护，照样连上，也不会再封网"
+run = [
+  "scripts/session-test.sh drop-off-right-after-egress-on-still-connects",
+  "cd core && cargo test session_handover",
+  "cd core && cargo test oc_engine::storm_tests",
+]
+expect = [
+  "新引擎还在启动时关掉断线保护，它继续登录并连上，不停在正在连接",
+  "关掉后没有任何迟到的动作再封网，重新打开后恢复拦截",
+  "引擎发现自己的网络占用已经交给别的连接时，带原因结束，不静默等待",
+]
+refs = ["DESIGN §一百七十一"]
+notes = "2026-12-31 随机演练 CHAOS-01 seed=20270201 第 4 到 5 步：一直停在正在连接，不再连也不报错。"
+
+[[case]]
+id = "DNS-35"
+feature = "route-dns"
+type = "regression"
+priority = "P2"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test dns_forwarder"
+timeout_sec = 180
+title = "DNS 转发停止后空闲线程马上退出"
+run = [
+  "cd core && cargo test dns_forwarder",
+]
+expect = [
+  "停止后空闲线程马上退出，正在做和排队的查询照常做完",
+  "停了马上再启动不丢查询，线程数不叠加",
+  "销毁后内存马上释放；线程起不来时计数不错",
+]
+refs = ["DESIGN §一百七十二"]
+notes = "2026-12-31 长跑 20 轮，ac-dns 线程从 10 条涨到 29 条，停下 30 秒后回落。"
+
+[[case]]
 id = "EDGE-06"
 feature = "split-direct"
 type = "regression"

@@ -590,3 +590,50 @@ fn openconnect_only_starts_once_its_end_can_be_noticed() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn an_engine_whose_hold_was_given_away_ends_with_a_reason_instead_of_waiting() {
+    // §171: it used to return without a word and stay on "正在连接" for good.
+    let dir = tempfile::tempdir().unwrap();
+    let support = dir.path().to_path_buf();
+    let (script, runs) = (support.join("oc.sh"), support.join("runs"));
+    std::fs::write(&script, format!("#!/bin/sh\necho run >> \"{}\"\nexit 1\n", runs.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let guard = Arc::new(Guard::new(network_guard::Settings {
+        support_dir: support.clone(), boot: Some("B1".into()), grace: Duration::from_secs(120), pfctl: None,
+    }));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_hook = Arc::clone(&stopped);
+    let engine = Engine::new(Config {
+        server: "vpn.example".into(), username: "u".into(), password: "p".into(),
+        openconnect_path: Some(script.to_string_lossy().into_owned()), script_path: "/usr/bin/true".into(),
+        cookie_store_path: support.join("cookie.json").to_string_lossy().into_owned(),
+        physical_if: "en0".into(), no_routes: true, test_active: true,
+        support_dir: support.to_string_lossy().into_owned(), boot_session: "B1".into(), drop_protection: false,
+        ..Config::default()
+    }, Hooks {
+        state: Box::new(|_, _| {}), terminal: Box::new(|_| {}), network_available: Box::new(|| true),
+        physical_network: Box::new(|_| Some(("192.0.2.1".into(), "en0".into()))), local_dns: Box::new(|_| vec![]),
+        system_roots: Box::new(|| None), verify_bundled_code: Box::new(|_| true),
+        stopped: Box::new(move || stopped_hook.store(true, Ordering::SeqCst)),
+    }, guard);
+    let holder_guard = Arc::clone(&engine.shared.guard);
+    holder_guard.supersede_own_holders();
+    engine.start();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while engine.info().last_terminal.is_none() {
+        assert!(Instant::now() < deadline, "the engine waits in silence");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(engine.info().last_terminal, Some(Terminal::AttemptsExhausted as i32));
+    assert_eq!(engine.info().last_error.as_deref(), Some(LOGIN_SUPERSEDED));
+    assert!(!runs.exists(), "it must not log in without its hold");
+    // The stop of a really replaced engine is still answered.
+    engine.stop(true, true);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !stopped.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "a late stop was not answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

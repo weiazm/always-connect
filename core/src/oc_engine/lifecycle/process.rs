@@ -136,9 +136,20 @@ impl Shared {
             self.check_paths(c, "重试前", false);
         }
         if self.guard.was_superseded_locked(&self.holder) {
-            // A delayed backoff timer may outlive the handover to another engine.
+            // A delayed backoff timer may outlive the handover to another
+            // engine: its stop arrives at once. Never wait here in silence —
+            // without a stop this is the engine in use (§171).
+            if std::mem::replace(&mut c.superseded_once, true) {
+                network_guard::log("[engine] login stopped: its network hold was given to another connection");
+                c.last_error = Some(LOGIN_SUPERSEDED.to_owned());
+                self.finish_terminal(c, Terminal::AttemptsExhausted, LOGIN_SUPERSEDED);
+            } else {
+                network_guard::log("[engine] login paused: its network hold is not current, checking again");
+                self.respawn_after(c, SUPERSEDED_RECHECK_SECS);
+            }
             return;
         }
+        c.superseded_once = false;
         if !self.require_login_hold(c) {
             self.respawn_after(c, 5.0);
             return;

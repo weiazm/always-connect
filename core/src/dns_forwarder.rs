@@ -265,6 +265,16 @@ struct PoolState {
     jobs: std::collections::VecDeque<Job>,
     idle: usize,
     workers: usize,
+    /// The forwarder stopped: a worker with nothing left to do leaves at once
+    /// instead of after WORKER_IDLE (§172).
+    stopped: bool,
+}
+
+impl Pool {
+    fn set_stopped(&self, stopped: bool) {
+        self.state.lock().unwrap().stopped = stopped;
+        if stopped { self.ready.notify_all(); }
+    }
 }
 
 impl Inner {
@@ -747,10 +757,7 @@ impl Inner {
         state.workers += 1;
         drop(state);
         let inner = Arc::clone(self);
-        let started = std::thread::Builder::new()
-            .name("ac-dns".into())
-            .stack_size(WORKER_STACK)
-            .spawn(move || inner.work());
+        let started = crate::threads::start("ac-dns", WORKER_STACK, move || inner.work());
         if started.is_err() {
             let mut state = self.pool.state.lock().unwrap();
             state.workers -= 1;
@@ -774,6 +781,10 @@ impl Inner {
                 self.inflight.fetch_sub(1, Ordering::AcqRel);
                 state = self.pool.state.lock().unwrap();
                 continue;
+            }
+            if state.stopped {
+                state.workers -= 1;
+                return;
             }
             let now = Instant::now();
             let retire_at = *idle_deadline.get_or_insert(now + WORKER_IDLE);
@@ -1153,6 +1164,8 @@ impl Forwarder {
             udp: Mutex::new(Some(udp.try_clone()?)),
         });
         let send_gate = Arc::clone(&replies);
+        // Before the first query: the workers it starts are here to stay.
+        self.inner.pool.set_stopped(false);
         // One thread waits on both sockets and the stop pipe; a wake-up
         // drains every datagram and connection that is ready.
         let thread = std::thread::Builder::new().name("ac-dns".into()).stack_size(WORKER_STACK).spawn(move || {
@@ -1204,7 +1217,7 @@ impl Forwarder {
                     });
                 }
             }
-        })?;
+        }).inspect_err(|_| self.inner.pool.set_stopped(true))?;
         self.inner.settings.write().unwrap().enabled = true;
         *listening = Some(Listening {
             wake: write_end,
@@ -1233,6 +1246,7 @@ impl Forwarder {
             epoch
         };
         self.reset_epoch_dependents(epoch);
+        self.inner.pool.set_stopped(true);
         *self.inner.names.lock().unwrap() = HashMap::new();
         let Some(listening) = listening.take() else { return };
         unsafe { libc::write(listening.wake.as_raw_fd(), [1u8].as_ptr() as *const libc::c_void, 1) };

@@ -434,9 +434,8 @@ impl SessionHandover {
             if !same_login {
                 actions.push(Action::ClearSavedSession);
             }
-            if self.drop_protection {
-                actions.push(Action::SupersedeGuard);
-            }
+            // Whatever drop protection is now: this engine is on its way out (§171).
+            actions.push(Action::SupersedeGuard);
             let tx = self.alloc_tx();
             self.stopping = Some(StoppingTx {
                 tx,
@@ -769,12 +768,18 @@ impl SessionHandover {
         self.login_hold_superseded = false;
         if was_gated {
             actions.push(Action::DisableDropProtectionAndReleaseGuard);
-            actions.push(Action::SupersedeGuard);
+            let kept = self.active.as_ref().is_some_and(|a| a.phase.is_awaiting_login());
+            if !kept {
+                actions.push(Action::SupersedeGuard);
+            }
             actions.push(Action::ReconcileProxyOnly);
             if let Some(active) = self.active.clone() {
-                if active.phase.is_awaiting_login() {
+                if kept {
                     // R2-6A: PF is already released immediately; do not kill the
-                    // in-flight login waiting for phone confirmation.
+                    // in-flight login waiting for phone confirmation. Its holder
+                    // stays valid, or it could never start openconnect (§171);
+                    // the release above keeps its late PF loads out until drop
+                    // protection is switched on again.
                     actions.push(Action::UpdateEngineEgress {
                         engine: active.engine,
                         disabled: true,

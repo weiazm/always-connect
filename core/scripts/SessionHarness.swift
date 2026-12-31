@@ -2110,6 +2110,45 @@ struct SessionHarness {
             check(disconnect(session), "B: cleanup disconnect")
             check(waitFor(5) { session.isIdle }, "B: idle after cleanup")
             assertReleased(scenario)
+        case "drop-off-right-after-egress-on-still-connects":
+            // CHAOS-01 seed=20270201 (DESIGN §171): connected, exit protection on,
+            // then drop protection off while the new engine is still starting. It
+            // stayed on "正在连接" for good; and nothing may close the network again.
+            let stubGate = root.appendingPathComponent("gate")
+            try! "#!/bin/sh\n[ \"${reason:-}\" = connect ] && echo \"AC_HOOK connect tun=utun99 gw=198.51.100.7\"\nexit 0\n".write(to: stubGate, atomically: true, encoding: .utf8)
+            chmod(stubGate.path, 0o755)
+            let group = EgressProtection.Group(id: 1, name: "Fixture", enabled: true, sites: ["site.example"], expect: ["ZZ"])
+            let egressOn = String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: true, groups: [group])), as: UTF8.self)
+            let connected = SessionDriverClient.State.connected.rawValue
+            check(sync { session.setDropProtection(true, withReply: $0) } == true, "drop on")
+            check(connect(session) == true, "connect accepted")
+            check(waitFor(10) { status(session) == connected && NetworkGuard.shared.isHoldingLocked }, "connected and protected")
+            let first = session.queue.sync { session.handoverState.activeEngine }
+            // The new engine's first attempt fails, so it is still starting for a while.
+            setenv("FAKE_PRECONNECT", "refused", 1)
+            check(sync { session.setEgressProtection(egressOn, withReply: $0) } == true, "egress on")
+            check(waitFor(5) { session.queue.sync { session.handoverState.activeEngine.map { $0 != first } ?? false } }, "new engine is starting")
+            check(status(session) != connected, "not connected yet")
+            check(sync { session.setDropProtection(false, withReply: $0) } == true, "drop off")
+            check(!NetworkGuard.shared.isHoldingLocked, "network released at once")
+            let loadsAtDropOff = loads()
+            unsetenv("FAKE_PRECONNECT")
+            var closedAgain = false
+            check(waitFor(15) {
+                closedAgain = closedAgain || NetworkGuard.shared.isHoldingLocked
+                return status(session) == connected
+            }, "the engine that was kept goes on and connects")
+            _ = sync { (reply: @escaping (Bool) -> Void) in session.updateAllowNetworks(["192.0.2.0/24"], withReply: reply) }
+            _ = waitFor(2) {
+                closedAgain = closedAgain || NetworkGuard.shared.isHoldingLocked
+                return false
+            }
+            check(!closedAgain && loads() == loadsAtDropOff, "nothing late closes the network again (\(loads() - loadsAtDropOff) loads)")
+            check(sync { session.setDropProtection(true, withReply: $0) } == true, "drop on again")
+            check(waitFor(5) { NetworkGuard.shared.isHoldingLocked && loads() > loadsAtDropOff }, "protected again when asked")
+            check(disconnect(session), "disconnect replied")
+            check(waitFor(8) { session.isIdle }, "idle")
+            assertReleased(scenario)
         case "sigterm-during-disconnecting-releases-cleanly":
             // Parent #3 (DESIGN §156): daemon receives SIGTERM (shutdown(releaseNetwork: true))
             // during the 0-5 s disconnecting teardown window; must stop cleanly and leave
