@@ -642,6 +642,117 @@ puts JSON.generate({ helper_ok: helper_ok, helper_stale: helper_stale, cases: ca
             )
         )
 
+    def test_cfg12_switch_center_ignores_background_settings_blue_toggle(self):
+        """CFG-12 Attempt 1 regression: when the Settings window behind the import
+        sheet exposes a second blue toggle to the right of the sheet's switch,
+        _switch_center_beside must pick the FIRST contiguous blue run (sheet switch)
+        rather than averaging across both switches into empty margin."""
+        import struct
+        import zlib
+        import sharing_cases
+
+        w, h = 400, 300
+        raw = bytearray()
+        # Fill with white, paint two blue toggle rectangles above badge (y=0.37):
+        # 1) sheet toggle at x=[0.740..0.783] (296..313, center 304.5 -> 0.76125)
+        # 2) background Settings toggle at x=[0.815..0.835] (326..334)
+        for y in range(h):
+            raw.append(0)
+            in_band = 84 <= y <= 96
+            for x in range(w):
+                if in_band and ((296 <= x <= 318) or (326 <= x <= 338)):
+                    raw.extend((30, 120, 240))
+                else:
+                    raw.extend((255, 255, 255))
+
+        def chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
+        badge = {"x": 0.7168, "y": 0.3702}
+        pt = sharing_cases._switch_center_beside(png, badge)
+        # Must hit dead center of the first run (296..318 -> 307/400 = 0.7675), NEVER the gap (~0.793).
+        self.assertAlmostEqual(pt["x"], 307 / w, places=3)
+        self.assertAlmostEqual(pt["y"], badge["y"], places=4)
+
+    def test_cfg12_select_dns_replacement_dismisses_blocking_prompt_and_still_verifies_toggle(self):
+        """CFG-12 Attempt 2 regression: dismiss macOS Local Network prompt before
+        clicking/retrying, and still fail if the toggle never actually turns green."""
+        from contextlib import contextmanager
+        import sharing_cases
+
+        dismissed = []
+        clicks = []
+        t = [0.0]
+
+        class FakeGuest:
+            def dismiss_blocking_prompts(self):
+                dismissed.append(len(clicks))
+                return len(dismissed) == 1
+
+        class Screen:
+            def move(self, _x, _y):
+                pass
+
+        class FakeUI:
+            guest = FakeGuest()
+
+            def click(self, point):
+                clicks.append(point)
+
+            @contextmanager
+            def connect(self):
+                yield Screen()
+
+            def capture_badge(self, _path, *, badge=None):
+                # Only turns green once prompt was dismissed AND switch was clicked.
+                green = 200 if (dismissed and len(clicks) >= 1) else 0
+                return (badge or {"x": 0.72, "y": 0.37}, green, b"frame")
+
+        class FakeHost:
+            def await_condition(self, _timeout, message, predicate):
+                for _ in range(8):
+                    val = predicate()
+                    if val:
+                        return val
+                    t[0] += 1.0
+                raise RuntimeError(message)
+
+        orig = sharing_cases._switch_center_beside
+        sharing_cases._switch_center_beside = lambda _f, b: {"x": b["x"] + 0.045, "y": b["y"]}
+        try:
+            res = sharing_cases._select_dns_replacement(
+                FakeHost(), FakeUI(), None, {"x": 0.72, "y": 0.37}, b"frame", monotonic=lambda: t[0]
+            )
+            self.assertEqual(len(dismissed), 1)
+            self.assertGreaterEqual(res[1], 16)
+
+            # Negative: if switch never turns green even after dismissal + retries, MUST raise.
+            class StuckUI(FakeUI):
+                def capture_badge(self, _path, *, badge=None):
+                    return (badge or {"x": 0.72, "y": 0.37}, 0, b"frame")
+
+            with self.assertRaisesRegex(RuntimeError, "The DNS replacement did not become selected"):
+                sharing_cases._select_dns_replacement(
+                    FakeHost(), StuckUI(), None, {"x": 0.72, "y": 0.37}, b"frame", monotonic=lambda: t[0]
+                )
+        finally:
+            sharing_cases._switch_center_beside = orig
+
+    def test_obs01_waits_past_after_release_window_and_keeps_reason_strict(self):
+        """OBS-01 must wait past NetworkSnapshot's 60s after-release window before
+        injecting router-arp, while still strictly requiring reason == router-arp-failure."""
+        rb = (Path(__file__).resolve().parent / "cases_observability.rb").read_text(encoding="utf-8")
+        res = subprocess.run(["/usr/bin/ruby", "-c", "-"], input=rb, capture_output=True, text=True, check=True)
+        self.assertIn("Syntax OK", res.stdout)
+        start = rb.index("def case_obs_01")
+        end = rb.index("\nend\n", start)
+        body = rb[start:end]
+        self.assertIn("obs_wait_past_after_release_window", body)
+        self.assertIn("entry['reason'] == 'router-arp-failure'", body)
+        self.assertNotIn("after-release", body.split("VMFaults.with_fault", 1)[1])
+
 
     def test_cfg12_select_dns_replacement_retries_click_without_reopen(self):
         from contextlib import contextmanager

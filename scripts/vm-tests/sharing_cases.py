@@ -72,19 +72,33 @@ def _switch_center_beside(frame, badge):
     bx = round(badge["x"] * width)
     by = round(badge["y"] * height)
     # 1. Prefer the active blue switch directly above in the same VStack column
-    #    (the egress row right above Cisco DNS starts enabled).
+    #    (the egress row right above Cisco DNS starts enabled). Group into
+    #    contiguous x-runs and pick ONLY the first run (the sheet's own toggle)
+    #    so a second blue toggle on the Settings window behind the sheet cannot
+    #    pull the midpoint off the sheet's switch into empty margin (CFG-12).
     top = max(0, by - round(height * 0.12))
     bottom = max(top, by - round(height * 0.03))
     right_limit = min(width, bx + round(width * 0.12))
-    blue_xs = []
-    for y in range(top, bottom):
-        start = y * stride + 1
-        for x in range(bx, right_limit):
-            r, g, b = data[start + x * 3:start + x * 3 + 3]
+    blue_cols = []
+    for x in range(bx, right_limit):
+        hits = 0
+        for y in range(top, bottom):
+            p = y * stride + 1 + x * 3
+            r, g, b = data[p], data[p + 1], data[p + 2]
             if b > 180 and r < 110 and g < 180:
-                blue_xs.append(x)
-    if len(blue_xs) >= 20:
-        return {"x": ((min(blue_xs) + max(blue_xs)) / 2) / width, "y": badge["y"]}
+                hits += 1
+        if hits >= 3:
+            blue_cols.append((x, hits))
+    runs = []
+    for x, hits in blue_cols:
+        if not runs or x > runs[-1][1] + 5:
+            runs.append([x, x, hits])
+        else:
+            runs[-1][1] = x
+            runs[-1][2] += hits
+    for run_start, run_end, run_pixels in runs:
+        if run_pixels >= 20:
+            return {"x": ((run_start + run_end) / 2) / width, "y": badge["y"]}
     # 2. Fallback: scan rightward on the badge's own row past the white gap after
     #    the pill to find the grey switch outline/track and click its center.
     band_top = max(0, by - 12)
@@ -243,11 +257,26 @@ def _select_dns_replacement(host, ui, output, badge, frame, *, timeout=12, retry
 
     now = monotonic or time.monotonic
 
+    def clear_blocking_prompts():
+        guest = getattr(ui, "guest", None)
+        if guest is None:
+            return False
+        from lifecycle_cases import _dismiss_blocking_prompts
+
+        return bool(_dismiss_blocking_prompts(guest))
+
     def click_once(point):
         ui.click(point)
         with ui.connect() as screen:
             screen.move(60, 1000)
 
+    if clear_blocking_prompts():
+        refreshed = ui.capture_badge(
+            output / "import-sheet.png" if output is not None else None,
+            badge=badge,
+        )
+        if refreshed:
+            badge, _, frame = refreshed
     switch_point = _switch_center_beside(frame, badge)
     click_once(switch_point)
     last_click = now()
@@ -263,6 +292,15 @@ def _select_dns_replacement(host, ui, output, badge, frame, *, timeout=12, retry
             return (*observed, retries + 1)
         if retries < max_retries and (now() - last_click) >= retry_interval:
             retries += 1
+            if clear_blocking_prompts():
+                refreshed = ui.capture_badge(
+                    output / "import-sheet-after.png" if output is not None else None,
+                    badge=badge,
+                )
+                if refreshed:
+                    observed = refreshed
+                    if observed[1] >= 16:
+                        return (*observed, retries)
             point = _switch_center_beside(observed[2], observed[0]) if observed else switch_point
             click_once(point)
             last_click = now()

@@ -136,7 +136,31 @@ def obs_proxy_failure(scratch)
   end
 end
 
+def obs_wait_past_after_release_window(window_seconds: 63)
+  lines = cli_json('logs', '--source', 'helper', '--since', '2m').dig('result', 'lines') || []
+  latest = nil
+  lines.each do |line|
+    next unless line.match?(/\[guard\] flush\b|guard: released\b/)
+    m = line.match(/\A(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\b/)
+    next unless m
+    ts = Time.iso8601(m[1]).to_f rescue nil
+    latest = ts if ts && (latest.nil? || ts > latest)
+  end
+  return 0.0 unless latest
+
+  remaining = window_seconds - (Time.now.utc.to_f - latest)
+  return 0.0 if remaining <= 0
+
+  wait_s = [remaining, window_seconds.to_f].min
+  sleep(wait_s)
+  wait_s.round(2)
+end
+
 def case_obs_01(scratch)
+  # Ensure a recent pf flush from an earlier case on the same shared clone does
+  # not fall inside NetworkSnapshot's 60 s `after-release` classification window
+  # (core/src/network_snapshot.rs), keeping `reason == 'router-arp-failure'` strict.
+  waited_release = obs_wait_past_after_release_window
   previous = obs_incidents.map { |row| row['id'] }
   incident = nil
   seen_snapshot = nil
@@ -193,7 +217,8 @@ def case_obs_01(scratch)
   section = obs_section(obs_export(scratch, 'arp-diagnostics.txt'), 'network.incidents')
   check(section.include?('router-arp-failure') && !section.match?(/\b(?:\d{1,3}\.){3}\d{1,3}\b/),
         'The report missed the router event or included a network address')
-  { snapshot: incident.fetch('id'), router_restored: true, run_exit: receipt.fetch(:exit) }
+  { snapshot: incident.fetch('id'), router_restored: true, run_exit: receipt.fetch(:exit),
+    waited_after_release_s: waited_release }
 end
 
 # 2026-12-18 (DESIGN §116): the router stopped answering ARP, every login
