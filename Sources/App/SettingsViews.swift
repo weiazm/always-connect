@@ -53,7 +53,7 @@ enum WizardLogic {
         case .failure(let msg): return msg
         }
         if password.isEmpty && !draft.hasSavedCredentials {
-            return "请填写密码"
+            return ActionDispatcher.missingPassword(for: username)
         }
         return nil
     }
@@ -709,7 +709,12 @@ struct WizardView: View {
     }
 
     private var passwordPrompt: String {
-        hasSavedCredentials ? "已保存，留空则不改" : "必填，存在本机钥匙串"
+        passwordStored ? "已保存，留空则不改" : "必填，存在本机钥匙串"
+    }
+
+    /// For the user name in the field, not the one saved (§177).
+    private var passwordStored: Bool {
+        preview?.hasSavedCredentials ?? ActionDispatcher.passwordStored(username: username, server: selectedServer)
     }
 
     // MARK: - Step 2: Finish
@@ -1049,7 +1054,7 @@ struct WizardView: View {
     private func saveAccountAndAdvance() {
         let draft = WizardAccountDraft(
             server: selectedServer, username: username, password: password,
-            group: group, hasSavedCredentials: hasSavedCredentials
+            group: group, hasSavedCredentials: passwordStored
         )
         if let problem = WizardLogic.validateAccount(draft) {
             accountError = problem

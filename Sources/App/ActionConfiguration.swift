@@ -521,6 +521,23 @@ extension ActionDispatcher {
         }
     }
 
+    /// Whether this account, as typed, has a password in the keychain: the
+    /// form may leave the field empty only then. Another user name is another
+    /// account (§177). Asks for the entry's presence only, never the person.
+    static func passwordStored(username: String, server: String) -> Bool {
+        if let preview = HelperClient.previewCredentials { return preview }
+        guard case .success(let user) = CredentialInput.sanitizeSingleLine(username, fieldLabel: "用户名"), !user.isEmpty else { return false }
+        if KeychainStore.exists(server: KeychainStore.accountKey, username: user) { return true }
+        // Older builds kept it per server.
+        guard case .success(let place) = CredentialInput.sanitizeSingleLine(server, fieldLabel: "服务器地址"), !place.isEmpty else { return false }
+        return KeychainStore.exists(server: place, username: user)
+    }
+
+    static func missingPassword(for username: String) -> String {
+        let saved = ProfileStore.loadUsername() ?? ""
+        return saved.isEmpty || saved == username ? "请填写密码" : "换了用户名，请同时填写密码"
+    }
+
     static func saveCredentialsFromUI(server: String, group: String, username: String, password: String) -> Reply {
         // The credential form owns the Keychain write. This entry is
         // called in-process and has no JSON or command-line representation.
@@ -550,8 +567,8 @@ extension ActionDispatcher {
         guard !cleanUser.isEmpty else {
             return .failure("failed", "请填写用户名")
         }
-        if cleanPassword.isEmpty && !HelperClient.shared.hasCredentials {
-            return .failure("failed", "请填写密码")
+        if cleanPassword.isEmpty && !passwordStored(username: cleanUser, server: cleanServer) {
+            return .failure("failed", missingPassword(for: cleanUser))
         }
         let oldProfile = ProfileStore.loadProfile()
         let oldUser = ProfileStore.loadUsername() ?? ""

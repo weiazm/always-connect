@@ -1627,6 +1627,87 @@ struct ConnectionsUITest {
         return view.subviews.lazy.compactMap(findScrollView).first
     }
 
+    /// Only the user name changed, the password left empty: saved, that was an
+    /// account that can never log in (§177). The keychain here is in memory.
+    @MainActor private static func checkUsernameNeedsItsPassword() {
+        let load = SecretVault.load, save = SecretVault.save, names = SecretVault.names
+        let read = SecretVault.readLegacy, has = SecretVault.hasLegacy
+        let account = KeychainStore.accountKey
+        var vault = ["alice@\(account)": "pw-a", "carol@\(account)": "pw-c"], old = ["dave@VPN-B"], reads = 0
+        SecretVault.load = { reads += 1; return .found(vault) }
+        SecretVault.save = { all, _ in vault = all; return true }
+        SecretVault.names = { Array(vault.keys) }
+        SecretVault.readLegacy = { _, _ in reads += 1; return nil }
+        SecretVault.hasLegacy = { old.contains("\($1)@\($0)") }
+        defer {
+            SecretVault.load = load; SecretVault.save = save; SecretVault.names = names
+            SecretVault.readLegacy = read; SecretVault.hasLegacy = has
+        }
+        func reset() {
+            var profile = Profile()
+            profile.server = "VPN-A"
+            ProfileStore.saveProfile(profile)
+            ProfileStore.saveUsername("alice")
+        }
+        func submit(_ username: String, server: String = "VPN-A", password: String = "") -> ActionDispatcher.Reply {
+            reset()
+            return ActionDispatcher.saveCredentialsFromUI(server: server, group: "", username: username, password: password)
+        }
+        for name in ["bob", "Alice", "alice2"] {
+            let reply = submit(name, server: "VPN-B")
+            check(!reply.ok && reply.message == "换了用户名，请同时填写密码",
+                  "another user name without its password is not saved: \(name) (\(reply.message ?? "saved"))")
+            check(ProfileStore.loadUsername() == "alice" && ProfileStore.loadProfile().server == "VPN-A" && vault.count == 2,
+                  "and nothing else of the form is saved either: \(name)")
+        }
+        for name in ["carol", "  carol\n"] {
+            check(submit(name).ok && ProfileStore.loadUsername() == "carol", "a user name whose password is stored may leave it empty")
+        }
+        for name in ["alice", " alice "] {
+            check(submit(name, server: "VPN-B").ok && ProfileStore.loadUsername() == "alice" && ProfileStore.loadProfile().server == "VPN-B",
+                  "the same user name, spaces around it or not, keeps its password")
+        }
+        check(submit("dave", server: "VPN-B").ok, "a password an older version kept for that server counts")
+        let elsewhere = submit("dave")
+        check(!elsewhere.ok && ProfileStore.loadUsername() == "alice", "but not for another server")
+        check(reads == 0, "asking whether a password is stored never reads one (no keychain question)")
+        check(submit("bob", password: "pw-b").ok && ProfileStore.loadUsername() == "bob" && vault["bob@\(account)"] == "pw-b"
+              && vault["alice@\(account)"] == "pw-a", "with a password the new user name is saved, the old one's is kept")
+        vault["bob@\(account)"] = nil
+        reads = 0 // storing a password reads the vault to add to it
+
+        // The field says what is needed for the name typed in it.
+        reset()
+        let host = NSHostingView(rootView: CredentialForm(showsStatus: true, certificatePreview: true).frame(width: 700, height: 900))
+        let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 700, height: 900), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        func fields(_ view: NSView) -> [NSTextField] { (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap(fields) }
+        func prompt(typing name: String) -> String {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            guard let field = fields(host).first(where: { $0.isEditable && !($0 is NSSecureTextField) }) else { fail("no user name field") }
+            field.stringValue = name
+            field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            host.layoutSubtreeIfNeeded()
+            return fields(host).compactMap { $0 as? NSSecureTextField }.first.map { $0.placeholderAttributedString?.string ?? $0.placeholderString ?? "" } ?? "none"
+        }
+        for (name, expected) in [("alice", "已保存，留空则不改"), ("bob", "必填"), ("carol", "已保存，留空则不改"), ("Alice", "必填")] {
+            let shown = prompt(typing: name)
+            check(shown == expected, "the password field follows the user name typed: \(name) (\(shown))")
+        }
+        let wizard = { (name: String) in
+            WizardLogic.validateAccount(WizardAccountDraft(server: "VPN-A", username: name, password: "", group: "",
+                hasSavedCredentials: ActionDispatcher.passwordStored(username: name, server: "VPN-A")))
+        }
+        check(wizard("bob") == "换了用户名，请同时填写密码" && wizard("carol") == nil && wizard(" alice ") == nil,
+              "the first-run guide asks for it the same way")
+        check(reads == 0, "drawing the form never reads a password")
+        print("PASS another user name needs its own password, and the field says so (§177)")
+    }
+
     @MainActor private static func checkWizard() {
         // 1. Visibility & completion rules (backward compatible with existing users).
         check(WizardLogic.shouldShowWizard(username: nil, wizardCompleted: false),
@@ -1692,6 +1773,8 @@ struct ConnectionsUITest {
         let missingServer = ActionDispatcher.saveCredentialsFromUI(server: " ", group: "", username: "alice", password: "pw")
         check(!missingServer.ok && missingServer.message == "请先添加并选择一台服务器" && ProfileStore.loadUsername() == nil,
               "failed credential save rejects empty server without writing username")
+
+        checkUsernameNeedsItsPassword()
 
         var cliReply: ActionDispatcher.Reply?
         ActionDispatcher.dispatch("config.set", args: ["key": "local.wizard_completed", "value": "on"], source: .cli) {

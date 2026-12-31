@@ -8044,6 +8044,29 @@ refs = ["DESIGN §一百一十九", "I47"]
 notes = "WIZ-01 只渲染向导，不点、不保存。"
 
 [[case]]
+id = "WIZ-04"
+feature = "own-connection"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/connections-ui-test.sh"
+timeout_sec = 180
+title = "只改用户名、密码留空时不保存，密码框提示跟着用户名变（模拟）"
+run = ["scripts/connections-ui-test.sh"]
+expect = [
+  "新用户名没存过密码又留空时，用户名和服务器都不保存，提示同时填写密码；大小写不同也算换了用户名",
+  "新用户名存过密码，或只是前后多了空格时，可以留空",
+  "密码框的提示跟着正在输入的用户名变，首次向导的判断相同",
+  "全程只查有没有存过，不读密码",
+]
+refs = ["DESIGN §一百七十七"]
+notes = "只改用户名点保存会成功，App 之后停在「还没有填写账号或密码」；断线等网时改，网络一直被拦着。"
+
+[[case]]
 id = "DROP-20"
 feature = "drop-protection"
 type = "regression"
