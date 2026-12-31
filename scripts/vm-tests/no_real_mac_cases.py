@@ -124,18 +124,30 @@ def case_own_tun_35(guest, output):
             _require(open_ready.is_file(), "Guest exited before settings-open-ready")
             ui = SettingsUI(guest, output)
             ui.settings("账号")
-            rows = ui.rows_in("settings-window")
             from quality_ui_cases import _normalize
-            user_row = next((r for r in rows if _normalize(r["text"]) == "用户名"), None)
-            save_row = next((r for r in rows if _normalize(r["text"]) == "保存"), None)
-            _require(user_row is not None and save_row is not None, f"Settings 账号 page missing 用户名/保存: {rows}")
+
+            def find_account_fields():
+                rows = ui.rows_in("settings-window")
+                u = next((r for r in rows if _normalize(r["text"]) == "用户名"), None)
+                p = next((r for r in rows if _normalize(r["text"]) == "密码"), None)
+                if u is not None and p is not None:
+                    return (u, p)
+                tab = next((r for r in rows if _normalize(r["text"]) == "账号" and r["y"] < 0.16), None)
+                if tab is not None:
+                    ui.point(tab["x"], tab["y"])
+                return None
+
+            user_row, pass_row = host.await_condition(
+                15, "Settings 账号 page did not show 用户名/密码 fields", find_account_fields
+            )
             wx, _, ww, _ = ui.window("settings-window")
             wpx, hpx = ui.size()
             user_pt = (round((wx + ww * 0.82) * wpx), round(user_row["y"] * hpx))
-            save_pt = (round(save_row["x"] * wpx), round(save_row["y"] * hpx))
+            pass_pt = (round((wx + ww * 0.82) * wpx), round(pass_row["y"] * hpx))
             (output / "settings-ready").touch()
 
             # Step 2 (during link-down, SSH down): drive Settings strictly over VNC (no SSH).
+            # Button("保存") carries .keyboardShortcut(.defaultAction), so <return> commits the form.
             wait_ready = output / "waiting-for-network"
             host.wait_for_guest_case(guest, "OWN-TUN-35", output / "exit-code", ready=wait_ready, timeout=60)
             _require(wait_ready.is_file(), "Guest exited before waiting-for-network")
@@ -147,8 +159,12 @@ def case_own_tun_35(guest, output):
                     time.sleep(0.07)
                 time.sleep(0.3)
                 screen.macro("vm-cstp-fixture-2")
+                time.sleep(0.25)
+                for _ in range(3):
+                    screen.click(*pass_pt)
+                    time.sleep(0.07)
                 time.sleep(0.3)
-                screen.click(*save_pt)
+                screen.macro("vm-cstp-pass-2<return>")
                 time.sleep(0.8)
             (output / "account-saved").touch()
         except Exception as err:
@@ -173,7 +189,7 @@ def case_own_tun_36(guest, output):
             _cancel_admin_prompt(guest, output, delay_before_cancel=0.5)
         finally:
             with suppress(subprocess.SubprocessError):
-                guest.root("/bin/launchctl", "kill", "SIGCONT", f"system/{HELPER}", timeout=8)
+                guest.root("/bin/launchctl", "kill", "SIGCONT", HELPER, timeout=8)
             (output / "forced-restore-cancelled").touch()
 
     return connected_cases._run(guest, output, "OWN-TUN-36", during=watch, timeout=260)

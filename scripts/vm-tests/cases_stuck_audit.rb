@@ -114,6 +114,10 @@ def case_own_tun_35(scratch)
       end
       protection_request(session.id, 'restore-dhcp-service', seconds: 28)
 
+      saved_user, = Open3.capture3('/usr/bin/defaults', 'read', 'group.com.alwaysconnect.app', 'username')
+      check(saved_user.strip == 'vm-cstp-fixture-2',
+            "OWN-TUN-35: VNC save did not persist username vm-cstp-fixture-2 (got #{saved_user.strip.inspect})")
+
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       wait_until(35, 'OWN-TUN-35: saving new username while waiting for network stalled auto-reconnect') do
         connected_state == 'connected' && own_tun_interface
