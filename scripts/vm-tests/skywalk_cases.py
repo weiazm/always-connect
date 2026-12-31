@@ -4,14 +4,14 @@ Verifies the user-approved reminder design (2026-12-31, "不加开机任务，�
   1. Before AlwaysConnect starts (`net.filter_state` empty):
      - An ordinary user program (`quic-reminder-probe`) opens an established
        `NWConnection(.quic)` over `en0` (`Port > 1`).
-     - A non-Safari app bundle (`/tmp/NotSafariViewer.app/Contents/MacOS/
+     - A non-Safari app bundle (`/tmp/ThirdPartyWebViewer.app/Contents/MacOS/
        com.apple.WebKit.Networking`, whose Skywalk process name starts with
        `com.apple.WebKit`) opens a second established QUIC connection.
   2. AlwaysConnect installs/starts and arms drop protection; the leaked QUIC
      packet count is recorded honestly as the known XNU Skywalk limit.
   3. `status --json`, `checkup` (`protection.pre_flows`), and redacted `diag
-     export` all report `NotSafariViewer` and `quic-reminder-probe` (and NEVER
-     mislabel `NotSafariViewer`'s WebKit helper as `Safari`!), with zero IPs.
+     export` all report `ThirdPartyWebViewer` and `quic-reminder-probe` (and NEVER
+     mislabel `ThirdPartyWebViewer`'s WebKit helper as `Safari`!), with zero IPs.
   4. After both user probes exit, the panel/notification `notice` clears to
      `null` (staying completely quiet even when macOS system daemons such as
      `parsecd` still hold pre-boot connections, while `status --json` still
@@ -36,7 +36,7 @@ import usernet
 PROBE_PORT = 14433
 WEBKIT_PROBE_PORT = 14434
 PROBE_PREFIX = "quic-reminder-pr"
-NON_SAFARI_APP = "NotSafariViewer"
+NON_SAFARI_APP = "ThirdPartyWebViewer"
 
 
 def _run_opt(guest, *args, timeout=12):
@@ -100,42 +100,46 @@ def case_drop_23(guest, case_dir):
             [str(probe_host), "server", "127.0.0.1", str(PROBE_PORT), str(p12), "testpass"],
             stdout=srv_log, stderr=subprocess.STDOUT,
         )
-        srv2_log_path = tmp / "srv2.log"
-        srv2_log = open(srv2_log_path, "w+")
-        srv2 = subprocess.Popen(
-            [str(probe_host), "server", "127.0.0.1", str(WEBKIT_PROBE_PORT), str(p12), "testpass"],
-            stdout=srv2_log, stderr=subprocess.STDOUT,
-        )
         try:
-            # Wait for both host QUIC listeners to become ready before launching guest clients.
-            for _ in range(30):
-                if ("SRV_STATE ready" in srv_log_path.read_text(errors="ignore")
-                        and "SRV_STATE ready" in srv2_log_path.read_text(errors="ignore")):
+            # Wait for the host QUIC listener to become ready before launching guest clients.
+            ready = False
+            for _ in range(40):
+                if "SRV_STATE ready" in srv_log_path.read_text(errors="ignore"):
+                    ready = True
                     break
                 time.sleep(0.15)
+            if not ready:
+                raise RuntimeError(f"DROP-23: host QUIC server not ready: {srv_log_path.read_text(errors='ignore')[-300:]}")
             # 2a. Launch ordinary user-space QUIC probe BEFORE installing AlwaysConnect.
+            #     Copy to local /tmp so execution never stalls on VirtioFS shared mount.
+            local_probe = "/tmp/quic-reminder-probe"
             guest.call(
                 "/bin/sh", "-c",
-                f"nohup {shlex.quote(probe_guest)} client {usernet.SECOND_HOP} {PROBE_PORT} 90 250 "
+                f"cp {shlex.quote(probe_guest)} {shlex.quote(local_probe)} && chmod 755 {shlex.quote(local_probe)}",
+                timeout=10,
+            )
+            guest.call(
+                "/bin/sh", "-c",
+                f"nohup {shlex.quote(local_probe)} client {usernet.SECOND_HOP} {PROBE_PORT} 90 250 "
                 f">/tmp/drop23-cli.log 2>&1 < /dev/null & echo $! > /tmp/drop23-cli.pid",
                 timeout=10,
             )
             # 2b. Launch a non-Safari app bundle whose helper binary is named
             #     `com.apple.WebKit.Networking` so Skywalk reports `com.apple.WebKit.<pid>`.
             #     Responsible-PID / executable-path resolution must identify it as
-            #     `NotSafariViewer`, NEVER mislabeling it as `Safari`.
+            #     `ThirdPartyWebViewer`, NEVER mislabeling it as `Safari`.
             webkit_bin = f"/tmp/{NON_SAFARI_APP}.app/Contents/MacOS/com.apple.WebKit.Networking"
             guest.call(
                 "/bin/sh", "-c",
                 f"rm -rf /tmp/{NON_SAFARI_APP}.app && "
                 f"mkdir -p /tmp/{NON_SAFARI_APP}.app/Contents/MacOS && "
-                f"cp {shlex.quote(probe_guest)} {shlex.quote(webkit_bin)} && "
+                f"cp {shlex.quote(local_probe)} {shlex.quote(webkit_bin)} && "
                 f"chmod 755 {shlex.quote(webkit_bin)}",
                 timeout=12,
             )
             guest.call(
                 "/bin/sh", "-c",
-                f"nohup {shlex.quote(webkit_bin)} client {usernet.SECOND_HOP} {WEBKIT_PROBE_PORT} 90 250 "
+                f"nohup {shlex.quote(webkit_bin)} client {usernet.SECOND_HOP} {PROBE_PORT} 90 250 "
                 f">/tmp/drop23-wk.log 2>&1 < /dev/null & echo $! > /tmp/drop23-wk.pid",
                 timeout=10,
             )
@@ -220,7 +224,8 @@ def case_drop_23(guest, case_dir):
                 raise RuntimeError(f"DROP-23: status notice wrong or mislabeled Safari: {notice_det!r}")
 
             checkup_det = _cli_json(guest, "--json", "checkup", timeout=25)
-            checkup_rows = checkup_det.get("results") or checkup_det.get("items") or []
+            checkup_body = checkup_det.get("result") if isinstance(checkup_det.get("result"), dict) else checkup_det
+            checkup_rows = checkup_body.get("results") or checkup_body.get("items") or []
             pre_row = next((r for r in checkup_rows if r.get("id") == "protection.pre_flows"), None)
             if not pre_row:
                 raise RuntimeError(f"DROP-23: checkup missing protection.pre_flows item: {checkup_rows}")
@@ -266,7 +271,7 @@ def case_drop_23(guest, case_dir):
             time.sleep(1.0)
             guest.call(
                 "/bin/sh", "-c",
-                f"nohup {shlex.quote(probe_guest)} client {usernet.SECOND_HOP} {PROBE_PORT} 15 250 "
+                f"nohup /tmp/quic-reminder-probe client {usernet.SECOND_HOP} {PROBE_PORT} 15 250 "
                 f">/tmp/drop23-cli2.log 2>&1 < /dev/null & echo $! > /tmp/drop23-cli2.pid",
                 timeout=10,
             )
@@ -306,14 +311,12 @@ def case_drop_23(guest, case_dir):
             guest.call(
                 "/bin/sh", "-c",
                 f"kill $(cat /tmp/drop23-cli.pid /tmp/drop23-wk.pid /tmp/drop23-cli2.pid 2>/dev/null) 2>/dev/null || true; "
-                f"rm -rf /tmp/{NON_SAFARI_APP}.app",
+                f"rm -rf /tmp/{NON_SAFARI_APP}.app /tmp/quic-reminder-probe",
                 timeout=8,
             )
             with suppress(Exception):
                 guest.call(guest.cli, "disconnect", timeout=12)
-            for proc in (srv, srv2):
-                proc.terminate()
-                with suppress(Exception):
-                    proc.wait(timeout=3)
+            srv.terminate()
+            with suppress(Exception):
+                srv.wait(timeout=3)
             srv_log.close()
-            srv2_log.close()
