@@ -63,7 +63,7 @@ APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
 # Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb,
 # cases_chaos.rb, cases_env.rb, cases_time.rb, cases_soak.rb).
-CONNECTED = /\A(?:__CONNECTED_OWN_TUN__|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|1[01])|TIME-0[1-5]|SOAK-0[12]|EGR-(?:19|32)|SPD-03|LAN-03|SLP-03|ADD-02|MIG-0[5-7])\z/
+CONNECTED = /\A(?:__CONNECTED_OWN_TUN__|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|1[01])|TIME-0[1-5]|SOAK-0[12]|EGR-(?:19|32)|PRX-41|SPD-03|LAN-03|SLP-03|ADD-02|MIG-0[5-7])\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
