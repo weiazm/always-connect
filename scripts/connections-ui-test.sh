@@ -24,5 +24,9 @@ ALWAYSCONNECT_GEODATA="$ROOT/core/scripts/fixtures/geodata" ALWAYSCONNECT_GEO_DI
     "$WORK/ConnectionsUITest" --settings -AppleShowScrollBars Always
 
 codesign --force --sign - --identifier com.example.proxy-health-test "$WORK/ConnectionsUITest"
+# A settings domain given as a file path keeps returning the values the file had
+# when this process first opened it (DESIGN §168.1): every process that writes
+# settings starts without the file the previous one left.
+rm -f "$WORK/settings.plist"
 AC_PROXY_HEALTH_MARKER="$WORK/health-result" "$WORK/ConnectionsUITest"
 DONE=1
