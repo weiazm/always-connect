@@ -3092,3 +3092,89 @@ fn firewall_commands_work_when_no_helper_thread_starts() {
     assert!(!f.guard.release(None, reason::USER), "released without threads");
     assert_eq!(std::fs::read_to_string(&rules).unwrap(), "");
 }
+
+#[test]
+fn closing_state_cleanup_allowlist_shrank_and_direct_table_flag_mutants_killed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Guard::allowlist_shrank: each of the 3 shrink conditions triggers independently;
+    // unchanged or already-blocked returns false (kills 13:9, 16:13, 20:13, 20:17).
+    let base = Inputs {
+        tunnel_if: "utun4".into(),
+        gateway_ips: vec!["198.51.100.1".into(), "198.51.100.2".into()],
+        physical_if: "en0".into(),
+        allow_networks: vec!["192.168.127.0/24".into()],
+        block_direct: false,
+        ..Inputs::default()
+    };
+    assert!(!Guard::allowlist_shrank(&base, &base));
+
+    let mut shrink_lan = base.clone();
+    shrink_lan.allow_networks.clear();
+    assert!(Guard::allowlist_shrank(&base, &shrink_lan), "removing an allow_network must shrink allowlist");
+
+    let mut shrink_gw = base.clone();
+    shrink_gw.gateway_ips.pop();
+    assert!(Guard::allowlist_shrank(&base, &shrink_gw), "removing a gateway_ip must shrink allowlist");
+
+    let mut enable_block_direct = base.clone();
+    enable_block_direct.block_direct = true;
+    assert!(Guard::allowlist_shrank(&base, &enable_block_direct), "false -> true block_direct must shrink allowlist");
+    assert!(!Guard::allowlist_shrank(&enable_block_direct, &enable_block_direct), "true -> true block_direct is not a shrink");
+
+    // 2. clear_blocking_states_locked with direct_table=false & block_direct=false must NOT
+    // preserve stale state.direct entries (kills 36:62 `inputs.direct_table && !inputs.block_direct` -> `||`).
+    let dir = tempfile::tempdir().unwrap();
+    let calls_file = dir.path().join("calls.log");
+    let states_file = dir.path().join("states.txt");
+    let direct_state = "\
+en0 tcp 192.168.127.2:55100 -> 203.0.113.9:443       ESTABLISHED:ESTABLISHED
+   age 00:00:03, expires in 23:59:57, 4:4 pkts, 256:256 bytes
+   id: 00000000000000aa creatorid: 01020304
+";
+    std::fs::write(&states_file, direct_state).unwrap();
+    let tool = dir.path().join("pfctl-stub");
+    std::fs::write(
+        &tool,
+        r#"#!/bin/sh
+d=$(dirname "$0")
+printf '%s\n' "$*" >> "$d/calls.log"
+case "$*" in
+    -E) echo "Token : 88" >&2 ;;
+    '-s info') echo 'Status: Enabled' ;;
+    '-vv -s states') [ -f "$d/states.txt" ] && cat "$d/states.txt" ;;
+    '-i en0 -k '*)
+        : > "$d/states.txt"
+        echo 'killed 1 states from 1 sources and 1 destinations' >&2 ;;
+    *" -f -") cat > /dev/null ;;
+esac
+"#,
+    ).unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let guard = Arc::new(Guard::new(Settings {
+        support_dir: dir.path().to_owned(),
+        boot: Some("B1".into()),
+        grace: Duration::from_secs(120),
+        pfctl: Some(tool.to_string_lossy().into_owned()),
+    }));
+    {
+        let mut st = guard.state.lock().unwrap();
+        st.direct.insert("203.0.113.9".into());
+        let inputs = Inputs {
+            tunnel_if: "utun4".into(),
+            gateway_ips: vec!["198.51.100.1".into()],
+            physical_if: "en0".into(),
+            allow_networks: vec!["192.168.127.0/24".into()],
+            direct_table: false,
+            block_direct: false,
+            ..Inputs::default()
+        };
+        guard.clear_blocking_states_locked(&st, &inputs);
+    }
+    let calls = std::fs::read_to_string(&calls_file).unwrap_or_default();
+    assert!(
+        calls.contains("-i en0 -k 192.168.127.2 -k 203.0.113.9"),
+        "direct_table=false must kill non-allowed state to 203.0.113.9 despite state.direct entry; calls:\n{calls}"
+    );
+}

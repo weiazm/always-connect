@@ -405,23 +405,27 @@ fn timer_scheduler_boundaries_drop_shutdown_cancel_all_and_fallback_guards() {
         assert_eq!(sched.pending_count(), 0, "cancel_all must remove all pending entries");
 
         // 6. deliver_due_fallback must NOT pop entries when fallback_active is false.
+        // Use an idle scheduler (no live worker thread) so the assertion is 100% race-free.
         {
-            let mut st = sched.inner.state.lock().unwrap();
-            assert!(!st.fallback_active);
-            st.entries.push(TimerEntry {
-                key: TimerKey::Once(9999),
-                due: Instant::now() - Duration::from_secs(1),
-                seq: 9999,
-                event: Event::OfflineDeadline(9999),
-            });
+            let idle_sched = TimerScheduler::default();
+            {
+                let mut st = idle_sched.inner.state.lock().unwrap();
+                assert!(!st.fallback_active);
+                st.entries.push(TimerEntry {
+                    key: TimerKey::Once(9999),
+                    due: Instant::now() - Duration::from_secs(1),
+                    seq: 9999,
+                    event: Event::OfflineDeadline(9999),
+                });
+            }
+            let local_inbox = Inbox::default();
+            idle_sched.deliver_due_fallback(&local_inbox);
+            assert_eq!(
+                idle_sched.pending_count(),
+                1,
+                "deliver_due_fallback must ignore entries while fallback_active is false"
+            );
         }
-        let local_inbox = Inbox::default();
-        sched.deliver_due_fallback(&local_inbox);
-        assert_eq!(
-            sched.pending_count(),
-            1,
-            "deliver_due_fallback must ignore entries while fallback_active is false"
-        );
 
         // 7. shutdown closes scheduler, stops worker, and rejects future schedules while still alive.
         sched.shutdown();
