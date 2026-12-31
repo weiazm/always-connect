@@ -94,6 +94,78 @@ final class PanelHostingView<Content: View>: NSHostingView<Content> {
     }
 }
 
+/// Which click on the menu-bar icon an action belongs to (DESIGN §180).
+///
+/// One click there reaches the App twice from macOS 27 on: the outside monitor
+/// hears the press with the time it happened, and the icon gets a copy made
+/// later, stamped when it was made: 7–30 ms after the press, a second after it
+/// when the App was busy. Either may come first. So the icon's own time never
+/// says whether a click is new; it is new only when another real press was heard
+/// since the one that closed the panel.
+struct IconClicks {
+    enum Verdict { case open, drop, wait }
+    private struct Closing {
+        var press: TimeInterval
+        /// The press itself was heard. Until then `press` is when the focus went.
+        var heard: Bool
+        var inMenuBar: Bool
+        var at: TimeInterval
+    }
+    private var openedAt = -TimeInterval.infinity
+    private var closing: Closing?
+    private var later: [TimeInterval] = []
+    private var icon: (time: TimeInterval, copy: Bool)?
+
+    mutating func opened(at now: TimeInterval) { self = IconClicks(); openedAt = now }
+    /// Closed by the icon itself, or long enough ago.
+    mutating func settle() { closing = nil; later = []; icon = nil }
+    mutating func iconPressed(_ time: TimeInterval, copy: Bool) { icon = (time, copy) }
+    mutating func focusLost(at time: TimeInterval, now: TimeInterval) {
+        closing = Closing(press: time, heard: false, inMenuBar: false, at: now)
+        later = []
+    }
+
+    /// A press outside the App's windows; true when it closes the open panel.
+    mutating func pressed(_ time: TimeInterval, inMenuBar: Bool, shown: Bool, now: TimeInterval) -> Bool {
+        if shown {
+            // The very press that opened the panel can be heard after it.
+            guard time > openedAt else { return false }
+            closing = Closing(press: time, heard: true, inMenuBar: inMenuBar, at: now)
+            later = []
+            return true
+        }
+        guard let known = closing else { return false }
+        if time > known.press {
+            later.append(time)
+        } else if !known.heard {
+            closing = Closing(press: time, heard: true, inMenuBar: inMenuBar, at: known.at)
+        }
+        return false
+    }
+
+    /// The icon's action with the panel closed. `last`: nothing more to wait for.
+    mutating func action(now: TimeInterval, last: Bool = false) -> Verdict {
+        let verdict = judge(now: now, last: last)
+        if verdict != .wait { settle() }
+        return verdict
+    }
+
+    private func judge(now: TimeInterval, last: Bool) -> Verdict {
+        guard let closing else { return .open }
+        // VoiceOver or the keyboard: no press on the icon.
+        guard let icon else { return now - closing.at < 0.3 ? .drop : .open }
+        // The press itself, as before macOS 27.
+        guard icon.copy else { return icon.time > closing.press ? .open : .drop }
+        if later.contains(where: { $0 <= icon.time }) { return .open }
+        if closing.heard {
+            if !closing.inMenuBar { return .open }
+            if !later.isEmpty { return .drop }  // presses come in order: its own was heard before
+        }
+        // The closing click, or a new one whose real press is still to be heard.
+        return last ? (closing.heard ? .drop : .open) : .wait
+    }
+}
+
 class PanelController: NSObject, NSWindowDelegate {
     /// Height from the bottom edge of the panel covering the toolbar buttons
     /// and bottom padding (16 pt padding + ~28 pt button row + 12 pt spacing).
@@ -106,18 +178,16 @@ class PanelController: NSObject, NSWindowDelegate {
     private var placed = false
     private var deferredResize = false
     private var confirmationActive = false
-    /// Times since boot. A press on the icon counts as outside and closes the
-    /// panel first; the icon's own action follows when that same press is
-    /// released, and opened it again (§132). Any later press is a click of its
-    /// own (§164): told apart by the icon's own events. The system's "last
-    /// press" lags seconds behind and took new clicks for the old one.
-    private var openedAt = -TimeInterval.infinity
-    private var closingPress = -TimeInterval.infinity
-    private var iconClicks: Any?
-    /// The last press on the icon, from its event. Set by the tests too.
-    var iconPress = -TimeInterval.infinity
-    /// Test seam.
+    private var iconEvents: Any?
+    /// Times since boot.
+    private var clicks = IconClicks()
+    private var waiting: (() -> Void)?
+    private var closes = 0
+    /// Test seams.
     var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    var after: (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
     private let manager: HelperClient
 
     init(manager: HelperClient) {
@@ -126,24 +196,48 @@ class PanelController: NSObject, NSWindowDelegate {
 
     var isShown: Bool { panel?.isVisible ?? false }
 
-    /// Whether the icon's action belongs to the click that just closed the
-    /// panel: that press began before the panel closed, however long it is held.
-    /// With no press seen since it opened (VoiceOver, keyboard), only an action
-    /// right after the close counts as the same.
-    static func isRestOfClosingClick(iconPress: TimeInterval, openedAt: TimeInterval,
-                                     closingPress: TimeInterval, now: TimeInterval) -> Bool {
-        iconPress > openedAt ? iconPress < closingPress + 0.05 : now - closingPress < 0.3
-    }
-
-    func toggle(relativeTo button: NSStatusBarButton) {
+    /// `byIcon`: false when something else asks, such as the bubble.
+    func toggle(relativeTo button: NSStatusBarButton, byIcon: Bool = true) {
+        waiting = nil
         if isShown {
+            clicks.settle()
             closePanel()
             return
         }
-        let press = closingPress
-        closingPress = -.infinity
-        if Self.isRestOfClosingClick(iconPress: iconPress, openedAt: openedAt, closingPress: press, now: uptime()) { return }
-        openedAt = uptime()
+        guard byIcon else { return show(button) }
+        decide(button, clicks.action(now: uptime()))
+    }
+
+    private func decide(_ button: NSStatusBarButton, _ verdict: IconClicks.Verdict) {
+        waiting = nil
+        switch verdict {
+        case .open: show(button)
+        case .drop: break
+        case .wait:
+            waiting = { [weak self, weak button] in
+                guard let self, let button else { return }
+                self.decide(button, self.clicks.action(now: self.uptime()))
+            }
+            whenIdle(after: 0.2) { [weak self, weak button] in
+                guard let self, let button, self.waiting != nil, !self.isShown else { return }
+                self.decide(button, self.clicks.action(now: self.uptime(), last: true))
+            }
+        }
+    }
+
+    /// A timer can run before the events a busy App has not read yet: one that
+    /// comes late waits once more.
+    private func whenIdle(after delay: TimeInterval, tries: Int = 4, _ work: @escaping () -> Void) {
+        let due = uptime() + delay
+        after(delay) { [weak self] in
+            guard let self else { return }
+            let late = self.uptime() > due + max(0.1, delay / 5)
+            if late && tries > 1 { self.whenIdle(after: delay, tries: tries - 1, work) } else { work() }
+        }
+    }
+
+    private func show(_ button: NSStatusBarButton) {
+        clicks.opened(at: uptime())
         open(relativeTo: button)
     }
 
@@ -213,21 +307,58 @@ class PanelController: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         // A click anywhere else closes it, as a popover's would.
-        outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            self?.closeFromOutside(press: event.timestamp)
+        if outsideClicks == nil {
+            outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                self?.pressedOutside(event.timestamp, inMenuBar: Self.inMenuBar(event.locationInWindow))
+            }
         }
-        if iconClicks == nil {
-            iconClicks = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-                if let self, event.window !== self.panel { self.iconPress = event.timestamp }
+        if iconEvents == nil {
+            iconEvents = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                if let self, event.window !== self.panel { self.pressedIcon(event.timestamp, copy: event.eventNumber == 0) }
                 return event
             }
         }
     }
 
-    func closeFromOutside(press: TimeInterval) {
+    /// Any screen's: with several, the icon's own frame may be on another one.
+    private static func inMenuBar(_ point: NSPoint) -> Bool {
+        NSScreen.screens.contains { screen in
+            screen.frame.insetBy(dx: -1, dy: -1).contains(point)
+                && point.y >= min(screen.visibleFrame.maxY, screen.frame.maxY - 24)
+        }
+    }
+
+    func pressedIcon(_ time: TimeInterval, copy: Bool) { clicks.iconPressed(time, copy: copy) }
+
+    func pressedOutside(_ time: TimeInterval, inMenuBar: Bool) {
+        if clicks.pressed(time, inMenuBar: inMenuBar, shown: isShown, now: uptime()) {
+            closePanel()
+        } else {
+            waiting?()
+        }
+    }
+
+    func focusLost(at time: TimeInterval) {
         guard isShown else { return }
-        closingPress = press
+        clicks.focusLost(at: time, now: uptime())
         closePanel()
+    }
+
+    /// Presses are heard for a little longer than the panel is open: the one that
+    /// took its focus, and a new click right after it, come later than the close.
+    private func forgetClicksLater() {
+        let close = closes
+        whenIdle(after: 3) { [weak self] in
+            guard let self, !self.isShown, self.closes == close else { return }
+            if NSEvent.pressedMouseButtons & 1 != 0 { return self.forgetClicksLater() }
+            self.clicks.settle()
+            self.stopHearingPresses()
+        }
+    }
+
+    private func stopHearingPresses() {
+        if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
+        outsideClicks = nil
     }
 
     private func setConfirmationActive(_ active: Bool) {
@@ -311,7 +442,7 @@ class PanelController: NSObject, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self, let panel = self.panel, panel.isVisible, !panel.isKeyWindow else { return }
             if NSApp.keyWindow == nil || NSApp.keyWindow?.parent === panel { return }
-            self.closeFromOutside(press: lost)
+            self.focusLost(at: lost)
         }
     }
 
@@ -319,8 +450,8 @@ class PanelController: NSObject, NSWindowDelegate {
     /// polls go with it; the next open builds a fresh one.
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? MenuPanel, closing === panel else { return }
-        if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
-        outsideClicks = nil
+        closes += 1
+        forgetClicksLater()
         placed = false
         deferredResize = false
         confirmationActive = false

@@ -201,7 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func togglePanel(_ sender: Any?) {
         guard let button = statusItem?.button else { return }
-        panelController?.toggle(relativeTo: button)
+        panelController?.toggle(relativeTo: button, byIcon: sender != nil)
     }
 
     private func showWizard() {

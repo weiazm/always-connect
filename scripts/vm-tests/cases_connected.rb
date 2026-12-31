@@ -851,7 +851,7 @@ def case_own_tun_22(scratch)
     wait_until(12, 'The App did not say it was waiting for the phone') { cli_json('status')['waiting'] == 'phone' }
     connected_login_paused('The network was not closed while the login waited')
     lifecycle_mark(id, 'waiting-for-phone')
-    lifecycle_wait(id, 'card-checked', 80)
+    lifecycle_wait(id, 'card-checked', 140)
     File.unlink(hold)
     own_tun_connected(session.directory, connects: 2)
     logins = connected_counts(session.directory).fetch('login-complete')

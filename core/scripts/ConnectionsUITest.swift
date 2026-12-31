@@ -1097,70 +1097,115 @@ struct ConnectionsUITest {
             override func closePanel() { shown = false }
         }
         let button = NSStatusBarButton(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
-        var now: TimeInterval = 100
+        var now: TimeInterval = 100, due: [(at: TimeInterval, order: Int, work: () -> Void)] = [], count = 0
         let controller = NoWindow(manager: client)
+        /// What reaches the App, in order; `now` is when it gets to it.
+        func at(_ time: TimeInterval, _ work: @escaping () -> Void) { count += 1; due.append((time, count, work)) }
+        func run(for seconds: TimeInterval) {
+            let end = now + seconds
+            while let next = due.indices.filter({ due[$0].at <= end }).min(by: { (due[$0].at, due[$0].order) < (due[$1].at, due[$1].order) }) {
+                let event = due.remove(at: next)
+                now = max(now, event.at)
+                event.work()
+            }
+            now = end
+        }
         controller.uptime = { now }
-        /// The outside monitor hears a press; on the icon, the icon's own event has the same stamp.
-        func press(onIcon: Bool = false) {
-            controller.closeFromOutside(press: now)
-            if onIcon { controller.iconPress = now + 0.004 }
-            check(!controller.isShown, "a press outside closes the panel")
-        }
-        /// A click on the icon with the panel closed: pressed, held, released.
-        func clickIcon(held: TimeInterval = 0.08) {
-            controller.iconPress = now
-            now += held
-            controller.toggle(relativeTo: button)
-        }
-        clickIcon()
-        check(controller.isShown, "the first click opens the panel")
-        for gap in [0.1, 0.15, 0.272] {
-            now += 5
-            press()
-            now += gap
-            clickIcon(held: 0.01)
-            check(controller.isShown, "a click on the icon \(gap) s after one outside opens the panel")
-        }
-        for held in [0.01, 0.08, 0.6, 3] {
-            now += 5
-            press(onIcon: true)
-            now += held
-            controller.toggle(relativeTo: button)
-            check(!controller.isShown, "the click on the icon that closed the panel (held \(held) s) does not open it again")
-            now += 0.15
-            clickIcon(held: 0.01)
-            check(controller.isShown, "the next click on the icon opens it")
-        }
-        // A right click on the icon, then a left one.
-        now += 5
-        controller.closeFromOutside(press: now)
-        now += 0.1
-        clickIcon(held: 0.01)
-        check(controller.isShown, "a left click right after a right click opens the panel")
-        // A system dialog takes the focus with no click; the pointer still rests on the icon.
-        now += 0.1
-        controller.closeFromOutside(press: now)
-        now += 0.1
-        clickIcon(held: 0.01)
-        check(controller.isShown, "the first click after a dialog took the focus opens the panel")
-        // No mouse at all (VoiceOver, keyboard) some time after a click outside.
-        now += 5
-        press()
-        now += 2
-        controller.toggle(relativeTo: button)
-        check(controller.isShown, "opening it without the mouse works after a click outside")
-        // The panel closed late (the App was busy): the press outside counts from when it happened.
-        now += 5
-        let outside = now
-        controller.iconPress = now + 0.15
-        now += 0.4
-        controller.closeFromOutside(press: outside)
-        controller.toggle(relativeTo: button)
-        check(controller.isShown, "a click on the icon queued behind one outside opens the panel")
-        controller.toggle(relativeTo: button)
-        check(!controller.isShown, "the icon closes an open panel")
+        controller.after = { delay, work in at(now + delay, work) }
 
-        print("PASS the panel opens on the first click after one outside, and one click never closes and reopens it (§164)")
+        enum First { case focus, press, action }
+        /// One click on the icon as macOS 27 delivers it (traced in a guest): the
+        /// real press, heard outside, and a copy stamped when it was made.
+        /// `busy`: how long the App takes to get to them.
+        func click(busy: TimeInterval = 0, held: TimeInterval = 0.003, first: First = .press) {
+            let real = now, seen = now + busy + 0.01
+            let copy = seen + (first == .action ? 0 : 0.02), acted = max(copy, real + held) + 0.001
+            if first == .focus { at(seen) { controller.focusLost(at: now) } }
+            at(first == .action ? acted + 0.04 : seen + 0.002) { controller.pressedOutside(real, inMenuBar: true) }
+            at(copy) { controller.pressedIcon(copy, copy: true) }
+            at(acted) { controller.toggle(relativeTo: button) }
+        }
+        func outside(inMenuBar: Bool = false) {
+            let real = now
+            at(now + 0.005) { controller.pressedOutside(real, inMenuBar: inMenuBar) }
+        }
+        func opened(_ what: String) { check(controller.isShown, what) }
+        func reopen() { run(for: 5); if !controller.isShown { click() }; run(for: 5); opened("a click opens the closed panel") }
+
+        for busy in [0, 0.05, 0.5, 0.9, 2.0] {
+            for first in [First.focus, .press, .action] {
+                for held in [0.003, 0.08, 0.6, 3] {
+                    let what = "(the App \(busy) s behind, \(first) first, held \(held) s)"
+                    reopen()
+                    click(busy: busy, held: held, first: first)
+                    run(for: busy + held + 4)
+                    check(!controller.isShown, "a click on the icon closes the panel for good \(what)")
+                    click(busy: busy, held: held, first: first)
+                    run(for: busy + held + 4)
+                    opened("the next one opens it, and it stays open \(what)")
+                }
+            }
+        }
+        for gap in [0.1, 0.15, 0.272] {
+            for first in [First.press, .action] {
+                reopen(); outside(); run(for: gap)
+                check(!controller.isShown, "a click outside closes the panel")
+                click(first: first); run(for: 0.08)
+                opened("a click on the icon \(gap) s after one outside opens the panel at once")
+                reopen(); outside(inMenuBar: true); run(for: gap)
+                click(first: first); run(for: 1)
+                opened("and after one elsewhere in the menu bar, or a right click on the icon")
+                reopen(); controller.focusLost(at: now); run(for: gap)
+                click(first: first); run(for: 1)
+                opened("and after a dialog took the focus while the pointer rested on the icon")
+                reopen(); click(); run(for: gap)
+                click(first: first); run(for: 1)
+                opened("and after the click on the icon that closed it")
+            }
+        }
+        // Behind by a second: a click outside, then one on the icon, read together.
+        reopen()
+        let away = now
+        at(now + 1) { controller.pressedOutside(away, inMenuBar: false) }
+        now += 0.15
+        click(busy: 0.85); run(for: 3)
+        opened("a click on the icon queued behind one outside opens the panel")
+        // VoiceOver or the keyboard: an action without a press.
+        for wait in [0.5, 2.0, 10] {
+            reopen(); outside(inMenuBar: true); run(for: wait)
+            controller.toggle(relativeTo: button)
+            opened("opening it without the mouse works \(wait) s after a click outside")
+            controller.toggle(relativeTo: button)
+            check(!controller.isShown, "and so does closing it")
+            controller.toggle(relativeTo: button)
+            opened("and opening it again right away")
+        }
+        // Pressed on the icon, released elsewhere: that click never acts.
+        reopen()
+        let dragged = now
+        at(now + 0.01) { controller.pressedOutside(dragged, inMenuBar: true) }
+        run(for: 1)
+        click(); run(for: 1)
+        opened("a press dragged off the icon does not cost the next click")
+        // The bubble under the icon asks for the panel.
+        reopen(); outside(inMenuBar: true); run(for: 0.1)
+        controller.toggle(relativeTo: button, byIcon: false)
+        opened("a click on the bubble opens the panel at once")
+        // Before macOS 27 the icon gets the press itself, and nothing is heard outside.
+        for gap in [0.1, 0.272] {
+            reopen(); outside(); run(for: gap)
+            controller.pressedIcon(now, copy: false); run(for: 0.01)
+            controller.toggle(relativeTo: button)
+            opened("macOS 15 and 26: a click on the icon \(gap) s after one outside opens the panel")
+            let real = now
+            now += 0.02
+            controller.focusLost(at: now)
+            controller.pressedIcon(real, copy: false); now += 2
+            controller.toggle(relativeTo: button)
+            check(!controller.isShown, "macOS 15 and 26: the click that took the focus does not open it again")
+        }
+
+        print("PASS the panel opens on the first click after one outside, and one click never closes and reopens it, however late the App is (§164, §180)")
     }
 
     /// EGR-16: a second line in the state above pushed the rows 14 pt down

@@ -307,9 +307,21 @@ def case_own_tun_22(guest, output):
     def words(rows):
         return "".join(_normalize(row["text"]) for row in rows)
 
-    def close_by_icon():
+    def click_icon(behind):
+        """`behind`: the App reads the click that many seconds late, as when it is busy."""
+        place = menu_button(guest)
+        if behind:
+            guest.call("/usr/bin/pkill", "-STOP", "-x", "AlwaysConnect", timeout=8)
+        try:
+            ui.point(*place)
+            time.sleep(behind)
+        finally:
+            if behind:
+                guest.call("/usr/bin/pkill", "-CONT", "-x", "AlwaysConnect", timeout=8)
+
+    def close_by_icon(behind=0):
         """As a user does: the same icon that opened the panel."""
-        ui.point(*menu_button(guest))
+        click_icon(behind)
         host.await_condition(6, "A click on the icon did not close the panel", lambda: ui.window("menu-panel") is None)
         time.sleep(1.5)
         _require(ui.window("menu-panel") is None, "The panel opened again after the icon had closed it")
@@ -339,6 +351,15 @@ def case_own_tun_22(guest, output):
         ui.panel()
         close_by_icon()
         _require(asked not in words(ui.rows()), "A bubble closed with × came back")
+
+        # The App gets to each click a second late (DESIGN §180).
+        for turn in range(2):
+            click_icon(1)
+            host.await_condition(6, "A click on the icon did not open the panel of a busy App",
+                                 lambda: ui.window("menu-panel") is not None)
+            time.sleep(1.5)
+            _require(ui.window("menu-panel") is not None, "The panel of a busy App closed again by itself")
+            close_by_icon(1)
         (output / "card-checked").touch()
 
     return _run(guest, output, "OWN-TUN-22", during=screen.evidence()(watch))
