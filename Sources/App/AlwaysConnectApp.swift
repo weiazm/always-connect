@@ -263,8 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Date().timeIntervalSince(launchedAt) < Self.reopenGraceSeconds {
             return false
         }
-        NSApp.activate(ignoringOtherApps: true)
-        SettingsWindow.shared.show()
+        SettingsLink.shared.reopen()
         return false
     }
 

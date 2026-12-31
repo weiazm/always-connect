@@ -232,6 +232,8 @@ struct ConnectionsUITest {
         checkTextTrim()
         checkActionDispatch()
         checkPanelWords(HelperClient.shared)
+        checkPanelReopen(HelperClient.shared)
+        checkSettingsFocus()
         checkPanelLayout()
         NetworkCardTest.run()
         UpdatePreviewRender.runChecks()
@@ -1081,6 +1083,121 @@ struct ConnectionsUITest {
             savePanel("hovered-locked.png", PanelPreview(speed: baseTotals, quality: longestVerdict), height: okSize.height)
         }
         print("PASS toolbar hover keeps panel height locked across card/update/error growth and restores on exit")
+    }
+
+    /// The panel closed by a click outside must open on the very next click on
+    /// the icon; the click on the icon that closes it must not open it (§164).
+    @MainActor private static func checkPanelReopen(_ client: HelperClient) {
+        /// Everything but the window: opening one would flash on this Mac's screen and check for updates.
+        final class NoWindow: PanelController {
+            var shown = false
+            override var isShown: Bool { shown }
+            override func open(relativeTo button: NSStatusBarButton) { shown = true }
+            override func closePanel() { shown = false }
+        }
+        let button = NSStatusBarButton(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
+        var now: TimeInterval = 100
+        var pressed: TimeInterval = 0
+        let controller = NoWindow(manager: client)
+        controller.uptime = { now }
+        controller.lastPress = { pressed }
+        /// A press seen by the outside monitor, stamped a little earlier than the system's own record.
+        func pressOutside() {
+            pressed = now
+            controller.closeFromOutside(press: now - 0.004)
+            check(!controller.isShown, "a click outside closes the panel")
+        }
+        /// The icon's action, on release.
+        func clickIcon(held: TimeInterval = 0.08) {
+            pressed = now
+            now += held
+            controller.toggle(relativeTo: button)
+        }
+        clickIcon()
+        check(controller.isShown, "the first click opens the panel")
+        for gap in [0.1, 0.15, 0.272] {
+            now += 5
+            pressOutside()
+            now += gap
+            clickIcon(held: 0.01)
+            check(controller.isShown, "a click on the icon \(gap) s after one outside opens the panel")
+        }
+        for held in [0.01, 0.08, 0.6] {
+            now += 5
+            pressOutside()  // the same press on the icon: the monitor hears it first
+            now += held
+            controller.toggle(relativeTo: button)
+            check(!controller.isShown, "the click on the icon that closed the panel (held \(held) s) does not open it again")
+            now += 0.15
+            clickIcon(held: 0.01)
+            check(controller.isShown, "the next click on the icon opens it")
+        }
+        // A right click on the icon, then a left one.
+        now += 5
+        controller.closeFromOutside(press: -.infinity)
+        now += 0.1
+        clickIcon(held: 0.01)
+        check(controller.isShown, "a left click right after a right click opens the panel")
+        // A system dialog takes the focus with no click; the pointer still rests on the icon.
+        now += 0.1
+        controller.closeFromOutside(press: controller.lastPress())
+        now += 0.1
+        clickIcon(held: 0.01)
+        check(controller.isShown, "the first click after a dialog took the focus opens the panel")
+        // No mouse at all (VoiceOver, keyboard) some time after a click outside.
+        now += 5
+        pressOutside()
+        now += 2
+        controller.toggle(relativeTo: button)
+        check(controller.isShown, "opening it without the mouse works after a click outside")
+        controller.toggle(relativeTo: button)
+        check(!controller.isShown, "the icon closes an open panel")
+
+        // The real clock behind the seam: same base as an event's timestamp.
+        let real = PanelController(manager: client)
+        check(real.lastPress() <= real.uptime() + 0.01, "the last press is never in the future")
+        print("PASS the panel opens on the first click after one outside, and one click never closes and reopens it (§164)")
+    }
+
+    /// Brought forward again, Settings keeps an open sheet in focus (§165).
+    @MainActor private static func checkSettingsFocus() {
+        final class Spy: NSWindow {
+            var opened: NSWindow?
+            var calls: [String] = []
+            override var attachedSheet: NSWindow? { opened }
+            override func makeKeyAndOrderFront(_ sender: Any?) { calls.append("key") }
+            override func orderFrontRegardless() { calls.append("front") }
+        }
+        func window() -> Spy {
+            let made = Spy(contentRect: NSRect(x: 0, y: 0, width: 80, height: 60), styleMask: [.titled], backing: .buffered, defer: true)
+            made.isReleasedWhenClosed = false
+            return made
+        }
+        let settings = window(), sheet = window(), nested = window()
+        SettingsWindow.bringForward(settings)
+        check(settings.calls == ["key", "front"], "with no sheet the window itself comes forward with the focus")
+        settings.calls = []
+        settings.opened = sheet
+        SettingsWindow.bringForward(settings)
+        check(settings.calls == ["front"], "under a sheet the window comes forward without taking the focus: \(settings.calls)")
+        check(sheet.calls.last == "key", "the sheet has the focus")
+        settings.calls = []; sheet.calls = []
+        sheet.opened = nested
+        SettingsWindow.bringForward(settings)
+        check(!settings.calls.contains("key") && !sheet.calls.contains("key") && nested.calls.last == "key",
+              "the innermost sheet has the focus")
+
+        let link = SettingsLink.shared
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        open.arguments = ["30"]
+        try! open.run()
+        defer { link.process = nil; open.terminate() }
+        link.process = open
+        var activated = 0
+        link.reopen { activated += 1 }
+        check(activated == 0, "with Settings open, opening the App again leaves the focus to the settings process")
+        print("PASS opening the App again keeps the focus on the sheet in Settings (§165)")
     }
 
     /// One source for the panel and Settings, and no sentence twice (§94.4).

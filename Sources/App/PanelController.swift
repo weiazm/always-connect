@@ -94,7 +94,7 @@ final class PanelHostingView<Content: View>: NSHostingView<Content> {
     }
 }
 
-final class PanelController: NSObject, NSWindowDelegate {
+class PanelController: NSObject, NSWindowDelegate {
     /// Height from the bottom edge of the panel covering the toolbar buttons
     /// and bottom padding (16 pt padding + ~28 pt button row + 12 pt spacing).
     static let toolbarBandHeight: CGFloat = 56
@@ -106,10 +106,17 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var placed = false
     private var deferredResize = false
     private var confirmationActive = false
-    /// When a click elsewhere last closed the panel. A click on the icon counts
-    /// as elsewhere and closes it first; the icon's own action follows within
-    /// a moment and opened it again (§132).
-    private var clickedAwayAt = -TimeInterval.infinity
+    /// The mouse press that last closed the panel from outside (its time since
+    /// boot). A click on the icon counts as outside and closes it first; the
+    /// icon's own action follows when that same press is released, and opened
+    /// it again (§132). Any later press is a click of its own (§164).
+    private var closingPress = -TimeInterval.infinity
+    /// Test seams: the clock, and when the left button last went down anywhere.
+    var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    var lastPress: () -> TimeInterval = {
+        ProcessInfo.processInfo.systemUptime
+            - CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+    }
     private let manager: HelperClient
 
     init(manager: HelperClient) {
@@ -118,14 +125,28 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     var isShown: Bool { panel?.isVisible ?? false }
 
+    /// Whether the icon's action belongs to the click that just closed the
+    /// panel: no newer press since (one press is stamped a few ms apart by the
+    /// event and by the system). The bound lets an action that came without
+    /// the mouse (VoiceOver, keyboard) through; it also covers a slow press.
+    static func isRestOfClosingClick(closingPress: TimeInterval, lastPress: TimeInterval, now: TimeInterval) -> Bool {
+        lastPress - closingPress < 0.05 && now - closingPress < 1.5
+    }
+
     func toggle(relativeTo button: NSStatusBarButton) {
         if isShown {
-            panel?.close()
+            closePanel()
             return
         }
-        let clickedAway = ProcessInfo.processInfo.systemUptime - clickedAwayAt
-        clickedAwayAt = -.infinity
-        if clickedAway < 0.3 { return }
+        let press = closingPress
+        closingPress = -.infinity
+        if Self.isRestOfClosingClick(closingPress: press, lastPress: lastPress(), now: uptime()) { return }
+        open(relativeTo: button)
+    }
+
+    func closePanel() { panel?.close() }
+
+    func open(relativeTo button: NSStatusBarButton) {
         ApprovalPrompt.shared.panelOpened()
         // Fresh profile on every open: Settings may have changed it
         // since launch, and the panel must not show stale values.
@@ -189,15 +210,16 @@ final class PanelController: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         // A click anywhere else closes it, as a popover's would.
-        outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.closeForClickElsewhere()
+        outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            // A right click sends the icon no action: nothing to wait for.
+            self?.closeFromOutside(press: event.type == .leftMouseDown ? event.timestamp : -.infinity)
         }
     }
 
-    private func closeForClickElsewhere() {
+    func closeFromOutside(press: TimeInterval) {
         guard isShown else { return }
-        clickedAwayAt = ProcessInfo.processInfo.systemUptime
-        panel?.close()
+        closingPress = press
+        closePanel()
     }
 
     private func setConfirmationActive(_ active: Bool) {
@@ -276,11 +298,14 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         // A menu or sheet of the panel itself takes key briefly; anything
-        // else (another app, the desktop) closes it.
+        // else (another app, the desktop) closes it. Maybe no click did it (a
+        // system dialog came up): then this is an old press, and the next
+        // click on the icon is newer.
+        let press = lastPress()
         DispatchQueue.main.async { [weak self] in
             guard let self, let panel = self.panel, panel.isVisible, !panel.isKeyWindow else { return }
             if NSApp.keyWindow == nil || NSApp.keyWindow?.parent === panel { return }
-            self.closeForClickElsewhere()
+            self.closeFromOutside(press: press)
         }
     }
 

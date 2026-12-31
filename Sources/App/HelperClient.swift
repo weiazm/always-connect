@@ -300,7 +300,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         case .disconnected:
             if localNetworkRecoveryUnconfirmed { return detail }
             if isDisconnecting { return "正在断开…" }
-            if authRefused && !networkHeld { return "上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复" }
+            if authRefused && !networkHeld { return Self.authRefusedText }
             if onDemandPaused && !networkHeld { return "已断开 · 按需连接（规则：\(onDemandRuleName ?? "未命名")）" }
             if networkHeld {
                 return pfConfirmed ? "未连接，网络仍处暂停（断开即恢复直连）" : "未连接，正在确认断线保护（点断开恢复直连）"
@@ -336,6 +336,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// automatic and on-demand connects stay paused until credentials change
     /// or the user connects manually (DESIGN §136.3).
     @Published var authRefused = false
+    /// One sentence for the panel, Settings, the icon and `status` (§166).
+    static var authRefusedText: String { "上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复" }
+    var authRefusedNotice: String? { authRefused && state == .disconnected ? Self.authRefusedText : nil }
     let networkFacts = NetworkFacts()
     let onDemand = OnDemandController()
     var onDemandProbe: OnDemandNetworkProbe?

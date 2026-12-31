@@ -24,7 +24,8 @@ final class SettingsLink {
     static let shared = SettingsLink()
 
     private var transport: SettingsTransport?
-    private var process: Process?
+    /// Set outside this file only by the tests.
+    var process: Process?
     private var healthSubscription: AnyCancellable?
     private var cancellables = Set<AnyCancellable>()
     private var pendingReplies: [String: (String?) -> Void] = [:]
@@ -45,6 +46,10 @@ final class SettingsLink {
     /// running one forward.
     func show(tab: String?, egressRule: UInt32? = nil) {
         if let process, process.isRunning {
+            // It activates itself; the App in front lets it.
+            if let settings = NSRunningApplication(processIdentifier: process.processIdentifier) {
+                NSApp.yieldActivation(to: settings)
+            }
             transport?.send(["type": "show", "tab": tab ?? "", "egressRule": egressRule.map(String.init) ?? ""])
             return
         }
@@ -90,6 +95,14 @@ final class SettingsLink {
             NSLog("AlwaysConnect: settings process failed to start")
             if !HelperInstaller.isAppBundlePresent { Self.showAppMovedAlert() }
         }
+    }
+
+    /// The App was opened again (Finder, Spotlight). Open Settings come
+    /// forward by themselves: the App taking the focus first, with no window
+    /// of its own, pulled it off a sheet there (§165).
+    func reopen(activate: () -> Void = { NSApp.activate(ignoringOtherApps: true) }) {
+        if process?.isRunning != true { activate() }
+        show(tab: nil)
     }
 
     private static func showAppMovedAlert() {

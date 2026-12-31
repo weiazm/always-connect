@@ -169,7 +169,7 @@ pub struct Network {
     pub local_ip: Option<String>,
 }
 
-fn upstreams(interface: Option<&str>, dns: Vec<String>) -> Upstreams {
+pub(crate) fn upstreams(interface: Option<&str>, dns: Vec<String>) -> Upstreams {
     // The "tunnel" path of the forwarder is simply the local network here:
     // every name that is not proxied is asked there, bound to its interface.
     let iface = interface.map(str::to_owned);

@@ -228,6 +228,9 @@ fn one_sites_failure_is_a_quiet_line_not_the_networks_state() {
     let v = evaluate(&w, &req, true);
     assert_eq!((v.level, v.root, v.headline.as_str()), ("ok", None, "网络良好"));
     assert_eq!(v.note.as_deref(), Some("刚才 example.com 查询失败：自定义 DNS 未返回有效应答；一直这样可以到 设置 → 分流代理 给这个代理换个 DNS"));
+    // Not the proxy's DNS: changing it there would not help (§167).
+    req.dns = Some("最近一分钟，example.com 查询失败：本地 DNS 未返回有效应答".into());
+    assert_eq!(evaluate(&w, &req, true).note.as_deref(), Some("刚才 example.com 查询失败：本地 DNS 未返回有效应答"));
     req.dns = Some("最近一分钟，经代理打开 site.example 失败：代理拒绝了用户名或密码".into());
     assert_eq!(evaluate(&w, &req, true).note.as_deref(),
                Some("刚才经代理打开 site.example 失败：代理拒绝了用户名或密码；到 设置 → 分流代理 检查这个代理的用户名和密码"));
