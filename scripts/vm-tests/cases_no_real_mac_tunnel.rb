@@ -108,6 +108,7 @@ def case_egr_32(scratch)
   connected_case(scratch, 'EGR-32') do |session|
     FileUtils.touch(File.join(session.directory, 'serve-doh'))
     hold = File.join(session.directory, 'hold-approval')
+    reject_session = File.join(session.directory, 'reject-session')
     rule = vm_egress_fixture_rule('VM EGR-32 rule', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS, enabled: false)
     vm_egress_set_rules(rule)
     begin
@@ -119,16 +120,17 @@ def case_egr_32(scratch)
           st.dig('drop_protection', 'on') == true && st.dig('egress', 'on') == false
       end
 
-      # Phase 1 (100% deterministic): hold phone approval so the handover engine stays in
-      # is_awaiting_login while drop protection is turned off, then trigger one child drop
-      # so spawn_next() must not see a superseded holder.
+      # Phase 1 (100% deterministic): reject the cached cookie once and hold phone approval
+      # so the handover engine pauses in awaiting_approval (is_awaiting_login) while drop
+      # protection is turned off, then trigger one child drop so spawn_next() must not wedge.
       before_approvals = own_tun_events(session.directory, 'approval-pending').size
-      FileUtils.touch(hold)
+      FileUtils.touch([reject_session, hold])
       cli('egress', 'set', 'on')
-      wait_until(15, 'EGR-32: handover engine did not pause in awaiting_approval') do
+      wait_until(20, 'EGR-32: handover engine did not pause in awaiting_approval') do
         own_tun_events(session.directory, 'approval-pending').size > before_approvals &&
           cli_json('status').dig('connection', 'state') == 'awaiting_approval'
       end
+      FileUtils.rm_f(reject_session)
       cli('drop-protection', 'off')
       wait_until(8, 'EGR-32: drop protection did not turn off while awaiting approval') do
         st = cli_json('status')
@@ -152,6 +154,7 @@ def case_egr_32(scratch)
       own_tun_dns(session.directory, session.options)
       { reconnect_after_drop_seconds: reconnect_s, state: connected_state }
     ensure
+      FileUtils.rm_f(reject_session) rescue nil
       FileUtils.rm_f(hold) rescue nil
       cli('egress', 'set', 'off') rescue nil
       vm_egress_set_rules rescue nil
