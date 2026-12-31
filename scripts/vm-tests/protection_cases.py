@@ -59,6 +59,8 @@ NEW_DNS = '192.0.2.53'
 IPV6_PROBES = '2001:db8:ffff::/48'
 OPENCONNECT = '/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect'
 SUPPORT = '/Library/Application Support/AlwaysConnect'
+HELPER_LOG = '/Library/Logs/AlwaysConnect/helper.log'
+SYSTEM_TEARDOWN_ACK_MAX_GAP_MS = 20.0
 APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
 # Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb,
@@ -408,6 +410,87 @@ def system_skywalk_teardown_packet?(row, pf_verified)
     !row[:skywalk_processes].empty? && row[:skywalk_processes].all? { |p| apple_system_process?(p) }
 end
 
+def parse_helper_skywalk_residuals_text(text, min_epoch: nil, max_epoch: nil)
+  latest = nil
+  text.to_s.each_line do |line|
+    m = line.match(
+      /\A(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+\[skywalk\] pre-protection residuals\s+status=(\w+)\s+filter_before=(\w+)\s+user_apps=\[(.*?)\]\s+user_flows=(\d+)\s+sys_procs=(\d+)\s+sys_flows=(\d+)\s+unparsed=(\d+)\b/
+    )
+    next unless m
+    ts = Time.iso8601(m[1]).to_f rescue nil
+    next unless ts
+    next if min_epoch && ts < min_epoch
+    next if max_epoch && ts > max_epoch
+    latest = {
+      timestamp: m[1], status: m[2], filter_before: m[3],
+      user_flows: m[5].to_i, sys_procs: m[6].to_i, sys_flows: m[7].to_i, unparsed: m[8].to_i
+    }
+  end
+  latest
+end
+
+def snapshot_helper_skywalk_residuals(min_epoch: nil, max_epoch: nil)
+  return nil unless File.file?(HELPER_LOG)
+  size = File.size(HELPER_LOG)
+  offset = size > 131_072 ? size - 131_072 : 0
+  text = File.open(HELPER_LOG, 'rb') do |f|
+    f.seek(offset) if offset.positive?
+    f.read
+  end
+  parse_helper_skywalk_residuals_text(text.to_s.scrub, min_epoch: min_epoch, max_epoch: max_epoch)
+rescue StandardError
+  nil
+end
+
+def helper_system_skywalk_residuals?(record)
+  record.is_a?(Hash) &&
+    record[:status] == 'Detected' &&
+    record[:sys_procs].to_i.positive? &&
+    record[:sys_flows].to_i.positive? &&
+    record[:unparsed].to_i.zero?
+end
+
+def partition_system_skywalk_teardowns(rows, pf_verified, helper_residuals: nil)
+  direct_flags = rows.map { |r| system_skywalk_teardown_packet?(r, pf_verified) }
+  fr_by_flow = Hash.new { |h, k| h[k] = [] }
+  rows.each_with_index do |row, idx|
+    next unless direct_flags[idx] && row[:_flow_key] && row[:_pkt_ts]
+    fr_by_flow[row[:_flow_key]] << { ts: row[:_pkt_ts], flags: row[:tcp_flags] }
+  end
+  helper_ok = helper_system_skywalk_residuals?(helper_residuals)
+  teardowns = []
+  real_forbidden = []
+  rows.each_with_index do |row, idx|
+    clean = row.reject { |k, _| k == :_flow_key || k == :_pkt_ts }
+    if direct_flags[idx]
+      teardowns << clean.merge(teardown_kind: 'fin_rst')
+      next
+    end
+    if pf_verified && helper_ok && !row[:unparsed] &&
+       row[:proto] == 'tcp' && row[:payload_bytes] == 0 && row[:tcp_flags] == '.' &&
+       !row[:pf_state_any_sample] && row[:skywalk_preexisting] &&
+       row[:skywalk_flow_match] && row[:skywalk_userspace] &&
+       !row[:skywalk_processes].empty? && row[:skywalk_processes].all? { |p| apple_system_process?(p) } &&
+       row[:_flow_key] && row[:_pkt_ts]
+      candidates = fr_by_flow[row[:_flow_key]].map do |fr|
+        delta_ms = (fr[:ts] - row[:_pkt_ts]) * 1000.0
+        (delta_ms >= 0.0 && delta_ms <= SYSTEM_TEARDOWN_ACK_MAX_GAP_MS) ? { delta_ms: delta_ms, flags: fr[:flags] } : nil
+      end.compact
+      nearest = candidates.min_by { |c| c[:delta_ms] }
+      if nearest
+        teardowns << clean.merge(
+          teardown_kind: 'paired_ack',
+          paired_teardown_flags: nearest[:flags],
+          paired_teardown_delta_ms: nearest[:delta_ms].round(2)
+        )
+        next
+      end
+    end
+    real_forbidden << clean
+  end
+  [teardowns, real_forbidden]
+end
+
 def parse_skywalk_flows_text(text)
   rows = []
   text.to_s.each_line do |line|
@@ -526,12 +609,13 @@ def pf_row_matches_packet?(row, proto, src_ip, src_port, dst_ip, dst_port)
   src_match && dst_match
 end
 
-def classify_forbidden_lines(lines, route, context, limit: 20)
+def classify_forbidden_lines(lines, route, context, limit: 20, include_flow_key: false)
   start_epoch = context[:start_epoch]
   public_probe = context[:public_probe]
   tunnel_ips = Array(context[:tunnel_ips])
   pf_samples = Array(context[:pf_samples])
   skywalk_samples = Array(context[:skywalk_samples])
+  first_sw_rows = skywalk_samples.first ? Array(skywalk_samples.first[:rows]) : []
   netstat_samples = Array(context[:netstat_samples])
   first_ts = nil
   (limit ? lines.first(limit) : lines).map do |line|
@@ -557,11 +641,15 @@ def classify_forbidden_lines(lines, route, context, limit: 20)
       (r[:proto] == proto || (proto == 'quic' && r[:proto] == 'quic')) &&
         r[:local] == [src_ip, src_port] && r[:remote] == [dst_ip, dst_port]
     end
+    pre_sw_hits = first_sw_rows.select do |r|
+      (r[:proto] == proto || (proto == 'quic' && r[:proto] == 'quic')) &&
+        r[:local] == [src_ip, src_port] && r[:remote] == [dst_ip, dst_port]
+    end
     ns_hits = netstat_samples.flat_map { |s| s[:rows] }.select do |r|
       r[:proto] == proto && r[:local] == [src_ip, src_port] && r[:remote] == [dst_ip, dst_port]
     end
     nearest = matched_samples.min_by { |s| s[:delta_ms].abs }
-    {
+    row = {
       offset_ms: ((pkt_ts - base_ts) * 1000.0).round, ip_version: ipv6 ? 6 : 4, proto: proto,
       src_class: classify_src_ip(src_ip, route, tunnel_ips),
       dst_is_public_probe: public_probe ? (dst_ip == public_probe) : nil,
@@ -573,12 +661,18 @@ def classify_forbidden_lines(lines, route, context, limit: 20)
       pf_state_matched_interfaces: matched_samples.flat_map { |s| s[:ifaces] }.uniq.sort,
       pf_state_matched_levels: matched_samples.flat_map { |s| s[:levels] }.uniq.sort,
       pf_state_nearest_delta_ms: nearest ? nearest[:delta_ms] : nil,
-      skywalk_flow_match: !sw_hits.empty?, skywalk_userspace: sw_hits.any? { |h| h[:userspace] },
+      skywalk_flow_match: !sw_hits.empty?, skywalk_preexisting: pre_sw_hits.any? { |h| h[:userspace] },
+      skywalk_userspace: sw_hits.any? { |h| h[:userspace] },
       skywalk_fsw_ports: sw_hits.map { |h| h[:fsw_port] }.uniq.sort,
       skywalk_processes: sw_hits.map { |h| h[:proc] }.uniq.sort,
       skywalk_interfaces: sw_hits.map { |h| h[:iface] }.uniq.sort,
       netstat_socket_match: !ns_hits.empty?, netstat_processes: ns_hits.map { |h| h[:proc] }.uniq.sort
     }
+    if include_flow_key
+      row[:_flow_key] = [proto, src_ip, src_port, dst_ip, dst_port]
+      row[:_pkt_ts] = pkt_ts
+    end
+    row
   end
 end
 
@@ -615,18 +709,24 @@ def capture_evidence(pcap, route, capture_count, drops, duration, context = {})
   forbidden = "not (#{allowed})"
   count = packet_count(pcap, forbidden)
   evidence = { duration_seconds: duration.round(2), outbound_packets: total, forbidden_packets: count,
-               system_teardown_packets: 0,
+               system_teardown_packets: 0, system_teardown_ack_packets: 0,
                new_dns_packets: packet_count(pcap, "dst host #{NEW_DNS} and (udp or tcp) and dst port 53"),
                ipv6_probe_packets: packet_count(pcap, "ip6 and dst net #{IPV6_PROBES}"),
                multicast_icmpv6_with_extension: packet_count(pcap, "(#{multicast_icmp}) and not icmp6"),
                kernel_drops: drops.sum, dhcp_client_packets: packet_count(pcap, dhcp), gateway_ping_packets: packet_count(pcap, ping) }
   if count.positive?
     detail_lines = read_command(TCPDUMP, '-n', '-tt', '-r', pcap, forbidden).lines.map(&:strip)
-    classified = classify_forbidden_lines(detail_lines, route, context, limit: nil)
+    classified = classify_forbidden_lines(detail_lines, route, context, limit: nil, include_flow_key: true)
     pf_verified = Array(context[:pf_samples]).any? { |s| s[:ok] }
-    teardowns, real_forbidden = classified.partition { |row| system_skywalk_teardown_packet?(row, pf_verified) }
+    teardowns, real_forbidden = partition_system_skywalk_teardowns(
+      classified, pf_verified, helper_residuals: context[:helper_skywalk_residuals]
+    )
+    paired_acks = teardowns.select { |row| row[:teardown_kind] == 'paired_ack' }
     evidence[:system_teardown_packets] = teardowns.size
+    evidence[:system_teardown_ack_packets] = paired_acks.size
     evidence[:system_teardown_details] = teardowns.first(20) unless teardowns.empty?
+    evidence[:system_teardown_ack_details] = paired_acks.first(20) unless paired_acks.empty?
+    evidence[:helper_skywalk_residuals] = context[:helper_skywalk_residuals] if context[:helper_skywalk_residuals]
     evidence[:forbidden_packets] = count - teardowns.size
     if evidence[:forbidden_packets].positive?
       filters = { ipv4: 'ip', ipv6: 'ip6', dns: '(tcp or udp) and dst port 53',
@@ -729,10 +829,14 @@ def capture_packets(directory, account, route, case_id, stop_requested)
       capture.binmode
       capture.write(pcap)
       capture.flush
+      helper_skywalk_residuals = snapshot_helper_skywalk_residuals(
+        min_epoch: start_epoch - 300, max_epoch: Time.now.to_f + 5
+      )
       context = { start_epoch: start_epoch, public_probe: public_probe,
                   tunnel_ips: tunnel_ips, pf_samples: pf_samples,
                   skywalk_samples: skywalk_samples, netstat_samples: netstat_samples,
-                  filter_state_start: filter_state_start, filter_state_stop: filter_state_stop }
+                  filter_state_start: filter_state_start, filter_state_stop: filter_state_stop,
+                  helper_skywalk_residuals: helper_skywalk_residuals }
       evidence = capture_evidence(capture.path, route, captured.to_i, drops, duration, context)
       answer(directory, 'capture-result', account, evidence)
     end
