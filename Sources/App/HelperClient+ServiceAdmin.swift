@@ -211,14 +211,12 @@ extension HelperClient {
         sessions.invalidate(.forcedRestore)
         dropTracker.noteUserStop()
         resettingNetwork = true
-        onDemand.cancelResume()
         onDemandDisconnect.suspend()
     }
 
     /// Panel: the forced restore was cancelled or failed.
     func forcedRestoreAbandoned() {
-        resettingNetwork = false
-        onDemandDisconnect.recover()
+        networkResetCancelled()
     }
 
     /// Panel: the forced restore went through (or the service is back).
@@ -226,11 +224,12 @@ extension HelperClient {
     /// verified PF cleared) may `networkHeld` clear optimistically; otherwise
     /// wait for the restarted service's real state (§162).
     func forcedRestoreDone(confirmedCleared: Bool = false) {
+        onDemand.cancelResume()
         resetGatewayPreparation()
         gatewayTrustFailed = false
         rejectedLoginHeld = false
         preparingEngine = false
-        loginIntentActive = false
+        dropLoginIntent()
         loginProtectionNotice = nil
         helperUnresponsive = false
         resettingNetwork = false
@@ -259,28 +258,9 @@ extension HelperClient {
         onDemandDisconnect.recover()
         refreshStatus()
         refreshHeld()
-        let resume = NetworkReset.cancelResumeAction(
-            restartRecoveryPending: restartRecoveryPending,
-            helperAvailable: helperAvailable,
-            awaitingRestartRecovery: awaitingRestartRecovery,
-            isDisconnected: state == .disconnected,
-            isWaitingForNetwork: state == .reconnecting && detail == "等待网络恢复",
-            loginIntentActive: loginIntentActive,
-            preparingEngine: preparingEngine,
-            pendingProtectedStart: pendingProtectedStart != nil,
-            protectedLoginRetryPending: protectedLoginRetry.pending,
-            endingApp: endingApp,
-            gatewayTrustFailed: gatewayTrustFailed,
-            authRefused: authRefused || terminalReasonCode == 7,
-            onDemandPermits: onDemand.permitsConnection()
-        )
-        switch resume {
-        case .none: break
-        case .scheduleRestartRecovery(let wasActive):
-            scheduleRestartRecovery(wasActive: wasActive)
-        case .resumeLogin:
-            _ = startStoredConnection()
-        }
+        let switched = serverSwitchDeferred
+        serverSwitchDeferred = false
+        if !continueLogin(after: .resumed), switched { continueLogin(after: .serverSwitched) }
     }
 
     /// Ambiguous timeout recovery (§161): keep `resettingNetwork == true` while
@@ -329,7 +309,7 @@ extension HelperClient {
         gatewayTrustFailed = false
         rejectedLoginHeld = false
         preparingEngine = false
-        loginIntentActive = false
+        dropLoginIntent()
         loginProtectionNotice = nil
         helperUnresponsive = false
         awaitingRestartRecovery = false
@@ -360,6 +340,10 @@ extension HelperClient {
     func applyAuthoritativeNetworkHeld(_ held: Bool, for phase: State) {
         if phase == .disconnected {
             networkHeld = held
+            if stopUnconfirmed && !isDisconnecting {
+                // Switched off while the service was away: tell the new one too (§175).
+                if held { disconnect() } else { stopUnconfirmed = false }
+            }
             if !held && !pfConfirmed { pfConfirmed = true }
             if held { refreshPfConfirmed() }
             if held && loginGatewayReadiness != .idle { resetGatewayPreparation() }

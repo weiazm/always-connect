@@ -72,66 +72,15 @@ struct Round2AppFixesHarness {
             check(c3.proxy.egressCalls.count == 1, "R2-8E: explicit false reply does not send redundant rollback")
         }
 
-        // 3. Low-1 + R2-5B: switchServer during armed 2.5s preparation (pendingProtectedStart != nil)
-        // must call disconnect() to cancel Helper's pendingLogin deadline AND clear preparingEngine.
-        do {
+        // 3. §175.4: a failed save starts the proxies-only start again that it cancelled.
+        for (answer, running) in [(Bool?.none, true), (false, true), (false, false)] {
             let c = resetEnv()
-            c.state = .disconnected
-            c.loginIntentActive = true
-            c.preparingEngine = true
-            c.pendingProtectedStart = 42
-            c.switchServer(to: "vpn-b.example")
-            check(!c.preparingEngine, "R2-5B: switchServer clears preparingEngine")
-            check(c.pendingProtectedStart == nil && !c.loginIntentActive, "Low-1: switchServer clears pendingProtectedStart & loginIntentActive")
-            check(c.disconnectCalls.count == 1,
-                  "Low-1: switchServer cancels Helper's armed 2.5s login deadline via disconnect() (calls=\(c.disconnectCalls.count))")
-            // When disconnect succeeds, no stale "请先恢复直连" banner remains.
-            c.disconnectCalls.first?.1?(true)
-            check(c.loginProtectionNotice == nil, "Low-1: confirmed deadline cancel leaves no stale hold notice")
-
-            // When disconnect fails (Helper unreachable), fail-closed notice is shown.
-            let cFail = resetEnv()
-            cFail.state = .disconnected
-            cFail.loginIntentActive = true
-            cFail.pendingProtectedStart = 99
-            cFail.switchServer(to: "vpn-b.example")
-            cFail.disconnectCalls.first?.1?(false)
-            check(cFail.loginProtectionNotice?.contains("请先恢复直连") == true,
-                  "Low-1: unconfirmed deadline cancel surfaces restore-direct notice")
-
-            // When networkHeld == true AND pendingProtectedStart != nil (e.g. re-clicking connect
-            // while already blocked after a drop or 2FA failure), switchServer MUST stay fail-closed:
-            // never call disconnect(), and keep the restore-direct prompt.
-            let cHeld = resetEnv()
-            cHeld.state = .disconnected
-            cHeld.networkHeld = true
-            cHeld.loginIntentActive = true
-            cHeld.pendingProtectedStart = 77
-            cHeld.switchServer(to: "vpn-b.example")
-            check(cHeld.disconnectCalls.isEmpty,
-                  "Low-1 fail-closed: switchServer while networkHeld=true must NOT call disconnect() (calls=\(cHeld.disconnectCalls.count))")
-            check(cHeld.loginProtectionNotice == "服务器已切换，本次登录已取消。请先恢复直连。",
-                  "Low-1 fail-closed: switchServer while networkHeld=true keeps restore-direct notice (got: \(cHeld.loginProtectionNotice ?? "nil"))")
-
-            // When retryWasPending (already blocked in retry, no pendingProtectedStart), keep fail-closed hold.
-            let cRetry = resetEnv()
-            cRetry.state = .disconnected
-            cRetry.loginIntentActive = true
-            cRetry.protectedLoginRetryPending = true
-            cRetry.switchServer(to: "vpn-b.example")
-            check(cRetry.disconnectCalls.isEmpty, "Low-1: retry-pending hold stays fail-closed (no automatic disconnect)")
-            check(cRetry.loginProtectionNotice?.contains("请先恢复直连") == true,
-                  "Low-1: retry-pending switchServer prompts user to restore direct")
-
-            // §173: with protection off nothing is held; the wait moves to the new server.
-            let cDirect = resetEnv()
-            ProfileStore.settings.isDropProtectionOn = false
-            cDirect.state = .disconnected
-            cDirect.loginIntentActive = true
-            cDirect.protectedLoginRetryPending = true
-            cDirect.switchServer(to: "vpn-b.example")
-            check(cDirect.connectCalls == [false] && cDirect.disconnectCalls.isEmpty && cDirect.loginProtectionNotice == nil,
-                  "§173: switching the server of an unprotected waiting login keeps connecting (calls=\(cDirect.connectCalls))")
+            c.proxyOnlyStartup.running = running
+            if answer == nil { c.nextEgressRPCTimesOut = true }
+            c.testApplyEgress(EgressProtection(enabled: true, tag: "desired")) { _ in }
+            if let answer { c.proxy.egressCalls[0].1(answer) }
+            check(c.proxyOnlyStartup.cancelCount == 1 && c.pushDirectDomainsCount == (running ? 1 : 0),
+                  "§175.4: a cancelled proxies-only start (\(running)) runs again after a save that failed (\(String(describing: answer)))")
         }
 
         // 4. Low-5: saveEgress failure while Helper is outdated explicitly instructs updating Helper.
@@ -149,41 +98,6 @@ struct Round2AppFixesHarness {
             ActionDispatcher.saveEgress(EgressProtection(enabled: true), previous: nil) { reply = $0 }
             check(reply?.ok == false && reply?.message == "出口保护没有改成。",
                   "Low-5: matching Helper saveEgress failure keeps standard message (got: \(reply?.message ?? "nil"))")
-        }
-
-        // 5. R2-5A: restartSession cancels cleanly on disconnect & waits for getStatus + fetchNetworkHeld.
-        do {
-            let c = resetEnv()
-            ProfileStore.profile.server = "vpn-b.example"
-            c.state = .connected
-            c.networkHeld = true
-            c.testRestartSession(at: "vpn-b.example")
-            check(c.disconnectCalls.count == 1 && c.disconnectCalls[0].0 == false,
-                  "R2-5A: restartSession calls disconnect(cancelsRestart: false)")
-            // User manually disconnects before old engine stops -> must cancel restart.
-            c.disconnect(cancelsRestart: true)
-            c.disconnectCalls[0].1?(true)
-            check(c.connectCalls.isEmpty && c.engineStoppedCallbacks.isEmpty,
-                  "R2-5A: user disconnect cancels in-flight restartSession")
-
-            // Non-cancelled restartSession with networkHeld=true awaits engine stop + getStatus + fetchNetworkHeld.
-            let c2 = resetEnv()
-            ProfileStore.profile.server = "vpn-b.example"
-            c2.state = .connected
-            c2.networkHeld = true
-            c2.testRestartSession(at: "vpn-b.example")
-            c2.disconnectCalls[0].1?(true)
-            check(c2.engineStoppedCallbacks.count == 1 && c2.connectCalls.isEmpty,
-                  "R2-5A: waits for whenOwnEngineStopped before reconnecting")
-            c2.engineStoppedCallbacks[0]()
-            check(c2.proxy.statusReplies.count == 1 && c2.connectCalls.isEmpty,
-                  "R2-5A: refreshes getStatus before reconnecting")
-            c2.proxy.statusReplies[0]((0, ""))
-            check(c2.networkHoldReplies.count == 1 && c2.connectCalls.isEmpty,
-                  "R2-5A: refreshes fetchNetworkHeld before reconnecting")
-            c2.networkHoldReplies[0](false)
-            check(c2.state == .disconnected && !c2.networkHeld && c2.connectCalls == [true],
-                  "R2-5A: reconnects manually only after both state=.disconnected and networkHeld=false are confirmed")
         }
 
         // 6. R2-10C: syncProxyOnly skips pushing legacy-stripped rules to a live outdated Helper.

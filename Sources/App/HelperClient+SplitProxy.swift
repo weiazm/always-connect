@@ -479,6 +479,7 @@ extension HelperClient {
               config.permitsActivation(comparedTo: stored), allowed else { completion(false); return }
         // Cancel any in-flight proxy-only startup so its captured old egress config
         // cannot overwrite this update after `sendEgress` succeeds (R2-8C).
+        let startup = proxyOnlyStartup.running
         proxyOnlyStartup.cancel()
         egressSavePending = true
         sendEgressDetailed(config) { answer in
@@ -490,6 +491,7 @@ extension HelperClient {
                 if !stillAllowed {
                     let fallback = latest.egressProtection ?? EgressProtection()
                     self.sendEgress(fallback) { _ in }
+                    if startup && self.state == .disconnected { self.syncProxyOnly() }
                     completion(false)
                     return
                 }
@@ -504,6 +506,8 @@ extension HelperClient {
                 let current = ProfileStore.loadAppSettings().egressProtection ?? stored
                 self.sendEgress(current) { _ in }
             }
+            // The proxies-only start cancelled above has to run again (§175.4).
+            if !ok && startup && self.state == .disconnected { self.syncProxyOnly() }
             completion(ok)
         }
     }

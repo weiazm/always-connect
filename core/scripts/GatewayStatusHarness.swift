@@ -176,6 +176,21 @@ struct GatewayStatusHarness {
         check(c.certificateProtectionText.contains("断线保护已关闭"), "protection disabled")
         status(c, rejected: true)
 
+        // §175.4: no answer is not a no; the App asks again by itself, a bounded number of times.
+        for answersAt in [2, 99] {
+            let slow = HelperClient()
+            slow.observeRelayTrust(false, pin: pin, generation: 1)
+            slow.silent = true
+            slow.observeRelayTrust(true, pin: pin, generation: 1)
+            while !slow.later.isEmpty {
+                if slow.asked == answersAt { slow.silent = false }
+                slow.later.removeFirst()()
+                slow.service.recoveries.popLast()?.1(true)
+            }
+            check(slow.gatewayTrustFailed == (answersAt == 99) && slow.asked == min(answersAt, 6),
+                  "an unanswered recovery check is asked again (asked \(slow.asked) times)")
+        }
+
         // Logged in is not enough for the green lock (§134.5).
         let online = HelperClient()
         let button = NSButton()

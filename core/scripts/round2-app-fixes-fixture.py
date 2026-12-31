@@ -1,4 +1,4 @@
-"""Exercise Round-2 App fixes (R2-5A/5B, R2-8C/8D/8E, R2-10C, Low-1, Low-5) using production Swift methods."""
+"""Exercise Round-2 App fixes (R2-8C/8D/8E, R2-10C, Low-5) using production Swift methods."""
 from pathlib import Path
 import sys
 
@@ -23,8 +23,6 @@ def declaration(source: str, prefix: str, *, optional: bool = False) -> str:
 
 
 client_members = [
-    declaration(client_src, 'func switchServer(to target: String)'),
-    declaration(client_src, 'private func restartSession(at target: String)'),
     declaration(client_src, 'func pushDropProtection(completion: (() -> Void)? = nil)'),
     declaration(client_src, 'func resumeOwnSessionIfOrphaned(stateCode: Int)'),
     declaration(client_src, 'func updateHelperAtLaunch(thenConnect connect: Bool)'),
@@ -95,7 +93,8 @@ final class OnDemand {
 
 final class ProxyOnlyStartupStub {
     var cancelCount = 0
-    func cancel() { cancelCount += 1 }
+    var running = false
+    func cancel() { cancelCount += 1; running = false }
 }
 
 final class ProxyStub {
@@ -223,9 +222,6 @@ final class HelperClient {
     func testApplyEgress(_ desired: EgressProtection?, replacing previous: EgressProtection? = nil,
                          completion: @escaping (Bool) -> Void) {
         applyEgress(desired, replacing: previous, completion: completion)
-    }
-    func testRestartSession(at target: String) {
-        restartSession(at: target)
     }
 ''' + '\n'.join(m for m in client_members if m) + '''
 }

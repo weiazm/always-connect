@@ -451,6 +451,7 @@ enum ConfigShare {
             return
         }
 
+        if profile.server != oldProfile.server || profile.group != oldProfile.group { HelperClient.shared.loginSettingsSaved() }
         notify(dropChanged: dropChanged, approvalChanged: applied.general.contains { $0.key == "approval_card" })
 
         var parts: [String] = []
@@ -497,7 +498,9 @@ enum ConfigShare {
         let client = HelperClient.shared
         let needsRuleReply = client.state != .disconnected || client.proxyOnlyRunning
         ProfileStore.saveAppSettings(undo.settings)
+        let served = ProfileStore.loadProfile()
         ProfileStore.saveProfile(undo.profile)
+        if served.server != undo.profile.server || served.group != undo.profile.group { client.loginSettingsSaved() }
         ProxyPasswords.delete(for: undo.newProxies)
 
         // Keep the imported protection in force until the service has taken

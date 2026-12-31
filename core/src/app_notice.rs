@@ -15,7 +15,6 @@ const FIXED: &[&str] = &[
     "找不到设置里选的证书，请重新选择",
     "找不到设置里选的证书，保留当前连接",
     "服务器地址无效",
-    "服务器已切换，本次登录已取消。请先恢复直连。",
     "请更新后台服务。网络拦截尚未确认，已停止登录。",
     "后台服务版本过旧，无法恢复连接。网络仍处拦截，请先更新后台服务，或恢复直连。",
     "正在确认登录前的网络保护",
@@ -31,6 +30,8 @@ const FIXED: &[&str] = &[
     "后台服务没有及时接受出口保护设置",
     "未确认网络已恢复直连，请检查后台服务后重试。",
     "登录网关证书校验失败",
+    "还没有填写账号或密码，已停止登录",
+    "按需连接规则已暂停连接",
     "上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复",
     "无法验证跳转后的登录网关，请重试",
     // The certificate relay.
@@ -187,6 +188,8 @@ mod tests {
         texts.extend(all(block(include_str!("../../Sources/Shared/HelperXPC.swift"), "enum ProtectedLoginNotice"), r#" = "([^"]+)""#));
         texts.extend(all(include_str!("../../Sources/Helper/HelperDaemon.swift"),
                          r#"(?:blockOnly: true, notice: |reject\(|reply\(false, \[\], )"([^"]+)""#));
+        texts.extend(all(block(include_str!("on_demand/runtime/login_continuation.rs"), "    fn notice("),
+                         r#"=> "([^"]+)""#));
         texts.extend(all(block(RELAY, "enum RelayError"), r#"return "([^"]+)""#));
         texts.extend(all(RELAY, r#"RelayError\.listener\("([^"]+)"|\breason = "([^"]+)""#));
         for source in [include_str!("network_guard.rs"), include_str!("network_guard/login_deadline.rs"),

@@ -19,6 +19,8 @@ final class ProxyOnlyStartup {
         send(["kind": "begin"], open: open, rulesReply: rulesReply, result: result)
     }
 
+    /// Applying, or waiting to try again.
+    var running: Bool { ["Applying", "Waiting"].contains(machine.state["phase"] as? String) }
     func cancel() { machine.send(["kind": "cancel"]) }
 
     private func send(_ event: [String: Any], open: @escaping (@escaping (Service) -> Void) -> Void,

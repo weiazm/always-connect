@@ -92,7 +92,31 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             if !preparingEngine && oldValue { scheduleDeferredHelperUpdateCheck() }
         }
     }
+    /// The one record of "the user wants to be connected" (§175).
     var loginIntentActive = false
+    /// This login ended and said why; it is not repeated by itself.
+    var loginSettled = false
+    /// The session of the login under way, and how it was asked for.
+    var loginSession: UInt64 = 0
+    var loginAllowsLookup = false
+    var loginStart = ProtectedLoginStart.automatic
+    /// The service has not answered this login's first request yet.
+    var loginAnswerDue = false
+    /// The service may still time out a gateway lookup nobody finished.
+    var loginStartUnfinished = false
+    var loginLookupEnds = DispatchTime.now()
+    /// 正在重连 set by the App for a session that ended with its service.
+    var sessionLostWithService = false
+    /// The service showed this login under way: its end is this login's end.
+    var loginReachedEngine = false
+    /// The App itself ended the session on the way to another start.
+    var sessionStopExpected = false
+    /// Ending one session to start another (`restartSession`).
+    var sessionRestarting = false
+    /// Switched behind the restore dialog; done when it closes.
+    var serverSwitchDeferred = false
+    /// The service took this login's connect; its first state is still to come.
+    var engineAccepted = false
     var pendingProtectedStart: UInt64? {
         didSet { if pendingProtectedStart == nil && oldValue != nil { scheduleDeferredHelperUpdateCheck() } }
     }
@@ -379,6 +403,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         passwordCache.invalidate()
         onDemand.credentialsChanged()
         applyCredentialsToRunningSession(certificateChanged: certificateChanged)
+        continueLogin(after: .accountSaved)
     }
 
     /// The resolved server string (including any redirect landing) and profile
@@ -733,7 +758,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         if parsed == .awaitingApproval, state != .awaitingApproval { approvalSince = Date() }
         noteLoginReachedGateway(parsed, detail: detail)
         state = parsed
-        if parsed == .disconnected { stopUnconfirmed = false }  // Its answer may have come too late to count.
+        noteLoginProgress(from: old, wasDisconnecting: wasDisconnecting)
         if parsed != .disconnected && old == .disconnected { watchLogin("started") }
         // Cisco on or off: the proxies run by themselves or not (§69.20).
         // Also re-sync once the 0-5 s disconnecting phase finishes so proxy-only starts right away.
@@ -843,8 +868,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 self.detail = dated
                 self.lastError = dated
             }
+            let ended = loginSession
             fetchSessionInfo { [weak self] info in
-                guard let self, let (reason, retries) = info else { return }
+                // A login started since is not the one that ended (§175).
+                guard let self, let (reason, retries) = info, self.loginSession == ended else { return }
                 self.terminalReasonCode = reason
                 self.dropRetryCount = retries
                 if reason == 7 {
@@ -1045,6 +1072,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         holdReadVersion &+= 1
         rejectedLoginHeld = false
         clearLoginChallenge()
+        // The engine it started for this login is gone with it (§175).
+        if engineAccepted { engineAccepted = false; preparingEngine = false }
         // Nothing is left to log out through a detached relay (§134.4).
         retiringRelay?.stop()
         retiringRelay = nil

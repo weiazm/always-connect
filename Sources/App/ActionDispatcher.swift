@@ -83,7 +83,7 @@ enum ActionDispatcher {
                     finish(.failure("usage", "找不到唯一匹配的服务器。"))
                     return
                 }
-                guard !client.switchIsOn else {
+                guard !client.switchIsOn || client.loginStopped else {
                     finish(.failure("busy", "已有连接。请用 server switch 切换服务器。"))
                     return
                 }
@@ -130,6 +130,7 @@ enum ActionDispatcher {
                     finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。"))
                     return
                 }
+                client.loginSettingsSaved()
             }
             notifyPreferencesChanged()
             finish(.success(["accepted": true]))

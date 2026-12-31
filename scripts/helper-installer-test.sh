@@ -118,8 +118,10 @@ assert "case .stillRunning(" in recover_case and "watchUntilRootScriptExits" in 
 
 svc_admin = (app / "HelperClient+ServiceAdmin.swift").read_text()
 cancel_body = svc_admin.split("func networkResetCancelled()", 1)[1].split("func finishNetworkResetAfterRefresh", 1)[0]
-assert "NetworkReset.cancelResumeAction(" in cancel_body, "networkResetCancelled must resume blocked auto-reconnect"
-assert "authRefused: authRefused || terminalReasonCode == 7" in cancel_body, "networkResetCancelled must pass authRefused guard"
+# What follows is decided in Rust and run in scripts/login-continuity-test.sh (§175).
+assert "continueLogin(after: .resumed)" in cancel_body, "networkResetCancelled must resume blocked auto-reconnect"
+continuity = (app / "HelperClient+LoginContinuity.swift").read_text()
+assert '"auth_refused": authRefused' in continuity, "a refused password must reach the decision"
 assert "refreshStatus()" in cancel_body and "refreshHeld()" in cancel_body
 refresh_body = svc_admin.split("func finishNetworkResetAfterRefresh(", 1)[1].split("func networkResetFinished(", 1)[0]
 assert "proxy.getStatus" in refresh_body and "proxy.getNetworkHeld" in refresh_body
@@ -621,34 +623,7 @@ struct NetworkResetClassifyTest {
         expect(NetworkReset.parseRootResetScriptProbe("    0 /bin/bash -c ... AC_RESET_STARTED=1 ...\n") == .running,
                "root-owned RootBootstrap recoverScript must be detected before exec")
 
-        // 14. networkResetCancelled() resumes blocked auto-reconnect and restart recovery,
-        //     but NEVER retries when stopped due to wrong password (authRefused == true).
-        expect(NetworkReset.cancelResumeAction(
-            restartRecoveryPending: true, helperAvailable: false, awaitingRestartRecovery: true,
-            isDisconnected: true, isWaitingForNetwork: false, loginIntentActive: true,
-            preparingEngine: false, pendingProtectedStart: false, protectedLoginRetryPending: false,
-            endingApp: false, gatewayTrustFailed: false, authRefused: false, onDemandPermits: true
-        ) == .scheduleRestartRecovery(wasActive: true), "blocked restart recovery must resume")
-        expect(NetworkReset.cancelResumeAction(
-            restartRecoveryPending: false, helperAvailable: true, awaitingRestartRecovery: false,
-            isDisconnected: true, isWaitingForNetwork: false, loginIntentActive: true,
-            preparingEngine: false, pendingProtectedStart: false, protectedLoginRetryPending: false,
-            endingApp: false, gatewayTrustFailed: false, authRefused: false, onDemandPermits: true
-        ) == .resumeLogin, "blocked login auto-reconnect must resume after cancel")
-        expect(NetworkReset.cancelResumeAction(
-            restartRecoveryPending: false, helperAvailable: true, awaitingRestartRecovery: false,
-            isDisconnected: true, isWaitingForNetwork: false, loginIntentActive: true,
-            preparingEngine: false, pendingProtectedStart: false, protectedLoginRetryPending: false,
-            endingApp: false, gatewayTrustFailed: false, authRefused: true, onDemandPermits: true
-        ) == .none, "wrong-password authRefused must NEVER retry login after cancelling password prompt")
-        expect(NetworkReset.cancelResumeAction(
-            restartRecoveryPending: false, helperAvailable: true, awaitingRestartRecovery: false,
-            isDisconnected: true, isWaitingForNetwork: false, loginIntentActive: false,
-            preparingEngine: false, pendingProtectedStart: false, protectedLoginRetryPending: false,
-            endingApp: false, gatewayTrustFailed: false, authRefused: false, onDemandPermits: true
-        ) == .none, "disconnected user-stopped session must stay disconnected after cancel")
-
-        print("PASS NetworkReset classify, timeout root-wait, probe parser, and cancel resume (§161)")
+        print("PASS NetworkReset classify, timeout root-wait, and probe parser (§161)")
     }
 }
 SWIFT

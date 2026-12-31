@@ -1,5 +1,5 @@
 #!/bin/bash
-# Unit harness for Round-2 App fixes (R2-5A/5B, R2-8C/8D/8E, R2-10C, Low-1, Low-5).
+# Unit harness for Round-2 App fixes (R2-8C/8D/8E, R2-10C, Low-5).
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)

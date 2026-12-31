@@ -50,6 +50,8 @@ final class TestHelperClient {{
     let onDemand = StubOnDemand()
     var appliedCount = 0
     func applyCredentialsToRunningSession(certificateChanged: Bool) {{ appliedCount += 1 }}
+    enum LoginTurn {{ case accountSaved }}
+    func continueLogin(after turn: LoginTurn) {{}}
 {password_block}
 }}
 """)

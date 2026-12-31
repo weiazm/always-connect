@@ -882,6 +882,7 @@ jobs:
       - name: On-demand policy, connection orchestration and proxy startup recovery
         run: |
           scripts/on-demand-test.sh
+          scripts/login-continuity-test.sh
           echo on-demand-policy-connection-orchestr >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Egress notification actions and recovery (mock settings and delivery)
         run: |
