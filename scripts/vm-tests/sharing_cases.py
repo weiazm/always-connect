@@ -209,17 +209,22 @@ class _ShareImportConsole:
         self.click(self.host.await_condition(8, "The native Open button was unavailable", open_button))
         self.wait("导入配置", 12)
 
-    def capture_badge(self, path):
+    def capture_badge(self, path, *, badge=None):
         with self.connect() as screen:
             frame = screen.screenshot()
         if path is not None:
             path.write_bytes(frame)
+        if badge is not None:
+            # Once the sheet settled and the grey badge was located, sample the
+            # settled badge coordinates directly: Vision OCR frequently drops the
+            # low-contrast green-on-light-green "替换" pill after it turns green.
+            return (badge, _green_badge_pixels(frame, badge), frame)
         with tempfile.TemporaryDirectory(prefix="alwaysconnect-share-ocr-") as directory:
             temporary_frame = Path(directory) / "preview.png"
             temporary_frame.write_bytes(frame)
             recognized = json.loads(run_ocr((str(self.host.OCR), str(temporary_frame))))
-        badge = _replacement_badge(recognized)
-        return (badge, _green_badge_pixels(frame, badge), frame) if badge else None
+        found = _replacement_badge(recognized)
+        return (found, _green_badge_pixels(frame, found), frame) if found else None
 
     def import_button(self):
         cancel = self.visible("取消")
@@ -252,9 +257,12 @@ def _select_dns_replacement(host, ui, output, badge, frame, *, timeout=12, retry
 
     def selected():
         nonlocal last_click, retries
-        observed = ui.capture_badge(output / "import-sheet-after.png" if output is not None else None)
+        observed = ui.capture_badge(
+            output / "import-sheet-after.png" if output is not None else None,
+            badge=badge,
+        )
         if observed and observed[1] >= 16:
-            return observed
+            return (*observed, retries + 1)
         if retries < max_retries and (now() - last_click) >= retry_interval:
             retries += 1
             point = _switch_center_beside(observed[2], observed[0]) if observed else switch_point
@@ -295,7 +303,7 @@ def case_cfg_12(guest, output):
 
         badge, unchecked, frame = host.await_condition(12, "The import sheet did not show the DNS replacement", steady_badge)
         _require(unchecked == 0, "The DNS replacement started selected")
-        _select_dns_replacement(host, ui, output, badge, frame)
+        _, _, _, dns_switch_clicks = _select_dns_replacement(host, ui, output, badge, frame)
         (output / "preview-selected").touch()
         host.wait_for_guest_case(guest, case_id, done, ready=output / "tunnel-ready", timeout=115)
         _await_file(output, "tunnel-ready", 1)
@@ -305,4 +313,4 @@ def case_cfg_12(guest, output):
         _await_file(output, "rollback-ready", 35)
         ui.click(ui.wait("撤销", 4))
         (output / "rolled-back").touch()
-        return _guest_result(output, 40)
+        return {**_guest_result(output, 40), "dns_switch_clicks": dns_switch_clicks}

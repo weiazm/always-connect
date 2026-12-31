@@ -234,10 +234,10 @@ puts JSON.generate(res)
             def connect(self):
                 yield Screen()
 
-            def capture_badge(self, _path):
+            def capture_badge(self, _path, *, badge=None):
                 # First click swallowed by focus; second click turns badge green.
                 green = 200 if len(clicks) >= 2 else 0
-                return ({"x": 0.72, "y": 0.37}, green, b"frame")
+                return (badge or {"x": 0.72, "y": 0.37}, green, b"frame")
 
         class FakeHost:
             def await_condition(self, _timeout, message, predicate):
@@ -254,10 +254,68 @@ puts JSON.generate(res)
                 timeout=12, retry_interval=1.5, max_retries=3, monotonic=lambda: t[0],
             )
         self.assertEqual(out[1], 200)
+        self.assertEqual(out[3], 2)
         self.assertEqual(len(clicks), 2)
         self.assertEqual(moves, [(60, 1000), (60, 1000)])
         src = (Path(__file__).parent / "sharing_cases.py").read_text()
         self.assertNotIn('"/usr/bin/open", "-a"', src)
+
+    def test_cfg12_select_dns_replacement_detects_green_badge_when_ocr_drops_green_pill(self):
+        from contextlib import contextmanager
+        import sharing_cases
+
+        clicks = []
+        ocr_calls = []
+        t = [0.0]
+
+        class Screen:
+            def click(self, _x, _y):
+                pass
+            def move(self, _x, _y):
+                pass
+            def screenshot(self):
+                return b"green-frame" if len(clicks) % 2 == 1 else b"grey-frame"
+
+        class FakeUI(sharing_cases._ShareImportConsole):
+            def __init__(self):
+                pass
+            @contextmanager
+            def connect(self):
+                yield Screen()
+            def click(self, point):
+                clicks.append(point)
+
+        class FakeHost:
+            def await_condition(self, _timeout, message, predicate):
+                for _ in range(10):
+                    val = predicate()
+                    if val:
+                        return val
+                    t[0] += 1.0
+                raise RuntimeError(message)
+
+        def fake_ocr(_cmd):
+            ocr_calls.append(1)
+            return "[]"
+
+        def fake_green(frame, _badge):
+            return 400 if frame == b"green-frame" else 0
+
+        with (
+            unittest.mock.patch.object(sharing_cases, "_switch_center_beside", return_value={"x": 0.76, "y": 0.37}),
+            unittest.mock.patch.object(sharing_cases, "run_ocr", side_effect=fake_ocr),
+            unittest.mock.patch.object(sharing_cases, "_green_badge_pixels", side_effect=fake_green),
+        ):
+            out = sharing_cases._select_dns_replacement(
+                FakeHost(), FakeUI(), None, {"x": 0.72, "y": 0.37}, b"grey-frame",
+                timeout=12, retry_interval=1.5, max_retries=3, monotonic=lambda: t[0],
+            )
+        # Click #1 turned the pill green; must succeed immediately on click #1 without
+        # calling OCR (which drops green-on-green "替换") or clicking a 2nd time to turn it off!
+        self.assertEqual(out[1], 400)
+        self.assertEqual(out[3], 1)
+        self.assertEqual(len(clicks), 1)
+        self.assertEqual(ocr_calls, [])
 
 
 if __name__ == "__main__":
