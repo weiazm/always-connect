@@ -17,8 +17,8 @@ import Network
 /// session was active, the App re-sends the stored credentials ONCE
 /// (DESIGN.md §20.9): the restarted daemon reloads the blocking pf set
 /// but has no engine, so without this the user would sit blocked with
-/// no reconnect. A Helper that is simply missing (invalidation) is
-/// never retried, so it cannot spin a silent loop.
+/// no reconnect. One that went away for good (invalidation) under a
+/// session is asked for a few times, too (§175.7), then said to be gone.
 final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientProtocol {
     static let shared = HelperClient()
 
@@ -121,7 +121,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// Switched behind the restore dialog; done when it closes.
     var serverSwitchDeferred = false
     /// The connect of this login: on its way, or taken with no state shown yet.
-    enum EngineRequest { case none, asked, taken }
+    enum EngineRequest: Equatable {
+        case none, asked(UInt64), taken
+        var isAsked: Bool { if case .asked = self { return true } else { return false } }
+    }
     var engineRequest = EngineRequest.none
     var pendingProtectedStart: UInt64? {
         didSet { if pendingProtectedStart == nil && oldValue != nil { scheduleDeferredHelperUpdateCheck() } }
@@ -411,8 +414,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         passwordCache.invalidate()
         keychainRefused = false
         onDemand.credentialsChanged()
-        applyCredentialsToRunningSession(certificateChanged: certificateChanged)
-        continueLogin(after: .accountSaved)
+        applyCredentials(certificateChanged: certificateChanged)
     }
 
     /// The resolved server string (including any redirect landing) and profile
@@ -1110,6 +1112,9 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         clearLoginChallenge()
         // The engine it started for this login is gone with it (§175).
         if engineRequest == .taken { engineRequest = .none; preparingEngine = false }
+        // Only the process that was told of the relay can use it (§175.7).
+        if engineRelay != nil, engineRelay === relay { takeRelay(clearTrustNotice: false)?.stop() }
+        engineRelay = nil
         // A new process starts with protection on: a hold of the old one stays until it is told.
         dropProtectionUntold = !ProfileStore.loadAppSettings().isDropProtectionOn
         // Nothing is left to log out through a detached relay (§134.4).

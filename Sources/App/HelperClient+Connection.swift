@@ -106,9 +106,17 @@ extension HelperClient {
                 guard let self, !self.endingApp, !self.resettingNetwork,
                       self.state != .disconnected, self.loginIntentActive, self.onDemand.permitsConnection(),
                       ProfileStore.loadProfile().server == targetProfileServer else { return }
+                // The relay may have gone while the password was read.
+                guard self.sessionTakesCredentials else { self.continueLogin(after: .accountSaved); return }
                 guard let password, let passwordDigest else {
                     self.lastError = "未能读取钥匙串中的登录密码，保留当前连接"
                     self.keychainRefused = true
+                    return
+                }
+                // Another server saved along with it: its gateway, relay and login
+                // firewall are others, too. That is a switch.
+                if let connected = self.activeConnectionProfileServer, connected != targetProfileServer {
+                    self.restartSession(at: targetProfileServer)
                     return
                 }
                 let nextCredentials = AppliedCredentials(
@@ -117,20 +125,14 @@ extension HelperClient {
                     username: username,
                     passwordDigest: passwordDigest)
                 let credentialsDiffer = self.activeConnectionCredentials != nextCredentials
-                let needsNewRelay: Bool
-                if certificateChanged {
-                    if choice == "none" {
-                        needsNewRelay = self.relay != nil
-                    } else {
-                        needsNewRelay = self.relay == nil || chosenDigest != currentRelayDigest
-                    }
-                } else {
-                    needsNewRelay = (choice == "none" && self.relay != nil)
-                }
+                // Without a relay only when none is wanted: otherwise one is looked for first.
+                let needsNewRelay = choice == "none" ? self.relay != nil
+                    : self.relay == nil || (certificateChanged && chosenDigest != currentRelayDigest)
                 guard credentialsDiffer || needsNewRelay else { return }
                 let session = self.sessions.start()
                 self.loginSession = session
                 if needsNewRelay {
+                    self.preparingEngine = true
                     var peers: [String]?
                     if let endpoint = self.relay?.gatewayEndpoint, let ip = endpoint.split(separator: ":").first {
                         peers = [String(ip)]
@@ -164,16 +166,17 @@ extension HelperClient {
             server: server, group: group, username: username,
             passwordDigest: Self.credentialDigest(password))
         autoStopNotice = nil
-        let before = engineRelay
-        engineRelay = relay
-        engineRequest = .asked
+        let before = engineRelay, used = relay
+        engineRelay = used
+        engineRequest = .asked(session)
         // Longer than a busy service ever took: giving up on a login that did
         // start would begin a second one, and ask on the phone again.
         ask(within: 12, late: { [weak self] in self?.readStateAgain() }, {
             $0.connect(server: server, group: group, username: username, password: password, withReply: $1)
         }) { [weak self] accepted in
-            if self?.loginSession == session { self?.engineRequest = .none }
-            if accepted == false { self?.engineRelay = before }  // No answer: it may still take it.
+            if self?.engineRequest == .asked(session) { self?.engineRequest = .none }  // Its own, whatever began since.
+            // Refused: still the one before, unless another connect came after. No answer: it may still take it.
+            if accepted == false, let self, self.engineRelay === used { self.engineRelay = before }
             guard self?.sessions.isCurrent(session) == true else { self?.lateLogin(session); return }
             if accepted == true {
                 // The next state is its engine's; one already shown needs no waiting for.
@@ -781,6 +784,7 @@ extension HelperClient {
                 }
             }
             RelayLog.write("login: relay ready")
+            let prepared = self.relay
             Observability.record(.relayReady)
             self.watchLogin("progress")
             // The split's list and 断线保护 go first; XPC keeps the
@@ -791,7 +795,7 @@ extension HelperClient {
             // takes it over at once and must pass the LAN (§30.1).
             self.updateAllowNetworks(ProfileStore.loadAppSettings().effectiveAllowNetworks) { _ in }
             let begin = {
-                guard self.sessions.isCurrent(session) else { self.lateLogin(session); return }
+                guard self.sessions.isCurrent(session), self.relay === prepared else { self.lateLogin(session); return }
                 RelayLog.write("login: asking the service to start the engine")
                 self.watchLogin("progress")
                 self.connect(server: server, group: profile.group,

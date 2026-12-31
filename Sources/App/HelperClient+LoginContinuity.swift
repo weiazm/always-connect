@@ -120,7 +120,7 @@ extension HelperClient {
             "asking": loginStartPending && loginAnswerDue, "unfinished": loginStartUnfinished,
             "retrying": protectedLoginRetryTimer != nil, "preparing": enginePreparationCurrent,
             "watched": loginWatch.state["armed"] as? Bool == true || loginWatch.state["awaiting_keychain"] as? Bool == true,
-            "restarting": sessionRestarting, "connecting": engineRequest == .asked, "on_demand_busy": onDemand.connectionPending || onDemandDisconnect.waiting,
+            "restarting": sessionRestarting, "connecting": engineRequest.isAsked, "on_demand_busy": onDemand.connectionPending || onDemandDisconnect.waiting,
             "permitted": onDemand.permitsConnection(), "auth_refused": authRefused,
             "trust_failed": gatewayTrustFailed, "credentials": hasCredentials && ProfileStore.loadUsername() != nil,
             "was_up": sessionWasUp, "keychain_refused": keychainRefused, "retryable": retryable,
@@ -240,7 +240,7 @@ extension HelperClient {
         // The service gives a reason only for a login that ended for good; one it
         // stopped for the next start, or lost with its process, comes without.
         if !detail.isEmpty, !localNetworkRecoveryUnconfirmed, !loginStartPending, protectedLoginRetryTimer == nil,
-           !enginePreparationCurrent, !sessionRestarting, engineRequest != .asked {
+           !enginePreparationCurrent, !sessionRestarting, !engineRequest.isAsked {
             loginSettled = true
             sessions.invalidate(.disconnect)  // Nor does a relay or password still on its way start it again.
             watchLogin("stopped")
@@ -285,6 +285,21 @@ extension HelperClient {
         ProtectedLoginNotice.preparingGateway, ProtectedLoginNotice.waitingForPhysicalNetwork,
         ProtectedLoginNotice.serviceSlowRetrying, ProtectedLoginNotice.previousSessionStopping,
     ]
+
+    /// A saved account goes one way only (§175.7): into the session while its
+    /// engine runs well, otherwise to the login that is being brought up.
+    func applyCredentials(certificateChanged: Bool) {
+        if sessionTakesCredentials {
+            applyCredentialsToRunningSession(certificateChanged: certificateChanged)
+        } else {
+            continueLogin(after: .accountSaved)
+        }
+    }
+
+    var sessionTakesCredentials: Bool {
+        state != .disconnected && !sessionLostWithService && !engineCutOff && !enginePreparationCurrent
+            && protectedLoginRetryTimer == nil && !sessionRestarting && !restartRecoveryPending
+    }
 
     /// The account or server was saved without switching (DESIGN §175): a
     /// login still waiting goes on with the new one, a running one stays.

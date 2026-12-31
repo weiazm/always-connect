@@ -729,6 +729,8 @@ final class CertificateRelay {
             self.notifiedClientCertExpired = true
             self.onClientCertificateExpired?(message)
         }
+        // The gateway answers again: what it did before does not count any more.
+        pair.onStarted = { [weak self] in self?.silentHandshakes = 0 }
         pair.onClose = { [weak self] outcome in
             guard let self else { return }
             self.pairs.removeValue(forKey: key)
@@ -906,6 +908,8 @@ private final class Pair {
     let gatewayIp: String
     enum Outcome { case carried, gatewaySilent, other }
     var onDatagramFlow: ((String) -> Void)?
+    /// Both sides are up and bytes flow.
+    var onStarted: (() -> Void)?
     var onClose: ((Outcome) -> Void)?
     var onGatewayNetworkFailure: ((Observability.Detail) -> Void)?
     var onKeyPermissionChanged: ((Bool) -> Void)?
@@ -1189,6 +1193,7 @@ private final class Pair {
             }
             if incomingReady, outgoingReady, !started {
                 started = true
+                onStarted?()
                 pump(self.incoming, self.outgoing)
                 pump(self.outgoing, self.incoming)
             }

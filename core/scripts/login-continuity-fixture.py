@@ -28,7 +28,7 @@ BROKEN = {
     '3': [('HelperClient+Connection.swift', 'if !continueLogin(after: .failed, facts: facts, failure: reason), !loginSettled {', 'do {')],
     # A saved account left the waiting login to cancel itself.
     '4': [('HelperClient+LoginContinuity.swift', 'continueLogin(after: .accountSaved)', ''),
-          ('HelperClient.swift', 'continueLogin(after: .accountSaved)', ''),
+          ('HelperClient+Connection.swift', 'else { self.continueLogin(after: .accountSaved); return }', 'else { return }'),
           ('HelperClient+Connection.swift', 'self.cancelProtectedLoginRetry(); self.continueLogin(after: .late); return',
            'self.cancelProtectedLoginRetry(); return')],
     # A cancelled forced restore resumed nothing.
@@ -54,9 +54,9 @@ BROKEN = {
     'r6': [('HelperClient+Connection.swift', 'if self.pendingProtectedStart == session {  // Not after a disconnect.', 'if self.loginSession == session {')],
     # What the second one found, with the service's real session (§175.6).
     # The new relay counted as the engine's only after the answer; the service speaks first.
-    's1': [('HelperClient+Connection.swift', 'engineRelay = relay\n', ''),
-           ('HelperClient+Connection.swift', 'if accepted == false { self?.engineRelay = before }', 'if accepted == true { self?.engineRelay = self?.relay }'),
-           ('HelperClient+LoginContinuity.swift', '"connecting": engineRequest == .asked', '"connecting": false')],
+    's1': [('HelperClient+Connection.swift', 'engineRelay = used\n', ''),
+           ('HelperClient+Connection.swift', 'if accepted == false, let self, self.engineRelay === used { self.engineRelay = before }', 'if accepted == true { self?.engineRelay = self?.relay }'),
+           ('HelperClient+LoginContinuity.swift', '"connecting": engineRequest.isAsked', '"connecting": false')],
     # The service stops its old engine for the next login: that made it a first one.
     's2': [('HelperClient+LoginContinuity.swift', '"was_up": sessionWasUp', '"was_up": false')],
     # A service gone for long replaced the reason a login had ended for.
@@ -65,7 +65,34 @@ BROKEN = {
     's4': [('HelperClient+DropProtection.swift', 'if case .transportError = outcome {', 'if answer == nil {'),
            ('HelperClient+DropProtection.swift', 'if answer == nil { self.refreshHeld() }', 'if answer == nil { self.readStateAgain() }')],
     # Credentials being applied went on after the user's disconnect.
-    's5': [('HelperClient+Connection.swift', 'self.state != .disconnected, self.loginIntentActive, self.onDemand', 'self.state != .disconnected, self.onDemand')],
+    's5': [('HelperClient+Connection.swift', 'self.state != .disconnected, self.loginIntentActive, self.onDemand', 'self.state != .disconnected, self.onDemand'),
+           ('HelperClient+Connection.swift', 'guard self.sessionTakesCredentials else { self.continueLogin(after: .accountSaved); return }', '')],
+    # What the third one found (§175.7).
+    # A saved account went both ways at once, and one undid the other.
+    't1': [('HelperClient+LoginContinuity.swift', '''        } else {
+            continueLogin(after: .accountSaved)
+        }
+    }
+
+    var sessionTakes''', '''        }
+        continueLogin(after: .accountSaved)
+    }
+
+    var sessionTakes'''),
+           ('HelperClient+LoginContinuity.swift', '''state != .disconnected && !sessionLostWithService && !engineCutOff && !enginePreparationCurrent
+            && protectedLoginRetryTimer == nil && !sessionRestarting && !restartRecoveryPending''', 'state != .disconnected && !sessionLostWithService'),
+           ('HelperClient+Connection.swift', ': self.relay == nil || (certificateChanged && ', ': (certificateChanged && ')],
+    # Another server saved with the account was reached through the old one's relay.
+    't4': [('HelperClient+Connection.swift', 'connected != targetProfileServer {', 'connected.isEmpty {')],
+    # A new service process does not know the relay the old one was told of.
+    't5': [('HelperClient.swift', 'if engineRelay != nil, engineRelay === relay { takeRelay(clearTrustNotice: false)?.stop() }\n        engineRelay = nil\n', ''),
+           ('HelperClient+LoginContinuity.swift', ' && !restartRecoveryPending\n', '\n')],
+    # The answer to a connect was dropped once another login step had begun.
+    't6': [('HelperClient+Connection.swift', 'if self?.engineRequest == .asked(session) {', 'if self?.loginSession == session {')],
+    # Silence from before the gateway came back still counted.
+    't2': [],
+    # The older of two connects put the engine back on an older relay.
+    't3': [('HelperClient+Connection.swift', 'if accepted == false, let self, self.engineRelay === used { self.engineRelay = before }', 'if accepted == false { self?.engineRelay = before }')],
     # A late refusal cleared the login started since.
     'refusal': [('HelperClient.swift', ', self.loginSession == ended else', ' else')],
 }
@@ -145,6 +172,9 @@ service = (root / 'core/scripts/LoginContinuityService.swift').read_text()
 service = service.replace('/* SESSION */', session).replace(
     '/* PARSE CANDIDATE */', block((helper / 'LoginGatewayCache.swift').read_text(), 'static func parsePreparedCandidate('))
 harness = (root / 'core/scripts/LoginContinuityHarness.swift').read_text()
+relay = (app / 'CertificateRelay.swift').read_text()
+harness = harness.replace('/* REPEAT UNREACHABLE */', block(relay, 'func repeatUnreachable()')).replace(
+    '/* RESETS WHEN CARRYING */', 'true' if 'pair.onStarted = { [weak self] in self?.silentHandshakes = 0 }' in relay and without != 't2' else 'false')
 harness = harness.replace('/* TYPES */', types).replace('/* METHODS */', body)
 output.mkdir(parents=True, exist_ok=True)
 (output / 'Client.swift').write_text(harness)

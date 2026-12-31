@@ -146,10 +146,21 @@ final class CertificateRelay {
     /// The engine reaches the gateway through this and nothing else.
     var works: Bool { !stopped && !gatewaySilent }
     var gatewaySilent = false
-    func repeatUnreachable() {
-        guard gatewaySilent else { return }
-        World.after(0) { HelperClient.shared.gatewayUnreachable("192.0.2.7", host: "vpn", generation: HelperClient.shared.relayGeneration) }
+    // Counted as the real one does; the two lines it depends on are looked up in its source.
+    private var silentHandshakes = 0
+    private let queue = DispatchQueue.main, gatewayIp: String? = "192.0.2.7"
+    private lazy var onGatewayUnreachable: ((String) -> Void)? = { [weak self] ip in
+        guard let self, HelperClient.shared.relay === self else { return }
+        Service.shared.lastAct = World.now
+        HelperClient.shared.gatewayUnreachable(ip, host: "vpn", generation: HelperClient.shared.relayGeneration)
     }
+    func handshakeWasSilent() {
+        guard !stopped, gatewaySilent else { return }
+        silentHandshakes += 1
+        if silentHandshakes == 3 { onGatewayUnreachable?("192.0.2.7") }
+    }
+    func carries() { if /* RESETS WHEN CARRYING */ { silentHandshakes = 0 } }
+    /* REPEAT UNREACHABLE */
     init(certificate: String) {
         activeCertificateDigest = certificate
         Self.made += 1
@@ -240,7 +251,7 @@ final class HelperClient {
     var pendingProtectedStart: UInt64?
     var engineRelay: CertificateRelay?
     var engineRequest = EngineRequest.none
-    var serviceMark: ServiceMark { ServiceMark(process: 0, losses: serviceLosses) }
+    var serviceMark: ServiceMark { ServiceMark(process: connection?.processIdentifier ?? 0, losses: serviceLosses) }
     var stopAsked: ServiceMark?
     let protectedLoginRetry = ProtectedLoginRetryMachine()
     var protectedLoginRetryTimer: DispatchWorkItem?
@@ -281,14 +292,15 @@ final class HelperClient {
 
     var hasCredentials = true, keychainOpens = true, relayStarts = true
     /// Reads the person was asked about and refused since they last did something.
+    var savedPassword = "secret"
     var refusedReads = 0
     /// Once, and once more for everything the user did since.
     var mayAsk = 1
     func storedPassword(server: String, username: String) -> String? {
-        if passwordCache.key == username { return "secret" }
+        if passwordCache.key == username { return savedPassword }
         guard keychainOpens else { refusedReads += 1; return nil }
         passwordCache.key = username
-        return "secret"
+        return savedPassword
     }
     final class PasswordCache { var key: String?; func invalidate() { key = nil } }
     let passwordCache = PasswordCache()
@@ -357,7 +369,7 @@ enum Action: String, CaseIterable {
     case connect, disconnect, switchServer, saveServer, saveAccount, protectionOff, protectionOn
     case dialog, forcedDialog, closeDialog, restored, crash, offline, online, ruleOff, ruleOn, openPanel
     case slowCrash, deadService, frozenService, queueStuck, gatewaySilent, relayFails, keychainRefused
-    case changeCertificate, serverEnds, phoneDeclined
+    case changeCertificate, serverEnds, phoneDeclined, gatewayBack, serviceUnloaded, savePassword
 }
 enum Start: String, CaseIterable { case off, asking, preparing, confirming, connected, waitingForNetwork, uncached, lost, refused, declined }
 
@@ -439,10 +451,13 @@ final class Run {
 
     func act(_ action: Action) {
         log.append(String(format: "%.2f %@", World.now, action.rawValue))
-        if [.connect, .switchServer, .saveServer, .saveAccount].contains(action) { client.mayAsk += 1 }
+        if [.connect, .switchServer, .saveServer, .saveAccount, .savePassword].contains(action) { client.mayAsk += 1 }
         // Only these start a login that has already ended.
         if [.connect, .switchServer, .ruleOn].contains(action) { service.userActed = true }
         service.lastAct = World.now
+        // A server saved earlier is switched to along with the next account, password or certificate.
+        if [.saveAccount, .savePassword, .changeCertificate].contains(action),
+           client.activeConnectionProfileServer != ProfileStore.profile.server { mayRelease = true }
         switch action {
         case .connect:
             if client.switchIsOn && !client.loginStopped && client.stoppedLogin == nil { return }
@@ -483,6 +498,9 @@ final class Run {
             client.credentialsChanged(certificateChanged: true)
         case .serverEnds: if service.engine?.phase == .connected { service.engine?.end(.serverDisconnected, "网关连续断开，已停止重连") }
         case .phoneDeclined: service.declines = true
+        case .gatewayBack: client.relay?.gatewaySilent = false
+        case .serviceUnloaded: service.crash(startsAfter: 2, unloads: true)
+        case .savePassword: client.savedPassword += "+"; client.credentialsChanged()
         case .gatewaySilent: service.gatewayWentSilent()
         case .relayFails: client.relayStarts = false
         case .keychainRefused: client.keychainOpens = false; client.passwordCache.invalidate()
@@ -622,7 +640,7 @@ final class Run {
             reasons[run.reason ?? (run.client.onDemandPaused ? "rule" : "said before"), default: 0] += 1
         }
         // A refused password goes to the gateway again only when the user connects or saves another one.
-        let asked = actions.filter { [.connect, .saveAccount, .changeCertificate].contains($0) }.count
+        let asked = actions.filter { [.connect, .saveAccount, .savePassword, .changeCertificate].contains($0) }.count
         if start == .refused, run.service.refusals > 1 + asked { fail("tries a refused password again", name, run) }
         // Nothing here asks for a new login at the gateway: the phone rings once.
         let harmless: Set<Action> = [.dialog, .closeDialog, .protectionOff, .openPanel, .connect, .offline, .online, .relayFails]
@@ -930,9 +948,87 @@ final class Run {
         }
     }
 
+    /// The third review (§175.7).
+    static func thirdReview() {
+        for protects in [false, true] {
+            for (name, saves) in [("password", Action.savePassword), ("account", .saveAccount)] {
+                for wait in [0.1, 0.4, 0.6, 3] {
+                    let run = Run(protects: protects)
+                    run.begin(.connected)
+                    run.act(.relayFails)
+                    run.act(.gatewaySilent)
+                    World.pass(0.3)
+                    World.pass(wait)
+                    run.act(saves)
+                    World.pass(0.2)
+                    run.client.relayStarts = true
+                    let bad = run.pass(45)
+                    check(bad == nil && run.client.state == .connected && run.service.engineWorks,
+                          "t1: the \(name) saved \(wait) s into a relay change, protection \(protects ? "on" : "off") (\(bad ?? "-"))", run)
+                }
+            }
+        }
+        for wait in [0.5, 0.8, 1.2] {
+            let run = Run(protects: false)
+            run.begin(.connected)
+            run.act(.changeCertificate)  // This engine takes three seconds to stop.
+            World.pass(8)
+            let before = run.service.asked.filter { $0.what == "connect" }.count
+            run.act(.changeCertificate)
+            World.pass(wait)
+            run.act(.changeCertificate)
+            let bad = run.pass(25), connects = run.service.asked.filter { $0.what == "connect" }.count - before
+            check(bad == nil && connects <= 2 && run.client.state == .connected && run.service.phones == 1,
+                  "t3: two certificates \(wait) s apart: no third connect (\(connects), \(bad ?? "-"))", run)
+        }
+        for protects in [false, true] {
+            let run = Run(protects: protects)
+            run.begin(.connected)
+            run.act(.saveServer)
+            run.act(.savePassword)
+            let bad = run.pass(30)
+            check(bad == nil && run.service.connectedTo == "vpn-b.example", "t4: another server saved with the password, protection \(protects ? "on" : "off") (\(bad ?? "-"))", run)
+            let crashed = Run(protects: protects)
+            crashed.begin(.confirming)
+            crashed.act(.slowCrash)
+            if protects { crashed.act(.protectionOff) }
+            crashed.act(.savePassword)
+            let worse = crashed.pass(40)
+            check(worse == nil && crashed.client.state == .connected, "t5: a password saved while the service restarts, protection \(protects ? "on" : "off") (\(worse ?? "-"))", crashed)
+        }
+        for protects in [false, true] {
+            let run = Run(protects: protects)
+            run.begin(.connected)
+            run.act(.savePassword)
+            World.pass(0.3)
+            run.act(.changeCertificate)
+            World.pass(0.3)
+            run.act(.dialog)
+            World.pass(5)
+            run.act(.closeDialog)
+            let bad = run.pass(30)
+            check(bad == nil && run.client.state == .connected && run.service.engineWorks,
+                  "t6: a password, a certificate and the restore dialog in one second, protection \(protects ? "on" : "off") (\(bad ?? "-"))", run)
+        }
+        for forced in [false, true] {
+            let run = Run(protects: true)
+            run.begin(.connected)
+            run.act(forced ? .forcedDialog : .dialog)
+            run.act(.gatewaySilent)
+            World.pass(10)
+            run.act(.gatewayBack)
+            World.pass(10)
+            let before = run.service.asked.filter { $0.what == "connect" }.count, up = run.service.engine?.phase == .connected
+            run.act(.closeDialog)
+            let bad = run.pass(20)
+            check(up && bad == nil && run.client.state == .connected && run.service.asked.filter { $0.what == "connect" }.count == before,
+                  "t2: closing the \(forced ? "forced " : "")restore dialog leaves a session that came back alone (\(bad ?? "-"))", run)
+        }
+    }
+
     static func main() {
         setbuf(stdout, nil)
-        if !CommandLine.arguments.contains("orderings") { findings(); review(); realSession() }
+        if !CommandLine.arguments.contains("orderings") { findings(); review(); realSession(); thirdReview() }
         // Every pair from every start with two gaps; every triple once from a
         // start that moves along. `part parts` shares the work, `all` runs the
         // triples from every start.

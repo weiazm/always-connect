@@ -197,6 +197,14 @@ struct RelayHarness {
             relay.keyPromptWatchInterval = 0.2
             relay.challengeDelay = 1.6
             relay.isKeyPromptVisible = { true }
+        case "ask-again":
+            // §175.7: SIGUSR2 asks whether the address is still silent.
+            relay.gatewaySilentTimeout = 0.6
+            signal(SIGUSR2, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+            source.setEventHandler { print("ASKED"); fflush(stdout); relay.repeatUnreachable() }
+            source.resume()
+            retainedSignalSources.append(source)
         case "slow-no-prompt":
             // Slow gateway (0.6 s after CertificateRequest), no SecurityAgent dialog:
             // must complete without showing the key-permission notice.

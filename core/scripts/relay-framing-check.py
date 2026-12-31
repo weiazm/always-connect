@@ -364,6 +364,48 @@ def unreachable(relay_port, fixture_port, d, kind):
     return True
 
 
+def back_again(relay_port, fixture_port, d, relay_pid):
+    """Silent three times, asked again (still silent), then it answers and one
+    connection stays open: asked again now, the relay has nothing to say (§175.7)."""
+    unreachable(relay_port, fixture_port, d, "refused")
+    os.kill(relay_pid, signal.SIGUSR2)
+    time.sleep(0.4)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(d / "gateway.pem", d / "gateway.key")
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_verify_locations(d / "ca.pem")
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", fixture_port))
+    listener.listen()
+    listener.settimeout(8)
+    done = threading.Event()
+
+    def serve():
+        conn, _ = listener.accept()
+        with ctx.wrap_socket(conn, server_side=True) as conn:
+            conn.settimeout(5)
+            conn.recv(1024)
+            conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            done.wait(5)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        with client_context(d, "relay-client").wrap_socket(
+                socket.create_connection(("127.0.0.1", relay_port), timeout=5), server_hostname="localhost") as conn:
+            conn.settimeout(5)
+            conn.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            ok = b"200 OK" in conn.recv(1024)
+            os.kill(relay_pid, signal.SIGUSR2)
+            time.sleep(0.4)
+    finally:
+        done.set()
+        thread.join(timeout=5)
+        listener.close()
+    return ok
+
+
 def stall_cert(relay_port, fixture_port, d, attempts):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(d / "gateway.pem", d / "gateway.key")
@@ -627,6 +669,8 @@ def main():
         ok = presents(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
     elif mode == "unreachable":
         ok = unreachable(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
+    elif mode == "back_again":
+        ok = back_again(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]))
     elif mode == "stall_cert":
         ok = stall_cert(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]))
     elif mode == "path_events":

@@ -180,6 +180,14 @@ grep -q "^GATEWAY_UNREACHABLE" "$W/relay-4461.out" &&
     fail "rejected gateway certificate must not trigger failover" ||
     pass "rejected gateway certificate does not trigger failover"
 
+# §175.7: what the gateway did before it answered again does not count any more.
+start_relay 4491 4492 company.p12 company.p12 ask-again
+python3 -I "$ROOT/core/scripts/relay-framing-check.py" back_again 4491 4492 "$D" "$RELAY_PID" || FAILS=$((FAILS + 1))
+sleep 0.2
+[ "$(grep -c "^ASKED$" "$W/relay-4491.out")" = 2 ] && [ "$(grep -c "^GATEWAY_UNREACHABLE" "$W/relay-4491.out")" = 2 ] &&
+    pass "a gateway that answers again, with its connection still open, is no longer called silent" ||
+    { fail "silence from before the gateway came back still counts"; cat "$W/relay-4491.out"; }
+
 # 3e (F-16): only relax the handshake deadline and show key-permission wait
 # when positive evidence confirms SecurityAgent is on screen.
 start_relay 4475 4476 company.p12 company.p12 key-prompt
