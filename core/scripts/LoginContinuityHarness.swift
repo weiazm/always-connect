@@ -417,6 +417,11 @@ final class Run {
         World.pass(1)
     }
 
+    deinit {
+        client.connection = nil
+        service.takeApart()
+    }
+
     private func poll() {
         World.after(4, alive: { false }) { [weak self] in
             guard let self else { return }
@@ -650,6 +655,29 @@ final class Run {
         // Nothing here asks for a new login at the gateway: the phone rings once.
         let harmless: Set<Action> = [.dialog, .closeDialog, .protectionOff, .openPanel, .connect, .offline, .online, .relayFails]
         if start != .off, Set(actions).isSubset(of: harmless), run.service.ringing.count > max(1, run.clicks) { fail("asks on the phone again", name, run) }
+    }
+
+    /// Bytes this process keeps, as `footprint` counts them.
+    static var footprint: UInt64 {
+        var info = task_vm_info_data_t()
+        var size = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(size)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &size) }
+        }
+        return result == KERN_SUCCESS ? info.phys_footprint : 0
+    }
+    static let memoryLimit: UInt64 = 500 << 20
+
+    /// One ordering, and nothing of it left behind: without an event loop
+    /// neither the temporary objects nor the reference cycles end by themselves.
+    static func alone(_ start: Start, _ protects: Bool, _ actions: [Action], _ gap: Double, _ polls: Bool) {
+        autoreleasepool {
+            order(start, protects, actions, gap, polls)
+            World.reset()
+        }
+        guard runs % 100 == 0, footprint > memoryLimit else { return }
+        print("FAIL memory: \(footprint >> 20) MiB after \(runs) orderings, the limit is \(memoryLimit >> 20) MiB")
+        exit(1)
     }
 
     static func check(_ ok: Bool, _ name: String, _ run: Run) {
@@ -1061,7 +1089,7 @@ final class Run {
 
     static func main() {
         setbuf(stdout, nil)
-        if !CommandLine.arguments.contains("orderings") { findings(); review(); realSession(); thirdReview(); fourthReview() }
+        if !CommandLine.arguments.contains("orderings") { autoreleasepool { findings(); review(); realSession(); thirdReview(); fourthReview() } }
         // Every pair from every start with two gaps; every triple once from a
         // start that moves along. `part parts` shares the work, `all` runs the
         // triples from every start.
@@ -1076,14 +1104,15 @@ final class Run {
         for (at, begin) in begins.enumerated() {
             for (i, a) in Action.allCases.enumerated() {
                 for (j, b) in Action.allCases.enumerated() {
-                    for k in [0, 2] where (only == nil || a == only || b == only) && mine() { order(begin.0, begin.1, [a, b], gaps[(i + j + k + at) % 4], (i + j + at / 2) % 2 == 0) }
+                    for k in [0, 2] where (only == nil || a == only || b == only) && mine() { alone(begin.0, begin.1, [a, b], gaps[(i + j + k + at) % 4], (i + j + at / 2) % 2 == 0) }
                     for (k, c) in Action.allCases.enumerated()
                     where (all || (i * 7 + j * 3 + k) % begins.count == at) && (only == nil || [a, b, c].contains(only!)) && mine() {
-                        order(begin.0, begin.1, [a, b, c], gaps[(i + k + at) % 4], (i + j + k) % 2 == 0)
+                        alone(begin.0, begin.1, [a, b, c], gaps[(i + k + at) % 4], (i + j + k) % 2 == 0)
                     }
                 }
             }
         }
+        print("memory: \(footprint >> 20) MiB after \(runs) orderings")
         print("orderings: \(runs), ended with a reason instead of a connection: \(stopped)")
         for (reason, count) in reasons.sorted(by: { $0.value > $1.value }) { print("  \(count) \(reason)") }
         for (what, entry) in failures.sorted(by: { $0.key < $1.key }) { print("FAIL \(what): \(entry.count)\n  first: \(entry.first)") }

@@ -23,6 +23,8 @@ final class DispatchQueue {
         }
     }
     private var waiting: [() -> Void] = []
+    /// What waits holds on to its owner, and so to this queue.
+    func drop() { waiting = [] }
     private func post(_ delay: Double, alive: @escaping () -> Bool = { true }, _ run: @escaping () -> Void) {
         World.after(delay, alive: alive) {
             if self.dead { return }
@@ -447,6 +449,17 @@ final class Service {
         }
     }
 
+    /// Lets go of everything that leads back here, so that one ordering's
+    /// service, App and engines are gone before the next.
+    func takeApart() {
+        client = nil
+        errors = []
+        queued = []
+        session.queue.drop()
+        session.connectReplies = [:]
+        session.enginesById.values.forEach { $0.processDied() }
+    }
+
     // The process.
     /// It dies. launchd starts it again after `seconds`; nil: not before `start()`.
     func crash(startsAfter seconds: Double? = 1.5, unloads: Bool = false) {
@@ -456,6 +469,7 @@ final class Service {
         up = false
         heardSince = nil
         session.queue.dead = true
+        session.queue.drop()
         guards.ownerDied(blocking: session.dropProtection && session.engine != nil)
         session.enginesById.values.forEach { $0.processDied() }
         session = HelperSession()
