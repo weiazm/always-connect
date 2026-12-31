@@ -24,7 +24,6 @@ FROZEN_PRODUCT_SCRIPTS = {
     "scripts/dev-helper.sh",
     "scripts/refresh-recovery-shortcut.sh",
     "scripts/reset-network.sh",
-    "scripts/uninstall.sh",
 }
 
 METADATA_CI_JOBS = {"reuse", "changes"}
