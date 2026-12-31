@@ -13,6 +13,7 @@ Prevents the macOS Bash 3.2 false-green failure class (2026-12-31):
 
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 
@@ -346,6 +347,51 @@ def check_ci_workflow(root: Path) -> list[str]:
     return errors
 
 
+CONFLICT_MARKER_RE = re.compile(
+    r"^(?:(?:<{7}|\|{7}|>{7})(?: |$)|={7}$)"
+)
+
+
+def check_conflict_markers(root: Path) -> list[str]:
+    """Fail if any tracked (or synthetic test tree) text file contains Git conflict markers."""
+    errors: list[str] = []
+    if (root / ".git").exists():
+        res = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "grep",
+                "-I",
+                "-nE",
+                r"^(<{7}|\|{7}|>{7})( |$)|^={7}$",
+                "--",
+                ".",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            for line in res.stdout.strip().splitlines():
+                errors.append(f"{line}: unresolved merge conflict marker")
+        elif res.returncode not in (0, 1):
+            errors.append(f"git grep conflict check failed (rc={res.returncode}): {res.stderr.strip()}")
+        return errors
+
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        rel = path.relative_to(root).as_posix()
+        for lineno, line in enumerate(content.splitlines(), 1):
+            if CONFLICT_MARKER_RE.match(line):
+                errors.append(f"{rel}:{lineno}: unresolved merge conflict marker ({line})")
+    return errors
+
+
 def check_local_checks_completeness(root: Path) -> list[str]:
     p = root / "scripts/local-checks.sh"
     if not p.is_file():
@@ -364,6 +410,7 @@ def check(root: Path = ROOT) -> list[str]:
         check_shell_scripts(root)
         + check_ci_workflow(root)
         + check_local_checks_completeness(root)
+        + check_conflict_markers(root)
     )
 
 
@@ -372,7 +419,7 @@ def main() -> int:
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print("ci-shell-guard: Bash 3.2 arrays, EXIT trap sentinels, and CI job markers passed")
+    print("ci-shell-guard: Bash 3.2 arrays, EXIT trap sentinels, conflict markers, and CI job markers passed")
     return 0
 
 

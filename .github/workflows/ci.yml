@@ -86,7 +86,7 @@ jobs:
           fetch-depth: 2
       - name: No merge conflict markers left in tracked files
         run: |
-          if git grep -nE '^(<<<<<<<|[|]{7}|>>>>>>>)( |$)' -- .; then
+          if git grep -I -nE '^(<<<<<<<|[|]{7}|>>>>>>>)( |$)|^=======$' -- .; then
             echo "Resolve the conflict markers above" >&2
             exit 1
           fi

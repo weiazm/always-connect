@@ -275,6 +275,23 @@ jobs:
         r3 = subprocess.run(["/bin/bash", str(script)], capture_output=True, text=True)
         self.assertEqual(r3.returncode, 0, r3.stderr)
 
+    def test_conflict_markers_detected_all_four_forms(self):
+        # Clean markdown/code with 6 equals or non-marker headers passes.
+        self.put("DESIGN.md", "title\n======\nnormal line\n")
+        self.assertEqual(guard.check(self.root), [])
+        for name, marker in (
+            ("ours", "<" * 7 + " HEAD"),
+            ("base", "|" * 7 + " parent of abcdef0"),
+            ("sep", "=" * 7),
+            ("theirs", ">" * 7 + " branch"),
+        ):
+            self.put("DESIGN.md", f"before\n{marker}\nafter\n")
+            errs = guard.check(self.root)
+            self.assertTrue(
+                any("unresolved merge conflict marker" in e and "DESIGN.md:2" in e for e in errs),
+                f"{name}: expected conflict marker failure, got {errs}",
+            )
+
     def test_repository_passes_guard(self):
         self.assertEqual(guard.check(ROOT), [])
 
