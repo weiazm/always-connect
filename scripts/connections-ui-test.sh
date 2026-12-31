@@ -24,5 +24,7 @@ ALWAYSCONNECT_GEODATA="$ROOT/core/scripts/fixtures/geodata" ALWAYSCONNECT_GEO_DI
     "$WORK/ConnectionsUITest" --settings -AppleShowScrollBars Always
 
 codesign --force --sign - --identifier com.example.proxy-health-test "$WORK/ConnectionsUITest"
+# The two processes below must agree on one saved proxy: start without the settings of the checks above.
+rm -f "$WORK/settings.plist"
 AC_PROXY_HEALTH_MARKER="$WORK/health-result" "$WORK/ConnectionsUITest"
 DONE=1

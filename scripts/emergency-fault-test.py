@@ -301,8 +301,6 @@ def record_script(work: Path, name: str) -> list[dict[str, Any]]:
     return trace
 
 
-# An injected hang. Every limit stays below it, so a script that waits for one fails.
-HANG_SEC = 26.0
 # The usual time from one external command to the next (a Python stub start each).
 USUAL_STEP_SEC = 0.15
 
@@ -317,7 +315,12 @@ def _steps(sb: dict[str, Path], started: float, ended: float) -> tuple[list[tupl
 def _time_limit(base: float, typical: float) -> float:
     """`base` seconds, stretched when every step is slow because the Mac is busy: the
     median step does not move when a script waits somewhere, only when all of them drag."""
-    return min(HANG_SEC - 2.0, max(base, base * typical / USUAL_STEP_SEC))
+    return min(_hang_seconds(base) - 2.0, max(base, base * typical / USUAL_STEP_SEC))
+
+
+def _hang_seconds(base: float) -> float:
+    """How long an injected command hangs: beyond every limit, so waiting for it always fails."""
+    return base * 2
 
 
 def _where_time_went(sb: dict[str, Path], started: float, ended: float) -> str:
@@ -329,12 +332,12 @@ def _where_time_went(sb: dict[str, Path], started: float, ended: float) -> str:
 def inject_one(work: Path, name: str, rule: dict[str, Any]) -> tuple[bool, str]:
     safe_id = rule["id"].replace(":", "_").replace("#", "_")
     sb = _install_emergency_sandbox(work / f"inj_{name}_{safe_id}")
-    # Hang for HANG_SEC; script's per-command 2 s pure-shell ceiling must kill it well within budget!
+    # Hang for twice the limit; script's per-command 2 s pure-shell ceiling must kill it well within budget!
     # Recovery scripts must finish <= 15 s; full uninstall-with-reset (46+ Python stub spawns) <= 20 s.
     max_elapsed = 20.0 if name == "uninstall-with-reset" else 15.0
-    outer_timeout = HANG_SEC + 2.0
+    outer_timeout = _hang_seconds(max_elapsed) + 2.0
     if rule["mode"] == "hang":
-        rule = {**rule, "delay_sec": HANG_SEC}
+        rule = {**rule, "delay_sec": _hang_seconds(max_elapsed)}
     driver.set_faults(sb["stub_root"], [rule])
     started = time.time()
     t0 = time.monotonic()
