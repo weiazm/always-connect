@@ -1026,6 +1026,9 @@ def case_chaos_01(scratch)
         first_dead_lease&.close rescue nil
         second_lease&.close rescue nil
         router_lease&.close rescue nil
+        if executed.any? { |entry| entry[:action] == 'link_down' }
+          protection_request(session.id, 'restore-dhcp-service', seconds: 28) rescue nil
+        end
       end
 
       observed = {

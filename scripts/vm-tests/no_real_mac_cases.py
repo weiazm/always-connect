@@ -5,9 +5,10 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import time
 
 import connected_cases
-from console import Console
+from console import Console, menu_button
 from lifecycle_cases import (
     APP, HELPER, _anchor_count, _app_pid, _guest_result, _host, _https,
     _job_pid, _launch, _open_panel, _require, _seed_hold_account, _seeded_hold_account,
@@ -17,9 +18,56 @@ import quality_system_cases
 import security_cases
 import service_cases
 import sleep_fixture
+from ui_flow_cases import FlowUI
+from ui_settings_cases import SettingsUI
 
 
-TUNNEL_CASES = frozenset({"EGR-19", "EGR-32", "OWN-TUN-32", "SLP-03", "ADD-02"})
+TUNNEL_CASES = frozenset({
+    "EGR-19", "EGR-32", "OWN-TUN-32",
+    "OWN-TUN-33", "OWN-TUN-34", "OWN-TUN-35", "OWN-TUN-36",
+    "SLP-03", "ADD-02",
+})
+
+
+def _cancel_admin_prompt(guest, output, *, delay_before_cancel=0.0):
+    """Wait for a macOS administrator password prompt and cancel it via its Cancel button or Escape."""
+    host = _host()
+
+    def matches(text):
+        return ("alwaysconnect" in text and "恢复" in "".join(text.split())) or host.admin_access_prompt(text)
+
+    def visible():
+        if (output / "exit-code").is_file():
+            raise RuntimeError("Guest exited before admin password prompt appeared")
+        return guest.approve_password_prompt(matches, submit=False)
+
+    host.await_condition(30, "Admin password prompt did not appear", visible)
+    if delay_before_cancel > 0:
+        time.sleep(delay_before_cancel)
+
+    def dismiss():
+        connection, secret = guest.console()
+        with connection:
+            screen = Console(connection, secret)
+            rows = screen.text(str(host.OCR))
+            text = " ".join(row["text"] for row in rows).casefold()
+            if not matches(text):
+                return True
+            cancel_btn = next(
+                (row for row in rows
+                 if row["text"].strip().casefold() in {"cancel", "取消"}
+                 and 0.25 < row["x"] < 0.75 and 0.25 < row["y"] < 0.85),
+                None,
+            )
+            if cancel_btn is not None:
+                screen.click(round(cancel_btn["x"] * screen.width), round(cancel_btn["y"] * screen.height))
+            else:
+                screen.macro("<esc>")
+            time.sleep(0.5)
+            after = " ".join(row["text"] for row in screen.text(str(host.OCR))).casefold()
+            return not matches(after)
+
+    host.await_condition(15, "Admin password prompt did not dismiss on Cancel", dismiss)
 
 
 def case_add_02(guest, output):
@@ -32,6 +80,66 @@ def case_egr_32(guest, output):
 
 def case_own_tun_32(guest, output):
     return connected_cases._run(guest, output, "OWN-TUN-32", link_fault=True)
+
+
+def case_own_tun_33(guest, output):
+    """stuck-audit #1: Recover + Cancel while pendingProtectedStart awaits Helper reply."""
+    host = _host()
+
+    def watch(guest, output):
+        ready = output / "recover-prompt-ready"
+        host.wait_for_guest_case(guest, "OWN-TUN-33", output / "exit-code", ready=ready, timeout=120)
+        _require(ready.is_file(), "Guest exited before recover-prompt-ready")
+        # Wait 2.5 s while prompt is open so the 3 s frozen Helper unfreezes and sends
+        # the late beginProtectedLogin reply while current() is invalidated.
+        _cancel_admin_prompt(guest, output, delay_before_cancel=2.5)
+        (output / "recover-cancelled").touch()
+
+    return connected_cases._run(guest, output, "OWN-TUN-33", during=watch, timeout=240)
+
+
+def case_own_tun_34(guest, output):
+    """stuck-audit #2: Rapid double server switch (A -> B -> A) while connected."""
+    return connected_cases._run(guest, output, "OWN-TUN-34", timeout=220)
+
+
+def case_own_tun_35(guest, output):
+    """stuck-audit #4: Save modified username in Settings while drop protection is on and waiting for network."""
+    host = _host()
+
+    def watch(guest, output):
+        ready = output / "waiting-for-network"
+        host.wait_for_guest_case(guest, "OWN-TUN-35", output / "exit-code", ready=ready, timeout=120)
+        _require(ready.is_file(), "Guest exited before waiting-for-network")
+        ui = SettingsUI(guest, output)
+        ui.settings("账号")
+        ui.field("用户名", "vm-cstp-fixture-2", replace=True)
+        ui.click_scrolled("保存")
+        time.sleep(0.8)
+        (output / "account-saved").touch()
+
+    return connected_cases._run(guest, output, "OWN-TUN-35", link_fault=True, during=watch, timeout=260)
+
+
+def case_own_tun_36(guest, output):
+    """stuck-audit #5: Click 「强制恢复网络」 in panel and cancel its password dialog."""
+    host = _host()
+
+    def watch(guest, output):
+        ready = output / "forced-restore-ready"
+        host.wait_for_guest_case(guest, "OWN-TUN-36", output / "exit-code", ready=ready, timeout=120)
+        _require(ready.is_file(), "Guest exited before forced-restore-ready")
+        try:
+            ui = FlowUI(guest, output)
+            ui.panel()
+            ui.click_in("menu-panel", "强制恢复网络")
+            _cancel_admin_prompt(guest, output, delay_before_cancel=0.5)
+        finally:
+            with suppress(subprocess.SubprocessError):
+                guest.root("/usr/bin/pkill", "-CONT", "-x", "AlwaysConnectHelper", timeout=8)
+            (output / "forced-restore-cancelled").touch()
+
+    return connected_cases._run(guest, output, "OWN-TUN-36", during=watch, timeout=260)
 
 
 def case_egr_19(guest, output):
