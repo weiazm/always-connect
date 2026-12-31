@@ -59,6 +59,46 @@ SCRIPTS = (
 )
 
 
+def _swap(text: str, old: str, new: str) -> str:
+    """Redirect a real path of the script into the sandbox. A miss is fatal: when
+    uninstall.sh reworded its root seam, a silent no-op replace here made this test
+    run `rm -rf /Applications/AlwaysConnect.app` on the developer's own Mac (§164)."""
+    if old not in text:
+        raise RuntimeError(f"sandbox redirect no longer matches the script, refusing to run it: {old!r}")
+    return text.replace(old, new)
+
+
+def _write_jail(base: Path) -> list[str]:
+    """Second layer: the kernel denies every write outside this case's directory,
+    so a missed redirect can never touch the real App, logs or temp directories.
+    /bin/ps is setuid and cannot start inside a sandbox, so it alone leaves it."""
+    real = str(base.resolve())
+    if '"' in real or "\\" in real:
+        raise RuntimeError(f"unsupported sandbox path: {real!r}")
+    profile = (
+        "(version 1)(allow default)"
+        '(allow process-exec (with no-sandbox) (literal "/bin/ps"))'
+        f'(deny file-write* (require-not (require-any (subpath "{real}") (subpath "/dev"))))'
+    )
+    return ["/usr/bin/sandbox-exec", "-p", profile]
+
+
+def check_write_jail(work: Path) -> None:
+    """Prove the jail before any emergency script runs."""
+    inside, outside = work / "jail_probe", work / "jail_outside"
+    inside.mkdir()
+    outside.write_text("keep\n", encoding="utf-8")
+    subprocess.run(
+        [*_write_jail(inside), "/bin/bash", "-c", 'echo ok > "$1/in"; echo gone > "$2"; /bin/ps -axo pid= > "$1/ps"',
+         "probe", str(inside), str(outside)],
+        capture_output=True, timeout=10.0,
+    )
+    if not (inside / "in").exists() or outside.read_text(encoding="utf-8") != "keep\n":
+        raise RuntimeError("write jail is not effective, refusing to run the emergency scripts")
+    if len((inside / "ps").read_text(encoding="utf-8").splitlines()) < 2:
+        raise RuntimeError("/bin/ps does not work inside the write jail; process-tree cleanup would go untested")
+
+
 def _install_emergency_sandbox(base: Path) -> dict[str, Path]:
     stub_root = driver.install_stubs(base / "stubs")
     py = sys.executable or "/usr/bin/python3"
@@ -132,9 +172,26 @@ def _install_emergency_sandbox(base: Path) -> dict[str, Path]:
     )
     (support / "pf-release-token").write_text("10001\n", encoding="utf-8")
 
+    stage = base / "stage"
+    stage.mkdir(parents=True, exist_ok=True)
+
     # Patch scripts to run non-root inside sandbox without touching real host files or binaries.
     def patch_script(src: Path, dst: Path) -> None:
         text = src.read_text(encoding="utf-8")
+        # Redirects that decide which files get written or deleted must all match.
+        if src.name == "reset-network.sh":
+            text = _swap(text, 'SUPPORT="/Library/Application Support/AlwaysConnect"', f'SUPPORT="{support}"')
+            text = _swap(text, "base=/private/tmp", f'base="{stage}"')
+        elif src.name == "uninstall.sh":
+            text = _swap(text, 'R=""\nTESTING=0\n', f'R="{fake_root}"\nTESTING=0\n')
+            text = _swap(
+                text,
+                'USER_HOME=$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | awk \'{print $2}\')',
+                f'USER_HOME="{home}"',
+            )
+            text = _swap(text, "base=/private/tmp", f'base="{stage}"')
+            text = _swap(text, "BASE=/private/tmp", f'BASE="{stage}"')
+            text = _swap(text, "TEMP_BASES=(/private/var/root /private/tmp)", f'TEMP_BASES=("{stage}")')
         # Redirect absolute macOS system paths to sandboxed equivalents.
         text = text.replace('"/Library/Application Support/AlwaysConnect"', f'"{support}"')
         text = text.replace('"/Library/Application Support/AlwaysConnect-hysteria"', f'"{fake_root}/Library/Application Support/AlwaysConnect-hysteria"')
@@ -158,7 +215,6 @@ def _install_emergency_sandbox(base: Path) -> dict[str, Path]:
         text = text.replace('need_root() { [ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }; }', 'need_root() { :; }')
         text = text.replace('[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }', ':')
         text = text.replace('[ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }', ':')
-        text = text.replace('BASE=/private/tmp', f'BASE="{base}/stage"')
         text = text.replace('sleep 2', 'sleep 0.02')
         dst.write_text(text, encoding="utf-8")
         dst.chmod(0o700)
@@ -166,8 +222,7 @@ def _install_emergency_sandbox(base: Path) -> dict[str, Path]:
     patch_script(ROOT / "scripts" / "reset-network.sh", scripts_dir / "reset-network.sh")
     patch_script(ROOT / "scripts" / "dev-helper.sh", scripts_dir / "dev-helper.sh")
     patch_script(ROOT / "scripts" / "uninstall.sh", scripts_dir / "uninstall.sh")
-    (base / "stage").mkdir(parents=True, exist_ok=True)
-    return {"stub_root": stub_root, "fake_root": fake_root, "support": support, "home": home, "scripts_dir": scripts_dir}
+    return {"base": base, "stub_root": stub_root, "fake_root": fake_root, "support": support, "home": home, "scripts_dir": scripts_dir}
 
 
 def _run_emergency(name: str, sb: dict[str, Path], timeout: float = 18.0) -> subprocess.CompletedProcess[str]:
@@ -186,19 +241,12 @@ def _run_emergency(name: str, sb: dict[str, Path], timeout: float = 18.0) -> sub
     elif name in ("uninstall-with-reset", "uninstall-no-reset"):
         if name == "uninstall-no-reset":
             (scripts_dir / "reset-network.sh").unlink(missing_ok=True)
-        u_path = scripts_dir / "uninstall.sh"
-        u_txt = u_path.read_text(encoding="utf-8")
-        u_txt = u_txt.replace("R=${ALWAYSCONNECT_UNINSTALL_ROOT:-}", f'R="{sb["fake_root"]}"')
-        u_txt = u_txt.replace('[ -n "$R" ] && TESTING=1', "TESTING=0")
-        u_txt = u_txt.replace(
-            'USER_HOME=$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | awk \'{print $2}\')',
-            f'USER_HOME="{sb["home"]}"',
-        )
-        u_path.write_text(u_txt, encoding="utf-8")
         cmd = ["/bin/bash", str(scripts_dir / "uninstall.sh"), "--keep-settings", "--keep-password"]
     else:
         raise ValueError(name)
-    return subprocess.run(cmd, text=True, errors="replace", capture_output=True, env=env, timeout=timeout)
+    return subprocess.run(
+        [*_write_jail(sb["base"]), *cmd], text=True, errors="replace", capture_output=True, env=env, timeout=timeout,
+    )
 
 
 def _check_post_recovery(
@@ -240,6 +288,10 @@ def record_script(work: Path, name: str) -> list[dict[str, Any]]:
     ok, errs = _check_post_recovery(name, sb, None, res)
     if not ok:
         raise RuntimeError(f"baseline {name} failed recovery check (rc={res.returncode}): {errs}\n{res.stdout}\n{res.stderr}")
+    # A clean uninstall must remove the sandboxed App; if it is still there the
+    # script looked somewhere else, i.e. at the real Mac.
+    if name.startswith("uninstall-") and (sb["fake_root"] / "Applications" / "AlwaysConnect.app").exists():
+        raise RuntimeError(f"{name} did not act on the sandboxed App:\n{res.stdout}\n{res.stderr}")
     trace = driver.load_trace(sb["stub_root"])
     # Verify PF flush + route restore happen BEFORE scutil / dscacheutil in reset-network flows.
     if name in ("reset-network-desktop", "reset-network", "dev-helper-recover"):
@@ -342,7 +394,7 @@ def check_disk_full_and_surviving_daemon(work: Path) -> list[tuple[bool, str]]:
     t0 = time.monotonic()
     try:
         res = subprocess.run(
-            ["/bin/bash", str(rn)],
+            [*_write_jail(sb["base"]), "/bin/bash", str(rn)],
             text=True, errors="replace", capture_output=True, env=env, timeout=18.0,
         )
         elapsed = time.monotonic() - t0
@@ -421,7 +473,7 @@ def check_broken_pipe_mid_recovery(work: Path) -> list[tuple[bool, str]]:
             env["PATH"] = f"{sb['stub_root']}:{env.get('PATH', '/usr/bin:/bin')}"
             env["ALWAYSCONNECT_TEST_ROOT"] = str(sb["stub_root"])
             env["ALWAYSCONNECT_RESET_CMD_TIMEOUT"] = "2"
-            cmd = ["/bin/bash", str(sb["scripts_dir"] / "reset-network.sh")]
+            cmd = [*_write_jail(sb["base"]), "/bin/bash", str(sb["scripts_dir"] / "reset-network.sh")]
             if variant == "reset-network":
                 cmd.extend(["--from-app", "--cleanup-only"])
 
@@ -479,6 +531,7 @@ def main() -> int:
     modes = tuple(m.strip() for m in args.modes.split(",") if m.strip())
     work = Path(tempfile.mkdtemp(prefix="ac-emergency-fault-"))
     try:
+        check_write_jail(work)
         traces: dict[str, list[dict[str, Any]]] = {}
         total_calls = 0
         for name in selected:
