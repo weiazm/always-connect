@@ -24,7 +24,7 @@ from ui_settings_cases import SettingsUI
 
 TUNNEL_CASES = frozenset({
     "EGR-19", "EGR-32", "OWN-TUN-32",
-    "OWN-TUN-33", "OWN-TUN-34", "OWN-TUN-35", "OWN-TUN-36",
+    "OWN-TUN-33", "OWN-TUN-34", "OWN-TUN-35", "OWN-TUN-36", "OWN-TUN-37",
     "SLP-03", "ADD-02",
 })
 
@@ -112,32 +112,43 @@ def case_own_tun_34(guest, output):
     return connected_cases._run(guest, output, "OWN-TUN-34", timeout=220)
 
 
-def case_own_tun_35(guest, output):
-    """stuck-audit #4: Save modified username in Settings while drop protection is on and waiting for network."""
+def _run_account_save_while_waiting(guest, output, case_id, *, with_password):
     host = _host()
 
     def watch(guest, output):
         try:
             # Step 1 (SSH up): open Settings -> 账号 and cache VNC coordinates before link-down cuts SSH.
             open_ready = output / "settings-open-ready"
-            host.wait_for_guest_case(guest, "OWN-TUN-35", output / "exit-code", ready=open_ready, timeout=120)
+            host.wait_for_guest_case(guest, case_id, output / "exit-code", ready=open_ready, timeout=120)
             _require(open_ready.is_file(), "Guest exited before settings-open-ready")
             ui = SettingsUI(guest, output)
             ui.settings("账号")
-            rows = ui.rows_in("settings-window")
             from quality_ui_cases import _normalize
-            user_row = next((r for r in rows if _normalize(r["text"]) == "用户名"), None)
-            save_row = next((r for r in rows if _normalize(r["text"]) == "保存"), None)
-            _require(user_row is not None and save_row is not None, f"Settings 账号 page missing 用户名/保存: {rows}")
+
+            def find_account_fields():
+                rows = ui.rows_in("settings-window")
+                u = next((r for r in rows if _normalize(r["text"]) == "用户名"), None)
+                p = next((r for r in rows if _normalize(r["text"]) == "密码"), None)
+                if u is not None and p is not None:
+                    return (u, p)
+                tab = next((r for r in rows if _normalize(r["text"]) == "账号" and r["y"] < 0.16), None)
+                if tab is not None:
+                    ui.point(tab["x"], tab["y"])
+                return None
+
+            user_row, pass_row = host.await_condition(
+                15, "Settings 账号 page did not show 用户名/密码 fields", find_account_fields
+            )
             wx, _, ww, _ = ui.window("settings-window")
             wpx, hpx = ui.size()
             user_pt = (round((wx + ww * 0.82) * wpx), round(user_row["y"] * hpx))
-            save_pt = (round(save_row["x"] * wpx), round(save_row["y"] * hpx))
+            pass_pt = (round((wx + ww * 0.82) * wpx), round(pass_row["y"] * hpx))
             (output / "settings-ready").touch()
 
             # Step 2 (during link-down, SSH down): drive Settings strictly over VNC (no SSH).
+            # Button("保存") carries .keyboardShortcut(.defaultAction), so <enter> commits the form.
             wait_ready = output / "waiting-for-network"
-            host.wait_for_guest_case(guest, "OWN-TUN-35", output / "exit-code", ready=wait_ready, timeout=60)
+            host.wait_for_guest_case(guest, case_id, output / "exit-code", ready=wait_ready, timeout=60)
             _require(wait_ready.is_file(), "Guest exited before waiting-for-network")
             connection, secret = guest.console()
             with connection:
@@ -146,16 +157,32 @@ def case_own_tun_35(guest, output):
                     screen.click(*user_pt)
                     time.sleep(0.07)
                 time.sleep(0.3)
-                screen.macro("vm-cstp-fixture-2")
-                time.sleep(0.3)
-                screen.click(*save_pt)
-                time.sleep(0.8)
+                if with_password:
+                    screen.macro("vm-cstp-fixture-2")
+                    time.sleep(0.25)
+                    # Single click into empty SecureField (matches SettingsUI.field replace=False).
+                    screen.click(*pass_pt)
+                    time.sleep(0.3)
+                    screen.macro("vm-cstp-pass-2<enter>")
+                else:
+                    screen.macro("vm-cstp-fixture-2<enter>")
+                time.sleep(1.0)
             (output / "account-saved").touch()
         except Exception as err:
             (output / "orchestration-failed").write_text(str(err), encoding="utf-8")
             raise
 
-    return connected_cases._run(guest, output, "OWN-TUN-35", link_fault=True, during=watch, timeout=260)
+    return connected_cases._run(guest, output, case_id, link_fault=True, during=watch, timeout=260)
+
+
+def case_own_tun_35(guest, output):
+    """stuck-audit #4a: Save modified username + new password in Settings while waiting for network."""
+    return _run_account_save_while_waiting(guest, output, "OWN-TUN-35", with_password=True)
+
+
+def case_own_tun_37(guest, output):
+    """stuck-audit #4b: Change ONLY username with blank password while waiting for network."""
+    return _run_account_save_while_waiting(guest, output, "OWN-TUN-37", with_password=False)
 
 
 def case_own_tun_36(guest, output):
@@ -170,10 +197,22 @@ def case_own_tun_36(guest, output):
             ui = FlowUI(guest, output)
             ui.panel()
             ui.click_in("menu-panel", "强制恢复网络")
-            _cancel_admin_prompt(guest, output, delay_before_cancel=0.5)
+            # Wait for the admin password prompt to open (so prepareForForcedRestore has fired),
+            # thaw Helper while the dialog is up so the stale queued disconnect flushes harmlessly,
+            # then cancel the dialog so forcedRestoreAbandoned runs against a live Helper.
+            host.await_condition(
+                25, "Forced restore admin password prompt did not appear",
+                lambda: guest.approve_password_prompt(
+                    lambda text: host.admin_access_prompt(text) or ("alwaysconnect" in text and "恢复" in "".join(text.split())),
+                    submit=False,
+                ),
+            )
+            guest.root("/bin/launchctl", "kill", "SIGCONT", HELPER, timeout=8)
+            time.sleep(0.8)
+            _cancel_admin_prompt(guest, output, delay_before_cancel=0.0)
         finally:
             with suppress(subprocess.SubprocessError):
-                guest.root("/usr/bin/pkill", "-CONT", "-x", "AlwaysConnectHelper", timeout=8)
+                guest.root("/bin/launchctl", "kill", "SIGCONT", HELPER, timeout=8)
             (output / "forced-restore-cancelled").touch()
 
     return connected_cases._run(guest, output, "OWN-TUN-36", during=watch, timeout=260)

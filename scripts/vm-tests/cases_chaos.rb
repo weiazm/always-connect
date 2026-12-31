@@ -442,7 +442,7 @@ def chaos_verify_proxy_site(scratch, conn_state, state_label, limit: CHAOS_PROXY
 end
 
 def chaos_check_invariants(scratch, session, id, expected, step_route_changes, total_route_changes,
-                           sample_seq, disconnect_result: nil, action: nil)
+                           sample_seq, disconnect_result: nil, action: nil, restore_dhcp: nil)
   # 1. Status must respond within 1 second.
   st = connected_timed_capture(CLI, '--json', 'status', limit: 4)
   parsed = st[:ok] ? (JSON.parse(st[:out]) rescue nil) : nil
@@ -634,6 +634,7 @@ def chaos_check_invariants(scratch, session, id, expected, step_route_changes, t
       }
     end
     anchor = protection_anchor(id, "sample-#{sample_seq.call}")
+    restore_dhcp&.call if anchor.fetch('rules', anchor.fetch('block_rules')).zero?
     direct_ok = chaos_direct_dns_unavailable?(expected) ? protection_https(session.address, seconds: 4).zero? : online?
     unless anchor.fetch('block_rules').zero? && direct_ok
       return {
@@ -791,6 +792,12 @@ def case_chaos_01(scratch)
       last_expected = nil
       stopped_for_budget = false
       overlapped_steps = 0
+      link_down_dirty = false
+      restore_dhcp_if_dirty = lambda do
+        next unless link_down_dirty
+        protection_request(id, 'restore-dhcp-service', seconds: 28)
+        link_down_dirty = false
+      end
 
       begin
         plan.each do |item|
@@ -854,6 +861,7 @@ def case_chaos_01(scratch)
                 check(restored.values_at('same_default_route', 'ipv4_present') == [true, true],
                       'The guest link did not come back up after chaos link_down')
               end
+              link_down_dirty = true
             when 'switch_router'
               router_lease = VMFaults.start_fault('router-switch', seconds: 180)
               connected_settled(session, seconds: 45) if !overlap_next && expected[:connected] && !expected[:dns_down]
@@ -874,7 +882,8 @@ def case_chaos_01(scratch)
               protection_request(id, req_name, seconds: 34)
               unless overlap_next
                 wait_until(20, 'App did not reconnect to restarted helper') do
-                  connected_timed_capture(CLI, '--json', 'status', limit: 3)[:ok]
+                  connected_timed_capture(CLI, '--json', 'status', limit: 3)[:ok] &&
+                    connected_timed_capture(CLI, '--json', 'logs', '--source', 'helper', '--since', '60s', limit: 4)[:ok]
                 end
               end
             when 'freeze_helper'
@@ -902,8 +911,9 @@ def case_chaos_01(scratch)
                 check(cmd[:ok], "Overlapped disconnect command failed (timed_out=#{cmd[:timed_out]}, exit=#{cmd[:exit]})")
               else
                 disconnect_result = chaos_disconnect_within_limit(
-                  session, id, sample_seq, dns_down: chaos_direct_dns_unavailable?(expected)
+                  session, id, sample_seq, dns_down: chaos_direct_dns_unavailable?(expected) || link_down_dirty
                 )
+                restore_dhcp_if_dirty.call if disconnect_result[:ok]
               end
             when 'connect'
               if overlap_next
@@ -967,7 +977,7 @@ def case_chaos_01(scratch)
           total_route_changes += step_rc if step_rc
           verdict = chaos_check_invariants(
             scratch, session, id, expected, step_rc, total_route_changes, sample_seq,
-            disconnect_result: disconnect_result, action: action
+            disconnect_result: disconnect_result, action: action, restore_dhcp: restore_dhcp_if_dirty
           )
           executed << {
             step: step_num,
@@ -991,8 +1001,9 @@ def case_chaos_01(scratch)
         # Final disconnect invariant check if the drill completed without failure.
         if failure.nil? && connected_state != 'disconnected'
           FileUtils.rm_f(dns_mute)
-          final_dns_down = last_expected ? chaos_direct_dns_unavailable?(last_expected) : false
+          final_dns_down = (last_expected ? chaos_direct_dns_unavailable?(last_expected) : false) || link_down_dirty
           final_disc = chaos_disconnect_within_limit(session, id, sample_seq, dns_down: final_dns_down)
+          restore_dhcp_if_dirty.call if final_disc[:ok]
           unless final_disc[:ok]
             failure = chaos_build_failure(
               seed: seed, max_steps: max_steps, skip_steps: skip_steps,
@@ -1026,8 +1037,9 @@ def case_chaos_01(scratch)
         first_dead_lease&.close rescue nil
         second_lease&.close rescue nil
         router_lease&.close rescue nil
-        if executed.any? { |entry| entry[:action] == 'link_down' }
+        if link_down_dirty
           protection_request(session.id, 'restore-dhcp-service', seconds: 28) rescue nil
+          link_down_dirty = false
         end
       end
 

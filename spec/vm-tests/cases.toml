@@ -10481,17 +10481,17 @@ isolation = "shared"
 cuts_network = true
 requires = ["own_cstp", "guarded_run", "console"]
 timeout_sec = 260
-title = "断线保护开着等待物理网络时在设置页修改用户名并保存，网络恢复后用新账号自动连上"
+title = "断线保护开着等待物理网络时在设置页修改用户名并填密码保存，网络恢复后用新账号自动连上"
 steps = [
   "断线保护开启、注入 link-down 期间发起连接，确认封网并进入等待物理网络自动重连",
-  "在设置页「账号」修改用户名并点击「保存」",
-  "结束 link-down 恢复物理网络，确认 35 秒内自动连上模拟网关且隧道 DNS 正常",
+  "在设置页「账号」修改用户名并填写新密码后保存",
+  "结束 link-down 恢复物理网络，确认新用户名落盘且 35 秒内用新账号自动连上模拟网关、隧道 DNS 正常",
 ]
 expect = [
-  "等网络期间保存新账号后会用新账号接续自动重连，不会在网络恢复后因用户名失配取消重试却继续封网",
+  "等网络期间保存新用户名与密码后会用新账号接续自动重连，不会在网络恢复后因用户名失配取消重试却继续封网",
 ]
-refs = ["DESIGN §157.5"]
-notes = "stuck-audit.md 第 4 条固定序列复现：等网络重试回调发现用户名已变直接 cancelProtectedLoginRetry，而 applyCredentialsToRunningSession 不接手等待态，导致一直封网不重连"
+refs = ["DESIGN §157.5", "DESIGN §175"]
+notes = "stuck-audit.md 第 4 条（填密码分支）固定序列复现：等网络重试回调发现用户名已变直接 cancelProtectedLoginRetry，而 applyCredentialsToRunningSession 不接手等待态，导致一直封网不重连"
 
 [[case]]
 id = "OWN-TUN-36"
@@ -10516,5 +10516,31 @@ steps = [
 expect = [
   "取消强制恢复后不再只清 resettingNetwork 而遗弃已取消的重连等待，后台服务恢复后正常重连",
 ]
-refs = ["DESIGN §162"]
+refs = ["DESIGN §162", "DESIGN §175"]
 notes = "stuck-audit.md 第 5 条固定序列复现：prepareForForcedRestore 取消了等待与会话，forcedRestoreAbandoned 仅清重置标志未走接手逻辑，导致取消后永远停住"
+
+[[case]]
+id = "OWN-TUN-37"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+tier = "release"
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_own_tun_37"
+isolation = "shared"
+cuts_network = true
+requires = ["own_cstp", "guarded_run", "console"]
+timeout_sec = 260
+title = "断线保护开着等待物理网络时只改用户名且密码留空保存，拒绝覆盖原账号且回网后用原账号连上"
+steps = [
+  "断线保护开启、注入 link-down 期间发起连接，确认封网并进入等待物理网络自动重连",
+  "在设置页「账号」只改成一个未存过密码的新用户名、密码框留空并提交保存",
+  "结束 link-down 恢复物理网络，确认原用户名未被覆盖且 35 秒内用原账号自动连上模拟网关、隧道 DNS 正常",
+]
+expect = [
+  "更换为未存过密码的用户名且密码留空时拒绝保存并保留原账号，不会把账号存成无钥匙串密码条目而导致网络一直被封且停摆",
+]
+refs = ["DESIGN §175"]
+notes = "2026-12-31 在 d12fb6cf 上由 OWN-TUN-35 2/2 暴露的真实产品缺陷（ActionConfiguration.swift:554-580）：saveCredentialsFromUI 用旧用户名判 hasCredentials 为真而跳过写钥匙串，却把用户名覆盖为无密码条目，导致 login_continuation 走 Stop(NoCredentials) 并封网停摆"
