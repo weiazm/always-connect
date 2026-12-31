@@ -301,6 +301,17 @@ def record_script(work: Path, name: str) -> list[dict[str, Any]]:
     return trace
 
 
+def _where_time_went(sb: dict[str, Path], started: float, ended: float) -> str:
+    """The slowest steps between external commands, plus how fast this Mac is right now:
+    a slow case on a loaded machine shows every step slow, a real wait shows one."""
+    trace = driver.load_trace(sb["stub_root"])
+    points = [("start", started), *((f"{e['tool']}:{e['op']}", e["ts_ms"] / 1000) for e in trace), ("end", ended)]
+    steps = sorted(((b[1] - a[1], f"{a[0]} -> {b[0]}") for a, b in zip(points, points[1:])), reverse=True)
+    typical = sorted(step[0] for step in steps)[len(steps) // 2]
+    top = ", ".join(f"{name} {took:.1f}s" for took, name in steps[:4])
+    return f"{len(trace)} commands, typical step {typical:.2f}s, load {os.getloadavg()[0]:.0f}; slowest: {top}"
+
+
 def inject_one(work: Path, name: str, rule: dict[str, Any]) -> tuple[bool, str]:
     safe_id = rule["id"].replace(":", "_").replace("#", "_")
     sb = _install_emergency_sandbox(work / f"inj_{name}_{safe_id}")
@@ -311,14 +322,15 @@ def inject_one(work: Path, name: str, rule: dict[str, Any]) -> tuple[bool, str]:
     if rule["mode"] == "hang":
         rule = {**rule, "delay_sec": 26.0}
     driver.set_faults(sb["stub_root"], [rule])
+    started = time.time()
     t0 = time.monotonic()
     try:
         res = _run_emergency(name, sb, timeout=outer_timeout)
     except subprocess.TimeoutExpired:
-        return False, f"HANG (>{outer_timeout:.0f}s) in {name} [{rule['id']}]"
+        return False, f"HANG (>{outer_timeout:.0f}s) in {name} [{rule['id']}]: {_where_time_went(sb, started, time.time())}"
     elapsed = time.monotonic() - t0
     if elapsed > max_elapsed:
-        return False, f"SLOW-RECOVERY ({elapsed:.1f}s > {max_elapsed:.0f}s) in {name} [{rule['id']}]"
+        return False, f"SLOW-RECOVERY ({elapsed:.1f}s > {max_elapsed:.0f}s) in {name} [{rule['id']}]: {_where_time_went(sb, started, time.time())}"
     ok, errs = _check_post_recovery(name, sb, rule, res)
     if not ok:
         return False, f"HALF-RECOVERY in {name} [{rule['id']}] (rc={res.returncode}, {elapsed:.1f}s): {errs}"
