@@ -205,7 +205,9 @@ fn snapshot_json_contains_no_addresses_ports_or_pids() {
     assert!(json.contains("Chrome"));
     assert!(json.contains("networkservicepr"));
     let notice = snap.panel_notice.as_deref().unwrap();
-    assert!(notice.contains("等 2 个程序"), "notice={notice}");
+    // Two apps: list BOTH names explicitly without "等 2 个程序".
+    assert!(notice.contains("Chrome、Safari 还有"), "notice={notice}");
+    assert!(!notice.contains("等 2 个程序"), "notice={notice}");
     let vpn_only = snap.notice_vpn_only.as_deref().unwrap();
     assert!(vpn_only.contains("不走 Cisco VPN"), "vpn_only={vpn_only}");
     assert!(!vpn_only.contains("断线保护"), "vpn_only must not mention 断线保护: {vpn_only}");
@@ -268,6 +270,21 @@ fn choose_effective_path_prefers_user_app_responsible_and_ignores_sshd_or_launch
         }
     );
 
+    // WebKit XPC helper when responsible PID cannot be resolved (returned self /
+    // symbol missing / parent exiting): own_path is `/System/Library/.../*.xpc/...`,
+    // MUST still classify as UserApp ("Safari 或其他显示网页的程序"), NEVER System!
+    let unresolved_wk = choose_effective_exec_path(
+        Some("/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking".into()),
+        None,
+    );
+    assert_eq!(
+        classify_exec_path(unresolved_wk.as_deref().unwrap(), "com.apple.WebKit"),
+        ProcessClass::UserApp {
+            raw: "com.apple.WebKit".into(),
+            display: "Safari 或其他显示网页的程序".into(),
+        }
+    );
+
     // System daemon under launchd -> stays System via own_path.
     let sys_d = choose_effective_exec_path(
         Some("/System/Library/PrivateFrameworks/Future.framework/FutureAppleDaemon".into()),
@@ -276,6 +293,34 @@ fn choose_effective_path_prefers_user_app_responsible_and_ignores_sshd_or_launch
     assert_eq!(
         classify_exec_path(sys_d.as_deref().unwrap(), "FutureAppleDaemon"),
         ProcessClass::System("FutureAppleDaemon".into())
+    );
+}
+
+#[test]
+fn panel_notice_lists_up_to_three_app_names_before_summarizing() {
+    let mk = |apps: &[&str]| {
+        let mut s = Snapshot::default();
+        s.status = ResidualStatus::Detected;
+        s.user_display_apps = apps.iter().map(|a| (*a).to_owned()).collect();
+        s.user_flow_count = apps.len();
+        format_notice(&s, NoticeContext::VpnAndProtection).unwrap()
+    };
+    let n1 = mk(&["Safari"]);
+    assert!(n1.starts_with("Safari 还有"), "n1={n1}");
+    assert!(n1.ends_with("退出再打开它就好"), "n1={n1}");
+
+    let n2 = mk(&["Google Chrome", "Safari"]);
+    assert!(n2.starts_with("Google Chrome、Safari 还有"), "n2={n2}");
+    assert!(!n2.contains("等 2 个程序"), "n2={n2}");
+
+    let n3 = mk(&["Google Chrome", "Mail", "Safari"]);
+    assert!(n3.starts_with("Google Chrome、Mail、Safari 还有"), "n3={n3}");
+    assert!(!n3.contains("等 3 个程序"), "n3={n3}");
+
+    let n4 = mk(&["Google Chrome", "Microsoft Edge", "Visual Studio Code", "Safari"]);
+    assert!(
+        n4.starts_with("Google Chrome、Microsoft Edge、Visual Studio Code 等 4 个程序还有"),
+        "n4={n4}"
     );
 }
 

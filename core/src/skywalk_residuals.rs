@@ -497,16 +497,23 @@ pub fn format_notice(snap: &Snapshot, ctx: NoticeContext) -> Option<String> {
         NoticeContext::VpnAndProtection => "不走 Cisco VPN，断线保护也拦不住",
         NoticeContext::VpnOnly => "仍走本地网络，不走 Cisco VPN",
     };
-    if user_n == 1 {
-        Some(format!(
+    match user_n {
+        1 => Some(format!(
             "{} 还有开 AlwaysConnect 之前的旧连接，{effect}；退出再打开它就好",
             apps[0]
-        ))
-    } else {
-        Some(format!(
-            "{} 等 {} 个程序还有开 AlwaysConnect 之前的旧连接，{effect}；退出再打开它们就好",
-            apps[0], user_n
-        ))
+        )),
+        2 => Some(format!(
+            "{}、{} 还有开 AlwaysConnect 之前的旧连接，{effect}；退出再打开它们就好",
+            apps[0], apps[1]
+        )),
+        3 => Some(format!(
+            "{}、{}、{} 还有开 AlwaysConnect 之前的旧连接，{effect}；退出再打开它们就好",
+            apps[0], apps[1], apps[2]
+        )),
+        _ => Some(format!(
+            "{}、{}、{} 等 {} 个程序还有开 AlwaysConnect 之前的旧连接，{effect}；退出再打开它们就好",
+            apps[0], apps[1], apps[2], user_n
+        )),
     }
 }
 
@@ -655,15 +662,40 @@ fn is_user_app_bundle_path(path: &str) -> bool {
 /// its display name.
 pub(crate) fn classify_exec_path(path: &str, fallback_raw: &str) -> ProcessClass {
     let trimmed = path.trim();
-    // Standalone app extensions/widgets (`.appex/`) and XPC services (`.xpc/`)
-    // whose responsible process is themselves (not a foreground `.app`) are
-    // background system components the user cannot quit like a normal app.
+    // 1. User-quittable `.app` bundle (handles responsible GUI apps like
+    //    `Mail.app` / `Safari.app` owning `com.apple.WebKit.Networking`, as well
+    //    as nested helpers inside `Google Chrome.app`, `Visual Studio Code.app`).
+    if is_user_app_bundle_path(trimmed) {
+        if let Some(app_name) = outermost_app_bundle_name(trimmed) {
+            return ProcessClass::UserApp {
+                raw: fallback_raw.to_owned(),
+                display: app_name,
+            };
+        }
+    }
+    // 2. WebKit networking helper whose responsible GUI app could not be
+    //    resolved (e.g. symbol missing, returned self, or host app exiting):
+    //    its own path is `/System/Library/.../com.apple.WebKit.Networking.xpc/...`,
+    //    so it MUST be checked BEFORE `.xpc/` and `/System/Library/` so it is
+    //    NEVER silently swallowed as a system daemon (§163)!
+    let lower_path = trimmed.to_ascii_lowercase();
+    let lower_raw = fallback_raw.to_ascii_lowercase();
+    if lower_path.contains("com.apple.webkit")
+        || lower_raw == "com.apple.webkit"
+        || lower_raw.starts_with("com.apple.webkit.")
+    {
+        return ProcessClass::UserApp {
+            raw: fallback_raw.to_owned(),
+            display: "Safari 或其他显示网页的程序".to_owned(),
+        };
+    }
+    // 3. Standalone app extensions/widgets (`.appex/`) and XPC services (`.xpc/`)
+    //    whose responsible process is themselves (not a foreground `.app`) are
+    //    background system components the user cannot quit like a normal app.
     if trimmed.contains(".appex/") || trimmed.contains(".xpc/") {
         return ProcessClass::System(basename_or(trimmed, fallback_raw));
     }
-    // System directories: daemons, frameworks, CoreServices, Apple-private bins.
-    // Note: `/System/Applications/*.app` and `/System/Volumes/Preboot/Cryptexes/
-    // App/System/Applications/*.app` (Safari, Mail, Messages, etc.) are user apps!
+    // 4. System directories: daemons, frameworks, CoreServices, Apple-private bins.
     if trimmed.starts_with("/System/Library/")
         || trimmed.starts_with("/Library/Apple/")
         || trimmed.starts_with("/usr/libexec/")
@@ -673,15 +705,6 @@ pub(crate) fn classify_exec_path(path: &str, fallback_raw: &str) -> ProcessClass
         || trimmed.starts_with("/bin/")
     {
         return ProcessClass::System(basename_or(trimmed, fallback_raw));
-    }
-    // Find the outermost `.app/` bundle component (handles helper bundles nested
-    // inside Chrome/Electron/Safari frameworks, e.g. `.../Google Chrome.app/.../
-    // Google Chrome Helper.app/...` -> `Google Chrome`).
-    if let Some(app_name) = outermost_app_bundle_name(trimmed) {
-        return ProcessClass::UserApp {
-            raw: fallback_raw.to_owned(),
-            display: app_name,
-        };
     }
     let name = basename_or(trimmed, fallback_raw);
     if is_system_process(&name) {

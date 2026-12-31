@@ -485,17 +485,17 @@ struct DisplayConsistencyHarness {
         let samplePre = HelperClient.PreProtectionFlows(
             status: "detected",
             filterStateBefore: "empty",
-            userApps: ["com.apple.WebKit.Networking", "Google Chrome Helper", "Slack Helper", "Mail"],
-            userDisplayApps: ["Safari", "Google Chrome", "Slack", "Mail"],
+            userApps: ["Google Chrome Helper", "Microsoft Edge Helper", "Code Helper", "Safari"],
+            userDisplayApps: ["Google Chrome", "Microsoft Edge", "Visual Studio Code", "Safari"],
             userFlowCount: 9,
             systemProcesses: ["nsurlsessiond"],
             systemFlowCount: 2,
             unparsedPhysicalRows: 0,
             bootSession: "test-boot",
-            panelNotice: "Safari 等 4 个程序还有开 AlwaysConnect 之前的旧连接，断线保护拦不住；退出再打开它们就好",
-            noticeProtection: "Safari 等 4 个程序还有开 AlwaysConnect 之前的旧连接，断线保护拦不住；退出再打开它们就好",
-            noticeVpnAndProtection: "Safari 等 4 个程序还有开 AlwaysConnect 之前的旧连接，不走 Cisco VPN，断线保护也拦不住；退出再打开它们就好",
-            noticeVpnOnly: "Safari 等 4 个程序还有开 AlwaysConnect 之前的旧连接，仍走本地网络，不走 Cisco VPN；退出再打开它们就好"
+            panelNotice: "Google Chrome、Microsoft Edge、Visual Studio Code 等 4 个程序还有开 AlwaysConnect 之前的旧连接，断线保护拦不住；退出再打开它们就好",
+            noticeProtection: "Google Chrome、Microsoft Edge、Visual Studio Code 等 4 个程序还有开 AlwaysConnect 之前的旧连接，断线保护拦不住；退出再打开它们就好",
+            noticeVpnAndProtection: "Google Chrome、Microsoft Edge、Visual Studio Code 等 4 个程序还有开 AlwaysConnect 之前的旧连接，不走 Cisco VPN，断线保护也拦不住；退出再打开它们就好",
+            noticeVpnOnly: "Google Chrome、Microsoft Edge、Visual Studio Code 等 4 个程序还有开 AlwaysConnect 之前的旧连接，仍走本地网络，不走 Cisco VPN；退出再打开它们就好"
         )
         var settings = ProfileStore.loadAppSettings()
         // Case 0: Before first scan (preProtectionFlows == nil) -> status --json never claims "clear"
