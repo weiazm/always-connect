@@ -233,6 +233,7 @@ struct ConnectionsUITest {
         checkActionDispatch()
         checkPanelWords(HelperClient.shared)
         checkPanelReopen(HelperClient.shared)
+        checkSettingsFocus()
         checkPanelLayout()
         NetworkCardTest.run()
         UpdatePreviewRender.runChecks()
@@ -1156,6 +1157,47 @@ struct ConnectionsUITest {
         let real = PanelController(manager: client)
         check(real.lastPress() <= real.uptime() + 0.01, "the last press is never in the future")
         print("PASS the panel opens on the first click after one outside, and one click never closes and reopens it (§164)")
+    }
+
+    /// Brought forward again, Settings keeps an open sheet in focus (§165).
+    @MainActor private static func checkSettingsFocus() {
+        final class Spy: NSWindow {
+            var opened: NSWindow?
+            var calls: [String] = []
+            override var attachedSheet: NSWindow? { opened }
+            override func makeKeyAndOrderFront(_ sender: Any?) { calls.append("key") }
+            override func orderFrontRegardless() { calls.append("front") }
+        }
+        func window() -> Spy {
+            let made = Spy(contentRect: NSRect(x: 0, y: 0, width: 80, height: 60), styleMask: [.titled], backing: .buffered, defer: true)
+            made.isReleasedWhenClosed = false
+            return made
+        }
+        let settings = window(), sheet = window(), nested = window()
+        SettingsWindow.bringForward(settings)
+        check(settings.calls == ["key", "front"], "with no sheet the window itself comes forward with the focus")
+        settings.calls = []
+        settings.opened = sheet
+        SettingsWindow.bringForward(settings)
+        check(settings.calls == ["front"], "under a sheet the window comes forward without taking the focus: \(settings.calls)")
+        check(sheet.calls.last == "key", "the sheet has the focus")
+        settings.calls = []; sheet.calls = []
+        sheet.opened = nested
+        SettingsWindow.bringForward(settings)
+        check(!settings.calls.contains("key") && !sheet.calls.contains("key") && nested.calls.last == "key",
+              "the innermost sheet has the focus")
+
+        let link = SettingsLink.shared
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        open.arguments = ["30"]
+        try! open.run()
+        defer { link.process = nil; open.terminate() }
+        link.process = open
+        var activated = 0
+        link.reopen { activated += 1 }
+        check(activated == 0, "with Settings open, opening the App again leaves the focus to the settings process")
+        print("PASS opening the App again keeps the focus on the sheet in Settings (§165)")
     }
 
     /// One source for the panel and Settings, and no sentence twice (§94.4).

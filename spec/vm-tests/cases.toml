@@ -7805,6 +7805,28 @@ refs = ["DESIGN §一百六十四"]
 notes = "虚拟机 CFG-12 点掉本地网络授权窗后 272 毫秒再点图标，面板没有打开；v0.7.33 对照隔 150 毫秒十次全被吞掉。"
 
 [[case]]
+id = "UI-09"
+feature = "config-share"
+type = "regression"
+priority = "P2"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/connections-ui-test.sh"
+timeout_sec = 180
+title = "设置里开着弹窗时再次打开 App，焦点留在弹窗上（模拟）"
+run = ["scripts/connections-ui-test.sh"]
+expect = [
+  "没有弹窗时设置窗口到最前并拿到焦点",
+  "有一层或两层弹窗时，父窗口只到最前，焦点在最里层的弹窗",
+  "设置进程在运行时，菜单栏进程不抢前台",
+]
+refs = ["DESIGN §一百六十五"]
+notes = "CFG-12 在导入预览开着时 open -a，焦点被拉回父窗口，点「替换」开关没有反应。"
+
+[[case]]
 id = "WIZ-01"
 feature = "setup-wizard"
 type = "regression"

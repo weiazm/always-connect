@@ -70,8 +70,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, ObservableObject {
         }
         NSApp.activate(ignoringOtherApps: true)
         if let window {
-            window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
+            Self.bringForward(window)
             return
         }
         let window = Self.makeWindow(SettingsView())
@@ -82,6 +81,20 @@ final class SettingsWindow: NSObject, NSWindowDelegate, ObservableObject {
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
         self.window = window
+    }
+
+    /// In front of the other apps, with the focus on what can take it: a sheet
+    /// still open on the window (an import preview), else the window (§165).
+    static func bringForward(_ window: NSWindow) {
+        var target = window
+        while let sheet = target.attachedSheet { target = sheet }
+        if target === window {
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+        } else {
+            window.orderFrontRegardless()
+            target.makeKeyAndOrderFront(nil)
+        }
     }
 
     /// The window without its title line (user, 2026-11-26: "设置页的页面顶部
