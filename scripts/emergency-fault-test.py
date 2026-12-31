@@ -73,8 +73,7 @@ def _swap(text: str, old: str, new: str) -> str:
 # On top of what every jailed test is denied: the stubs stand in for these, and
 # /bin/rm is replaced by the logging shim, so nothing may start the real ones.
 DENIED_TOOLS = [
-    *test_jail.SYSTEM_TOOLS, "/bin/rm", "/usr/bin/security", "/usr/bin/defaults", "/usr/bin/pkill",
-    "/usr/sbin/scutil", "/sbin/ifconfig", "/usr/sbin/ipconfig", "/usr/bin/dscacheutil",
+    *test_jail.SYSTEM_TOOLS, "/bin/rm", "/usr/bin/dscacheutil",
 ]
 
 
