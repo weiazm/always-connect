@@ -751,23 +751,36 @@ fn parse_flow_row(line: &str) -> Option<ParsedRow<'_>> {
     };
     let port: u32 = port_str.parse().ok()?;
 
-    // After Flags: optional Local State, optional Remote State, optional Local RTT,
-    // optional Remote RTT, followed by Process.PID (which may contain spaces).
+    // After Flags: optional Local State, optional Remote State (either a known
+    // state keyword or `-`), optional Local RTT, optional Remote RTT (each `-`,
+    // `12ms`, or two tokens `0.22 ms`), followed by Process.PID (may have spaces).
     let mut cursor = flags_idx + 1;
     let mut local_state = None;
     let mut remote_state = None;
-    if cursor < tokens.len() && is_state_token(tokens[cursor].1) {
-        local_state = Some(tokens[cursor].1);
+    if cursor < tokens.len() && (is_state_token(tokens[cursor].1) || tokens[cursor].1 == "-") {
+        if tokens[cursor].1 != "-" {
+            local_state = Some(tokens[cursor].1);
+        }
         cursor += 1;
     }
-    if cursor < tokens.len() && is_state_token(tokens[cursor].1) {
-        remote_state = Some(tokens[cursor].1);
+    if cursor < tokens.len() && (is_state_token(tokens[cursor].1) || tokens[cursor].1 == "-") {
+        if tokens[cursor].1 != "-" {
+            remote_state = Some(tokens[cursor].1);
+        }
         cursor += 1;
     }
-    // Skip up to 2 optional RTT tokens (e.g. `12`, `12ms`, `0.5ms`, `-`).
+    // Skip up to 2 optional RTT entries (e.g. `12`, `12ms`, `0.5ms`, `0.22 ms`, `-`).
     for _ in 0..2 {
         if cursor < tokens.len() && is_rtt_token(tokens[cursor].1) {
+            let tok = tokens[cursor].1;
             cursor += 1;
+            if tok != "-"
+                && !has_rtt_unit_suffix(tok)
+                && cursor < tokens.len()
+                && is_rtt_unit_token(tokens[cursor].1)
+            {
+                cursor += 1;
+            }
         } else {
             break;
         }
@@ -848,6 +861,14 @@ fn is_state_token(s: &str) -> bool {
     )
 }
 
+fn has_rtt_unit_suffix(s: &str) -> bool {
+    s.ends_with("ms") || s.ends_with("us") || s.ends_with("ns") || s.ends_with('s')
+}
+
+fn is_rtt_unit_token(s: &str) -> bool {
+    matches!(s, "ms" | "us" | "ns" | "s")
+}
+
 fn is_rtt_token(s: &str) -> bool {
     if s == "-" {
         return true;
@@ -855,6 +876,7 @@ fn is_rtt_token(s: &str) -> bool {
     let body = s
         .strip_suffix("ms")
         .or_else(|| s.strip_suffix("us"))
+        .or_else(|| s.strip_suffix("ns"))
         .or_else(|| s.strip_suffix('s'))
         .unwrap_or(s);
     !body.is_empty()
@@ -1189,6 +1211,27 @@ mod tests {
         let notice = snap.panel_notice.as_deref().unwrap();
         assert!(notice.starts_with("Safari 还有"), "should count as 1 app, got: {notice}");
         assert!(!notice.contains("等 2 个程序"), "notice={notice}");
+    }
+
+    #[test]
+    fn parses_macos_27_spaced_rtt_units_without_corrupting_process_name() {
+        let iface = en_iface(0);
+        // Real macOS 27 `skywalkctl flow -n` prints RTT with a space before `ms`
+        // (e.g. `0.13 ms     0.22 ms`), plus `-` placeholders for missing state/RTT.
+        let sample = format!(
+            "Proto Local Address                                 Remote Address                                InBytes      OutBytes     InPkts/InSPkts     OutPkts/OutSPkts   SvC NetIf    Port Adv Flags             Local State  Remote State Local RTT  Remote RTT Process.PID\n\
+             tcp4  192.0.2.2.50101                               198.51.100.1.443                              1200         900          8/0                7/0                BE  {iface}     10   0 tc-qwe----------_ ESTABLISHED  ESTABLISHED  0.13 ms     0.22 ms parsecd.560\n\
+             tcp4  192.0.2.2.50102                               198.51.100.2.443                              800          600          4/0                3/0                BE  {iface}     11   0 tc-qwe----------_ ESTABLISHED  -            -           0.45 ms com.apple.geod.591\n\
+             quic4 192.0.2.2.50103                               198.51.100.3.14433                            2400         3600         12/0               14/0               BE  {iface}     14   0 tc-q------------_ MULTIPLE     -            -           -       quic-reminder-pr.888\n\
+             tcp4  192.0.2.2.50104                               198.51.100.4.443                              500          500          2/0                2/0                BE  {iface}     15   0 tc-qwe----------_ ESTABLISHED  ESTABLISHED  1.5 ms      2.8 ms  Google Chrome Helper.991\n"
+        );
+        let snap = evaluate(FilterState::Empty, parse_skywalk_flows(&sample));
+        assert_eq!(snap.status, ResidualStatus::Detected);
+        assert_eq!(snap.user_display_apps, vec!["Google Chrome".to_owned(), "quic-reminder-pr".to_owned()]);
+        assert_eq!(snap.user_flow_count, 2);
+        assert_eq!(snap.system_processes, vec!["com.apple.geod".to_owned(), "parsecd".to_owned()]);
+        assert_eq!(snap.system_flow_count, 2);
+        assert!(!snap.user_apps.iter().any(|a| a.contains("ms")));
     }
 
     #[test]
