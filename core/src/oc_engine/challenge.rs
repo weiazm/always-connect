@@ -442,6 +442,10 @@ impl Shared {
                 }
                 // Signed in. Before that the next form may still have more.
                 Form::Plain if sent => self.close_login_input(c),
+                // The prompt for the login group can be read before its form,
+                // the two come through different pipes (§181.1). Its "[a|b]:"
+                // tells it from half a line.
+                Form::Plain if c.challenge.group_menu && c.err_buffer.ends_with(b"]:") => self.observe_prompt(c),
                 Form::Plain => {}
             }
         } else if c.challenge.reply.len() >= MAX_REPLY_BYTES {
