@@ -9258,6 +9258,30 @@ refs = ["DESIGN §一百七十一"]
 notes = "2026-12-31 随机演练 CHAOS-01 seed=20270201 第 4 到 5 步：一直停在正在连接，不再连也不报错。"
 
 [[case]]
+id = "DNS-35"
+feature = "route-dns"
+type = "regression"
+priority = "P2"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:cd core && cargo test dns_forwarder"
+timeout_sec = 180
+title = "DNS 转发停止后空闲线程马上退出"
+run = [
+  "cd core && cargo test dns_forwarder",
+]
+expect = [
+  "停止后空闲线程马上退出，正在做和排队的查询照常做完",
+  "停了马上再启动不丢查询，线程数不叠加",
+  "销毁后内存马上释放；线程起不来时计数不错",
+]
+refs = ["DESIGN §一百七十二"]
+notes = "2026-12-31 长跑 20 轮，ac-dns 线程从 10 条涨到 29 条，停下 30 秒后回落。"
+
+[[case]]
 id = "EDGE-06"
 feature = "split-direct"
 type = "regression"
