@@ -107,6 +107,7 @@ def soak_run_cycle(scratch, session, cycle_index, id)
     proxy_ip = wait_until(10, "Soak cycle #{cycle_index}: proxy did not answer") do
       system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
     end
+    wait_until(10, "Soak cycle #{cycle_index}: proxy-tun route did not settle") { vm_proxy_route_tun(proxy_ip) }
     check(vm_proxy_https(scratch, PROXY_HOST, proxy_ip.to_s).zero?, "Soak cycle #{cycle_index}: proxy HTTPS failed")
     cli('drop-protection', 'on')
     cli('egress', 'set', 'on')
@@ -149,6 +150,7 @@ def soak_run_cycle(scratch, session, cycle_index, id)
     proxy_ip = wait_until(10, "Soak cycle #{cycle_index}: connected proxy did not answer") do
       system_ipv4(PROXY_HOST).find { |ip| SYNTHETIC.include?(ip) }
     end
+    wait_until(10, "Soak cycle #{cycle_index}: connected proxy-tun route did not settle") { vm_proxy_route_tun(proxy_ip) }
     check(vm_proxy_https(scratch, PROXY_HOST, proxy_ip.to_s).zero?, "Soak cycle #{cycle_index}: connected proxy HTTPS failed")
     vm_proxy_off
     cli('disconnect')

@@ -19,11 +19,19 @@ import service_cases
 import sleep_fixture
 
 
-TUNNEL_CASES = frozenset({"EGR-19", "SLP-03", "ADD-02"})
+TUNNEL_CASES = frozenset({"EGR-19", "EGR-32", "OWN-TUN-32", "SLP-03", "ADD-02"})
 
 
 def case_add_02(guest, output):
     return connected_cases._run(guest, output, "ADD-02")
+
+
+def case_egr_32(guest, output):
+    return connected_cases._run(guest, output, "EGR-32")
+
+
+def case_own_tun_32(guest, output):
+    return connected_cases._run(guest, output, "OWN-TUN-32", link_fault=True)
 
 
 def case_egr_19(guest, output):

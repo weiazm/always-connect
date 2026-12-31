@@ -99,4 +99,96 @@ def case_add_02(scratch)
   end
 end
 
-public :case_egr_19, :case_slp_03, :case_add_02
+# EGR-32: Deterministic repro of CHAOS-01 seed=20270201 step 4->5:
+# connected with drop protection on -> enable egress protection (triggers handover restart
+# into phase=Starting) -> zero-delay disable drop protection must NOT supersede the kept
+# engine's guard holder or wedge the session in state="connecting".
+def case_egr_32(scratch)
+  connected_case(scratch, 'EGR-32') do |session|
+    FileUtils.touch(File.join(session.directory, 'serve-doh'))
+    rule = vm_egress_fixture_rule('VM EGR-32 rule', [PROXY_RULE]).merge(dns: VM_DNS_HTTPS, enabled: false)
+    vm_egress_set_rules(rule)
+    rounds = []
+    begin
+      3.times do |idx|
+        cli('drop-protection', 'on')
+        cli('egress', 'set', 'off') if vm_egress_status['on'] == true
+        wait_until(20, "EGR-32 round #{idx + 1}: baseline not connected") do
+          st = cli_json('status')
+          st.dig('connection', 'state') == 'connected' && own_tun_interface &&
+            st.dig('drop_protection', 'on') == true && st.dig('egress', 'on') == false
+        end
+
+        cli('egress', 'set', 'on')
+        # Zero-delay follow-up while the handover engine is still in Starting/is_awaiting_login.
+        cli('drop-protection', 'off')
+
+        last_st = nil
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        wait_until(30, "EGR-32 round #{idx + 1}: stuck after egress-on + immediate drop-protection-off") do
+          last_st = cli_json('status')
+          last_st.dig('connection', 'state') == 'connected' && own_tun_interface &&
+            last_st.dig('drop_protection', 'on') == false &&
+            last_st.dig('drop_protection', 'holding') == false &&
+            last_st.dig('egress', 'on') == false &&
+            last_st.dig('egress', 'active') == false
+        end
+        elapsed = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2)
+        own_tun_dns(session.directory, session.options)
+        rounds << { round: idx + 1, converge_seconds: elapsed, state: last_st.dig('connection', 'state') }
+      end
+      { rounds: rounds }
+    ensure
+      cli('egress', 'set', 'off') rescue nil
+      vm_egress_set_rules rescue nil
+      cli('drop-protection', 'on') rescue nil
+    end
+  end
+end
+
+# OWN-TUN-32: Deterministic repro of CHAOS-01 seed=20270203 step 5->7:
+# connected with drop protection on -> helper restarts while physical network is down so App
+# enters reconnecting + protectedLoginRetryPending -> disabling drop protection must release PF
+# and keep reconnecting (never silently drop to disconnected via disconnect()).
+def case_own_tun_32(scratch)
+  connected_case(scratch, 'OWN-TUN-32') do |session|
+    mid_status = nil
+    after_off_status = nil
+    begin
+      cli('drop-protection', 'on')
+      VMFaults.with_fault('link-down', seconds: 10) do
+        protection_request(session.id, 'restart-helper-1')
+        wait_until(8, 'OWN-TUN-32: App did not enter reconnecting+holding after helper restart during link-down') do
+          mid_status = cli_json('status')
+          mid_status.dig('connection', 'state') == 'reconnecting' &&
+            mid_status.dig('drop_protection', 'holding') == true
+        end
+        sleep 1.2
+        cli('drop-protection', 'off')
+        wait_until(5, 'OWN-TUN-32: drop protection did not release PF') do
+          after_off_status = cli_json('status')
+          after_off_status.dig('drop_protection', 'on') == false &&
+            after_off_status.dig('drop_protection', 'holding') == false
+        end
+        check(after_off_status.dig('connection', 'state') != 'disconnected',
+              "OWN-TUN-32: disabling drop protection during protected-login retry dropped VPN to disconnected (#{after_off_status.inspect})")
+      end
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      wait_until(35, 'OWN-TUN-32: VPN did not reconnect after link restored with drop protection off') do
+        st = cli_json('status')
+        st.dig('connection', 'state') == 'connected' && own_tun_interface &&
+          st.dig('drop_protection', 'on') == false &&
+          st.dig('drop_protection', 'holding') == false
+      end
+      elapsed = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2)
+      own_tun_dns(session.directory, session.options)
+      { mid_state: mid_status&.dig('connection', 'state'),
+        after_drop_off_state: after_off_status&.dig('connection', 'state'),
+        reconnect_seconds: elapsed }
+    ensure
+      cli('drop-protection', 'on') rescue nil
+    end
+  end
+end
+
+public :case_egr_19, :case_egr_32, :case_own_tun_32, :case_slp_03, :case_add_02

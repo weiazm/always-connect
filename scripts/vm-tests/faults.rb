@@ -1163,7 +1163,7 @@ module VMFaults
           route_if.call(target_router) == expected_router_if
         end
         if mode == 'other-router'
-          verify(route_if.call(@gateway) == @interface, 'The first router left the original interface')
+          VMFaults.poll(10, 'The first router left the original interface') { route_if.call(@gateway) == @interface }
         end
         if rank == 'primary' && !default_route.first&.start_with?('utun')
           VMFaults.poll(8, 'The direct default route did not move to the second interface') do

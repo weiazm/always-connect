@@ -294,6 +294,7 @@ def vm_egress_fixture_rule(name, rules); {{ name: name, rules: rules, countries:
 def vm_egress_set_rules(*_rules); end
 def vm_proxy_on; $proxy_on = true; end
 def vm_proxy_off; $proxy_on = false; end
+def vm_proxy_route_tun(_ip); 'utun9'; end
 def vm_proxy_https(_scratch, _host, _ip); 0; end
 def system_ipv4(host); host == OWN_TUN_NAME ? [IPAddr.new(OWN_TUN_ANSWER)] : [IPAddr.new('198.19.128.1')]; end
 def vm_dns_events(_dir, _name); []; end
