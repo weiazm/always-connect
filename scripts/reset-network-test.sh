@@ -692,7 +692,8 @@ GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c
         [ "$rc" = 124 ] || { echo "FAIL run_bounded expected 124, got $rc"; exit 1; }
     fi
     elapsed=$(( $(date +%s) - t0 ))
-    [ "$elapsed" -le 4 ] || { echo "FAIL run_bounded took ${elapsed}s (>4s)"; exit 1; }
+    # Child sleeps 20s; 8s still distinguishes timeout from hang under 4-worker Intel CI load.
+    [ "$elapsed" -le 8 ] || { echo "FAIL run_bounded took ${elapsed}s (>8s)"; exit 1; }
     # capture_bounded (with temp dir) must also return 124 promptly without blocking on an open pipe.
     t0=$(date +%s)
     if capture_bounded 1 cap "" /bin/bash -c 'trap "" TERM; sleep 20'; then
@@ -702,7 +703,7 @@ GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c
         [ "$rc" = 124 ] || { echo "FAIL capture_bounded expected 124, got $rc"; exit 1; }
     fi
     elapsed=$(( $(date +%s) - t0 ))
-    [ "$elapsed" -le 4 ] || { echo "FAIL capture_bounded took ${elapsed}s (>4s)"; exit 1; }
+    [ "$elapsed" -le 8 ] || { echo "FAIL capture_bounded took ${elapsed}s (>8s)"; exit 1; }
     # Disk-full simulation (RESET_TMP=""): pipe+read -t mode MUST stay strictly bounded too!
     RESET_TMP=""
     capture_bounded 2 echo-ok "" /bin/echo "diskless-ok"
@@ -717,7 +718,7 @@ GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c
         [ "$rc" = 124 ] || { echo "FAIL diskless capture_bounded expected 124, got $rc"; exit 1; }
     fi
     elapsed=$(( $(date +%s) - t0 ))
-    [ "$elapsed" -le 4 ] || { echo "FAIL diskless capture_bounded took ${elapsed}s (>4s)"; exit 1; }
+    [ "$elapsed" -le 8 ] || { echo "FAIL diskless capture_bounded took ${elapsed}s (>8s)"; exit 1; }
     t0=$(date +%s)
     if capture_err_bounded 2 pipe-err-hang /bin/bash -c 'trap "" TERM; sleep 20'; then
         echo 'FAIL diskless capture_err_bounded returned 0 on hung child'; exit 1
@@ -726,7 +727,7 @@ GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c
         [ "$rc" = 124 ] || { echo "FAIL diskless capture_err_bounded expected 124, got $rc"; exit 1; }
     fi
     elapsed=$(( $(date +%s) - t0 ))
-    [ "$elapsed" -le 4 ] || { echo "FAIL diskless capture_err_bounded took ${elapsed}s (>4s)"; exit 1; }
+    [ "$elapsed" -le 8 ] || { echo "FAIL diskless capture_err_bounded took ${elapsed}s (>8s)"; exit 1; }
     # Review #6a: fast non-newline output (e.g. curl -w '%{http_code}' -> "200")
     # must NEVER interleave with PID control lines in diskless pipe mode.
     for iter in $(seq 1 20); do
@@ -780,7 +781,8 @@ GOT_TIMEOUT=$(ALWAYSCONNECT_RESET_CMD_TIMEOUT="a[\$(touch '$PWN')]" /bin/bash -c
         fi
         [ -n "$dpid" ] && command kill -KILL "$dpid" 2>/dev/null || true
         [ "$rc" = 124 ] || { echo "FAIL diskless D-state expected rc=124, got $rc"; exit 1; }
-        [ "$elapsed" -le 3 ] || { echo "FAIL diskless D-state took ${elapsed}s (>3s)"; exit 1; }
+        # Child sleeps 20s; 8s still distinguishes non-blocking D-state return from wait hang.
+        [ "$elapsed" -le 8 ] || { echo "FAIL diskless D-state took ${elapsed}s (>8s)"; exit 1; }
         [ "$sub_alive" = 0 ] || { echo "FAIL diskless D-state left orphan subshell pid=$sub_pid"; exit 1; }
     )
     # Wall-clock ($SECONDS) ceiling under slow/loaded ticks: even when every 0.1s/0.02s
@@ -1023,7 +1025,7 @@ def case(job):
     # The diskless watcher may still be finishing terminate_tree after capture_pipe_read
     # returns early on integer $SECONDS ticks (e.g. took=1.1s); poll up to a total deadline
     # from t0 instead of a fixed sleep after took.
-    deadline = t0 + (9.0 if ps == "hangs" else 4.5)
+    deadline = t0 + (11.0 if ps == "hangs" else 8.0)
     left = [k for k, p in pids.items() if alive(p)]
     while left != want and time.monotonic() < deadline:
         time.sleep(0.1)
@@ -1031,13 +1033,16 @@ def case(job):
     for p in pids.values():
         try: os.kill(p, signal.SIGKILL)
         except ProcessLookupError: pass
-    limit = 4.5 if ps != "hangs" else 7.0
+    # Intel CI runs 4 parallel local-checks workers, which pushed ps=ok to 5.2s (<1s over
+    # 4.5s); without a working timeout the child sleeps 60s, so 8s/10s still clearly
+    # separates bounded timeout from a hang while keeping rc=124 and alive==want strict.
+    limit = 8.0 if ps != "hangs" else 10.0
     if (d / "rc").read_text() != "rc=124\n" or left != want or took > limit:
         return f"FAIL {label}: {(d / 'rc').read_text().strip()} alive={left} took={took:.1f}s"
 jobs = [(s, v, f, disk, ps) for s, v in (("reset-network.sh", "RESET_TMP"), ("uninstall.sh", "UNINST_TMP"))
         for f in ("run_bounded", "capture_bounded", "capture_err_bounded") for disk in (True, False)
         for ps in ("ok", "fails", "hangs") if disk or f != "run_bounded"]
-with ThreadPoolExecutor(6) as pool:
+with ThreadPoolExecutor(3) as pool:
     bad = [r for r in pool.map(case, jobs) if r]
 if bad: sys.exit("\n".join(bad))
 print(f"PASS process trees end on timeout, also without a process table ({len(jobs)} cases)")

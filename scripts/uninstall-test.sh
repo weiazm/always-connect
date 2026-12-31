@@ -540,15 +540,27 @@ for mode in ("file", "diskless"):
     gpid = int(grand_pid_file.read_text().strip()) if grand_pid_file.exists() else None
     alive = False
     if gpid:
-        time.sleep(0.2)
-        try:
-            os.kill(gpid, 0)
-            alive = True
-            os.kill(gpid, signal.SIGKILL)
-        except ProcessLookupError:
-            alive = False
+        # In diskless mode watch_diskless_child finishes terminate_tree asynchronously;
+        # poll briefly instead of a single 0.2s sleep (grandchild sleeps 60s if unkilled).
+        poll_end = time.monotonic() + 3.0
+        while True:
+            try:
+                os.kill(gpid, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+                break
+            if time.monotonic() >= poll_end:
+                break
+            time.sleep(0.1)
+        if alive:
+            try:
+                os.kill(gpid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
     assert "RC=124" in out, f"{mode}: expected RC=124, got {out!r} (stderr={res.stderr!r})"
-    assert elapsed < 5.0, f"{mode}: timeout took too long ({elapsed:.1f}s)"
+    # Mock reset sleeps 60s; 8s still distinguishes bounded timeout from hang on loaded Intel CI.
+    assert elapsed < 8.0, f"{mode}: timeout took too long ({elapsed:.1f}s)"
     assert "STEP_1_PF_CLEARED" in out and "STEP_2_WAITING" in out, (
         f"{mode}: partial progress output was lost on timeout: {out!r}"
     )
@@ -595,7 +607,8 @@ elapsed2 = time.monotonic() - t0
 assert res2.returncode == 0, f"diskless watchdog check failed: {res2.stdout!r} {res2.stderr!r}"
 assert "DSTATE_RC=124" in res2.stdout, f"expected DSTATE_RC=124, got {res2.stdout!r}"
 assert "SUB_ALIVE=0" in res2.stdout, f"D-state left orphan watch_diskless_child subshell: {res2.stdout!r}"
-assert elapsed2 < 6.0, f"D-state check took too long ({elapsed2:.1f}s)"
+# 15 fast commands + D-state sleep 20s check; 12s still separates timeout from a 20s hang.
+assert elapsed2 < 12.0, f"D-state check took too long ({elapsed2:.1f}s)"
 print(f"  PASS diskless watchdog: zero orphan sleep, zero orphan subshell on D-state ({elapsed2:.1f}s)")
 
 # Wall-clock ($SECONDS) ceiling under slow/loaded ticks: even when every `sleep 0.1`
