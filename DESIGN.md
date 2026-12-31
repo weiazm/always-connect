@@ -8395,7 +8395,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - **R2-11C（断开状态下后台服务崩溃仅重试一次）**：
   - 原因：`scheduleRestartRecovery(wasActive: false)` 原把 `awaitingRestartRecovery` 置为 `false`，导致第 0 次 2 秒尝试超时后第 1～5 次重试全部被 `guard self.awaitingRestartRecovery` 提前截断，未连 VPN（如仅开分流代理或断开封网态）时服务稍晚拉起就永远停在未连接。
   - 做法：拆分 `restartRecoveryPending`（控制最多 6 次有界重试，收到应答或重试耗尽后清零）与 `awaitingRestartRecovery`（仅 `wasActive == true` 时屏蔽服务初连的 `disconnected` 推送）。断开态服务崩溃也会持续重试至服务应答，自动 `markHelperReachable()` 并 `pushDirectDomains()` 恢复分流代理/出口保护，且绝不自动连回 VPN。
-- **验证级别**：Rust 单测（`core/src/oc_engine/recovery_tests.rs::idle_exit_step_retries_route_ledger_and_bounds_exit_when_pf_is_clear`）、生产 Swift 接线单测（`core/scripts/on-demand-wiring.py` / `scripts/on-demand-test.sh`）与 `QuitRecovery.Phase` 编译单测（`scripts/helper-installer-test.sh`），去掉修复前均确认失败。
+- **验证级别**：Rust 单测（`core/src/oc_engine/recovery_tests.rs::idle_exit_step_retries_route_ledger_and_bounds_exit_when_pf_is_clear`）、生产 Swift 接线单测（`core/scripts/on-demand-wiring.py` / `scripts/on-demand-test.sh`）与 `QuitRecovery.Phase` 编译单测（`scripts/helper-installer-test.sh`），去掉修复前均确认失败。R2-11C 另由 `SVC-25`（`scripts/service-restart-sync-test.sh`）真正跑完重试：前三次没有回应时继续问，一直没有回应时问 6 次后停下；去掉修复后只问 1 次而失败。
 
 ### 153.4 升级后未更新后台服务时不复用旧版救急脚本（低项 4）
 - **现象与原因**：`RootBootstrap.recoverScript` 为兼容磁盘满与移动 App（§140.3、§140.5）总是优先执行已装在 `/Library/Application Support/AlwaysConnect/network-fallback/reset-network.sh` 的 root 私有脚本；升级 App 后尚未更新后台服务时，该脚本仍是旧版本（缺少新版救急修复），而新 App 包内已有新版脚本。
@@ -8406,7 +8406,7 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - `scripts/uninstall.sh`：root（`id -u == 0`）不再读取 `ALWAYSCONNECT_UNINSTALL_ROOT` / `ALWAYSCONNECT_UNINSTALL_HOME`，与 `ALWAYSCONNECT_RESET_CMD_TIMEOUT` 保持同一护栏（R4-C1）。
 - `Sources/Helper/HelperDaemon+Handover.swift`：`ALWAYSCONNECT_DEBUG_CHILD_OUTPUT` 限制为仅 `TestSeam.isActive`（非 root 测试模式）生效，且 `shutdownFinish` 同步清空 `enginePasswords` 与 `pendingConnectPasswords`（R4-C2）。
 - `scripts/dev-helper.sh`：手动 `sudo dev-helper.sh install`（无 `--verified-snapshot`）的快照在 `codesign --verify --strict --deep` 之前补齐外部符号链接拒止、`chown -R root:wheel` 与 `chmod -R go-w`（R4-C5）。
-- **验证级别**：脚本级与编译单测（`scripts/uninstall-test.sh`、`scripts/helper-installer-test.sh`、`scripts/network-fallback-test.sh` 与 `scripts/build-local.sh`，去掉修复前均确认失败）。
+- **验证级别**：脚本级与编译单测（`scripts/uninstall-test.sh`、`scripts/network-fallback-test.sh` 与 `scripts/build-local.sh`，去掉修复前均确认失败）。R4-C2 由 `SEC-10`（`scripts/session-test.sh service-stop-forgets-passwords`）真跑：非测试环境不理会调试变量，停止时三处密码都清空；去掉修复后失败。原来的源码文字检查已删除。
 
 ## 一百五十五、第二轮用户路径对照修复：新旧升级混用、断线保护/出口连点竞态与跨重启令牌（2026-12-30）
 

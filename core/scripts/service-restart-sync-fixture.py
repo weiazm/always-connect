@@ -21,6 +21,16 @@ def declaration(source: str, prefix: str, *, optional: bool = False) -> str:
     return source[idx:end]
 
 
+def on_test_clock(source: str) -> str:
+    """The recovery's own waits run on the harness clock instead of real time."""
+    for seconds in ('2', '5'):
+        wait = f'DispatchQueue.main.asyncAfter(deadline: .now() + {seconds})'
+        if source.count(wait) != 1:
+            raise SystemExit(f'Expected one {seconds} s wait in scheduleRestartRecovery')
+        source = source.replace(wait, f'self.recoveryAfter({seconds})')
+    return source
+
+
 members = [
     declaration(client_src, 'func resetConnection()', optional=True),
     declaration(client_src, 'func cancelServiceSync()', optional=True),
@@ -33,7 +43,7 @@ members = [
     declaration(client_src, 'func networkResetFinished('),
     declaration(client_src, 'private func performHelperInstall('),
     declaration(client_src, 'func waitUntilServiceAnswers(', optional=True),
-    declaration(client_src, 'func scheduleRestartRecovery(wasActive: Bool, attempt: Int = 0)'),
+    on_test_clock(declaration(client_src, 'func scheduleRestartRecovery(wasActive: Bool, attempt: Int = 0)')),
     declaration(client_src, 'private func recoverAfterInterruption(wasActive: Bool)'),
 ]
 
@@ -210,6 +220,8 @@ final class HelperClient {
     var pushDirectDomainsCalls = 0
     var probeUnavailableCalls = 0
     var scheduledDelays: [(TimeInterval, () -> Void)] = []
+    var recoverySteps: [(TimeInterval, () -> Void)] = []
+    func recoveryAfter(_ delay: TimeInterval, _ work: @escaping () -> Void) { recoverySteps.append((delay, work)) }
     var statusResponses: [AskOutcome<(Int, String)>] = []
     var heldResponses: [AskOutcome<Bool>] = []
     var serviceMark = ServiceMark(losses: 0)
