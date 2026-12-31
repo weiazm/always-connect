@@ -28,13 +28,6 @@ enum NetworkReset {
         case unknown
     }
 
-    /// Decision for resuming work that was held off while `resettingNetwork` was true (§161).
-    enum CancelResumeAction: Equatable {
-        case none
-        case scheduleRestartRecovery(wasActive: Bool)
-        case resumeLogin
-    }
-
     static let executionMarker = RootBootstrap.recoverExecutionMarker
     /// Default authorization timeout for interactive CLI `alwaysconnect recover`
     /// when no explicit `timeout` is given (strictly under ControlServer's 120 s cap).
@@ -173,35 +166,6 @@ enum NetworkReset {
             }
         }
         timer.resume()
-    }
-
-    /// Pure decision for resuming blocked auto-reconnect after `networkResetCancelled()` (§161).
-    static func cancelResumeAction(
-        restartRecoveryPending: Bool,
-        helperAvailable: Bool,
-        awaitingRestartRecovery: Bool,
-        isDisconnected: Bool,
-        isWaitingForNetwork: Bool,
-        loginIntentActive: Bool,
-        preparingEngine: Bool,
-        pendingProtectedStart: Bool,
-        protectedLoginRetryPending: Bool,
-        endingApp: Bool,
-        gatewayTrustFailed: Bool,
-        authRefused: Bool,
-        onDemandPermits: Bool
-    ) -> CancelResumeAction {
-        guard !endingApp, !authRefused else { return .none }
-        let wasActive = awaitingRestartRecovery || !isDisconnected || loginIntentActive
-        if restartRecoveryPending || (!helperAvailable && wasActive) {
-            return .scheduleRestartRecovery(wasActive: wasActive)
-        }
-        if loginIntentActive && (isDisconnected || isWaitingForNetwork)
-            && !preparingEngine && !pendingProtectedStart && !protectedLoginRetryPending
-            && !gatewayTrustFailed && onDemandPermits {
-            return .resumeLogin
-        }
-        return .none
     }
 
     /// Distinguishes "recovery script actually started running" from pre-run

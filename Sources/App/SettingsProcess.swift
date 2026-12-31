@@ -185,6 +185,7 @@ final class SettingsLink {
         case "dropProtectionChanged": client.dropProtectionChanged()
         case "credentialsChanged": client.credentialsChanged()
         case "loginCertificateChanged": client.credentialsChanged(certificateChanged: true)
+        case "loginSettingsSaved": client.loginSettingsSaved()
         case "onDemandChanged": client.onDemandSettingsChanged()
         case "connect": reply(id, client.connectWithStoredCredentials(manual: true) ? "1" : "0"); return
         case "refreshStatus": client.refreshStatus()

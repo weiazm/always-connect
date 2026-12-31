@@ -2758,6 +2758,28 @@ expect = [
 refs = ["DESIGN §160", "DESIGN §23"]
 notes = "CHAOS-01 第 14 步暴露：CertificateRelay.stop 异步关 NWListener 且 EADDRINUSE 零重试，叠加 startStoredConnection 准备中单飞缺口，导致断开即重连或短暂端口冲突时卡死在未连接"
 
+[[case]]
+id = "OWN-31"
+feature = "own-connection"
+type = "regression"
+priority = "P0"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/login-continuity-test.sh"
+timeout_sec = 300
+title = "登录被换服务器、恢复网络、保存账号、关开保护或服务重启打断后，总有人接着往下走（模拟）"
+run = ["scripts/login-continuity-test.sh"]
+expect = [
+  "操作两两、三三紧挨着排列：显示正在连接就有人在推进；要连的最终连上或写明原因，封着网时带上恢复直连的办法",
+  "用户断开后不会连回来；没有允许放开的操作时封网不放开；断线保护关着时不封网",
+  "被拒的密码不再试；同一次登录手机只响一次",
+]
+refs = ["DESIGN §175", "DESIGN §173", "DESIGN §155"]
+notes = "排查发现：点连接后几秒内打开「恢复网络」再取消，后台服务的答复被丢掉，面板一直显示正在连接，网可能已经封住，再点连接也没用；另有换服务器、保存账号、强制恢复取消、服务崩溃后重连失败四处同类漏洞"
+
 # ───────────────────────── 分流代理 split-proxy ─────────────────────────
 
 [[case]]

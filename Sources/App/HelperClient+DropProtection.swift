@@ -8,32 +8,20 @@ extension HelperClient {
     /// (§26.19).
     func dropProtectionChanged() {
         if AppRole.isSettings { SettingsLink.shared.send("dropProtectionChanged"); return }
+        let facts = loginFacts()  // before anything is cancelled (§175)
         resetGatewayPreparation()
         updateEgressMonitoring()
         syncPreProtectionNotice()
         if !ProfileStore.loadAppSettings().isDropProtectionOn {
-            // A login still waiting for the service or the network. Turning
-            // protection off opens the network; it does not take the
-            // connection back (§173).
-            let waiting = pendingProtectedStart != nil || protectedLoginRetryPending
-            let goesOn = waiting && loginIntentActive && !gatewayTrustFailed && onDemand.permitsConnection()
-            if waiting && !goesOn { disconnect() }
             rejectedLoginHeld = false
             loginProtectionNotice = nil
-            if goesOn {
-                cancelProtectedLoginRetry()
-                pendingProtectedStart = nil
-                watchLogin("stopped")
-                continueWithoutProtection()
-                return
-            }
-            // One already preparing its relay goes on by itself.
-            if state == .disconnected && !preparingEngine { loginIntentActive = false }
-        } else if state != .connected, loginIntentActive || state != .disconnected {
+            // A login still waiting for the service or the network goes on
+            // without the hold; one already preparing its relay goes on by
+            // itself. Turning protection off never takes the connection back (§173).
+            if continueLogin(after: .protectionOff, facts: facts) { return }
+        } else if continueLogin(after: .protectionOn, facts: facts) {
             // A previously unprotected login cannot keep running on an unverified path.
             // Applying the login barrier precedes the engine's next authentication.
-            cancelProtectedLoginRetry()  // an unprotected wait would swallow this start
-            _ = connectWithStoredCredentials()
             return
         }
         pushDropProtection { [weak self] in self?.refreshAfterDropSetting() }
@@ -43,27 +31,35 @@ extension HelperClient {
     /// disconnect in between, so the service keeps the saved session and the
     /// phone is not asked twice. Counts as a waiting login until then, and
     /// asks again while the service does not answer (it may be restarting).
-    private func continueWithoutProtection() {
+    func continueWithoutProtection() {
+        dropLoginSteps()
         guard let delay = protectedLoginRetry.wait(for: .service, start: .automatic) else { return }
         let session = sessions.start()
+        loginSession = session
         let current = { [weak self] () -> Bool in
             guard let self else { return false }
             return self.sessions.isCurrent(session) && self.protectedLoginRetryPending && self.loginIntentActive
                 && !self.endingApp && !self.resettingNetwork && !self.gatewayTrustFailed && self.onDemand.permitsConnection()
         }
+        // No timer stands behind this wait any more: it must not look alive.
+        let outdated = { [weak self] in
+            guard let self else { return }
+            if self.sessions.isCurrent(session) { self.cancelProtectedLoginRetry() }
+            self.continueLogin(after: .late)
+        }
         pushDropProtection { [weak self] in
             self?.refreshAfterDropSetting()
-            guard current() else { return }
+            guard current() else { outdated(); return }
             self?.fetchNetworkHeld { [weak self] held in
-                guard let self, current() else { return }
+                guard current(), let self else { outdated(); return }
                 if let held {
                     if self.state == .disconnected { self.networkHeld = held }
                     self.cancelProtectedLoginRetry()
-                    _ = self.startStoredConnection()
+                    if !self.startStoredConnection(allowLookup: self.loginAllowsLookup) { self.stopLogin(nil) }
                     return
                 }
                 let timer = DispatchWorkItem { [weak self] in
-                    guard let self, current() else { return }
+                    guard current(), let self else { outdated(); return }
                     _ = self.protectedLoginRetry.timerFired(physicalReady: true)
                     self.continueWithoutProtection()
                 }

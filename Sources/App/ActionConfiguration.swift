@@ -21,6 +21,7 @@ extension ActionDispatcher {
 
     static func setConfig(_ key: String, value: String, source: Source, finish: @escaping (Reply) -> Void) {
         var profile = ProfileStore.loadProfile()
+        let selected = profile.server
         var settings = ProfileStore.loadAppSettings()
         let oldSettings = settings
         let on = switchValue(value)
@@ -126,6 +127,7 @@ extension ActionDispatcher {
             }
             profile.servers = entries
             guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
+            if profile.server != selected { HelperClient.shared.loginSettingsSaved() }
         case "local.server_list" where source == .ui:
             guard let edit = decode(ServerListEdit.self, value) else { finish(invalid); return }
             profile.servers = edit.entries
@@ -134,6 +136,7 @@ extension ActionDispatcher {
                 profile.dismissedCisco.append(entry)
             }
             guard ProfileStore.saveProfile(profile) else { finish(.failure("failed", ProfileStore.lastSaveFailure ?? "保存设置失败。")); return }
+            if profile.server != selected { HelperClient.shared.loginSettingsSaved() }
         case "local.login_certificate" where source == .ui:
             if value == "null" { settings.clientCertificate = nil }
             else if let certificate = decode(String.self, value) { settings.clientCertificate = certificate }

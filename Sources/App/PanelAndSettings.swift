@@ -265,7 +265,7 @@ struct PanelView: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let error = manager.lastError, manager.stoppedLogin == nil {
+            if let error = manager.lastError, manager.stoppedLogin == nil, error != manager.loginProtectionNotice {
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(.red)

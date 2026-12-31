@@ -8,6 +8,8 @@ import Foundation
 // MARK: - Stand-ins for the App pieces that talk to the service
 
 final class HelperClient {
+    var loginSettingsSaves = 0
+    func loginSettingsSaved() { loginSettingsSaves += 1 }
     enum State { case disconnected, connected }
     static let shared = HelperClient()
     var state = State.disconnected

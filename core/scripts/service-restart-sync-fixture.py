@@ -64,6 +64,7 @@ struct AppSettings {
     var activeProxyRoutes: [String] = []
     var proxiesPaused: Bool = false
     var egressProtection: EgressProtection?
+    var isDropProtectionOn = true
 }
 
 enum ProfileStore {
@@ -192,6 +193,12 @@ final class HelperClient {
     var rejectedLoginHeld = false
     var preparingEngine = false
     var loginIntentActive = false
+    // The login side of §175 has its own fixture (login-continuity-test.sh).
+    enum LoginTurn { case late, recovered }
+    var loginSettled = false, sessionLostWithService = false
+    func dropLoginIntent() { loginIntentActive = false }
+    func continueLogin(after turn: LoginTurn) {}
+    func pushDropProtection(completion: @escaping () -> Void) { completion() }
     var loginProtectionNotice: String?
     var helperUnresponsive = false
     var helperAvailable = true

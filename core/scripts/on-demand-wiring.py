@@ -30,7 +30,7 @@ def block(text, marker):
 methods = [
     'func setupOnDemandDisconnection()', 'func verifyOnDemandIdle(',
     'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'enum AskOutcome<Value>', 'func ask<Value>(', 'func askDetailed<Value>(', 'func retire(', 'func scheduleRestartRecovery(', 'func recoverAfterInterruption(',
-    'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'func protectedLoginPreviousStopFinished()', 'private func scheduleProtectedLoginRetry(',
+    'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'func protectedLoginPreviousStopFinished()', 'func scheduleProtectedLoginRetry(',
     'func onDemandSettingsChanged()', 'func prepareForForcedRestore()',
     'func forcedRestoreAbandoned()', 'func forcedRestoreDone(', 'func disconnectByUser()',
     'func prepareForNetworkReset()', 'func networkResetCancelled()', 'func networkResetFinished(',
@@ -41,8 +41,8 @@ methods = [
     'func watchLogin(', 'var loginAwaitsEngine:', 'func loginStepFailed(',
     'static func ownLoginError(', 'func clearOwnLoginError(', 'private func updateOwnLoginError(',
     'func refreshStatus()', 'func refreshHeld()', 'func resumeOwnSessionIfOrphaned(',
-    'func dropProtectionChanged()', 'private func continueWithoutProtection()',
-    'func updateNetworkHeld(for', 'func applyCredentialsToRunningSession(',
+    'func dropProtectionChanged()', 'func continueWithoutProtection()',
+    'func updateNetworkHeld(for', 'func applyCredentialsToRunningSession(', 'func whenOwnEngineStopped(', 'func retryLoginLater()',
 ]
 body = '\n'.join(block(source, marker) for marker in methods)
 body += '\n' + next(line for line in source.splitlines() if 'static let servicePatience' in line)
@@ -53,8 +53,6 @@ body = body.replace('func startStoredConnection(allowLookup:', 'func exerciseSto
 body = body.replace('private func updateOwnLoginError(', 'func updateOwnLoginError(', 1)
 readiness = block((root / 'Sources/App/LoginGatewayPreparation.swift').read_text(), 'enum LoginGatewayReadiness')
 readiness += '\n' + block(source, 'struct ReachedGateway')
-network_reset_src = (root / 'Sources/App/NetworkReset.swift').read_text()
-readiness += '\nenum NetworkReset {\n' + block(network_reset_src, 'enum CancelResumeAction') + '\n' + block(network_reset_src, 'static func cancelResumeAction(') + '\n}'
 panel_action = block((root / 'Sources/App/PanelAndSettings.swift').read_text(), 'private var primaryButton:')
 assert 'manager.loginGatewayReadiness' not in panel_action
 assert 'onStart()' in panel_action and 'ProtectedLoginNotice.preparingGateway' in panel_action
@@ -124,6 +122,7 @@ enum ProfileStore {
         lastUpdatingEgress = updatingEgress
     }
     static func loadProfile() -> Profile { profile }
+    static func saveProfile(_ value: Profile) { profile = value }
     static var username: String? = "fixture-user"
     static func loadUsername() -> String? { username }
 }
@@ -275,7 +274,10 @@ final class Proxy {
 }
 final class Client {
     enum State: Int { case disconnected, connecting, authenticating, awaitingApproval, connected, reconnecting }
-    var state = State.disconnected
+    /// A session set up by a test counts as the user's, as one found at launch does.
+    var state = State.disconnected {
+        didSet { if state != .disconnected && sessions.untouched { loginIntentActive = true } }
+    }
     var networkHeld = false
     var endingApp = false
     var protectsDrops: Bool { ProfileStore.loadAppSettings().isDropProtectionOn }
@@ -296,7 +298,11 @@ final class Client {
     var loginWatchRetrying = false
     var loginStepFailure: String?
     var splitWarning: String?
-    var loginIntentActive = false
+    var loginIntentActive = false, loginSettled = false, loginSession: UInt64 = 0, loginAllowsLookup = false, loginAnswerDue = false
+    var loginStart = ProtectedLoginStart.automatic, loginStartUnfinished = false, loginLookupEnds = DispatchTime.now()
+    var sessionLostWithService = false, sessionStopExpected = false, loginReachedEngine = false, sessionRestarting = false
+    var serverSwitchDeferred = false, engineAccepted = false
+    func fetchSessionInfo(completion: @escaping ((Int, Int)?) -> Void) { completion((1, 0)) }
     var gatewayTrustFailed = false
     var rejectedLoginHeld = false
     let loginPreparation = LoginGatewayPreparation()
@@ -415,7 +421,9 @@ final class Client {
     func startStoredConnection(allowLookup: Bool = false, start: ProtectedLoginStart = .automatic,
                                retry: Bool = false) -> Bool {
         if exerciseCommonLogin { return exerciseStoredConnection(allowLookup: allowLookup, start: start, retry: retry) }
-        _ = sessions.start()
+        loginIntentActive = true
+        loginSession = sessions.start()
+        preparingEngine = true
         starts += 1
         proxy.code = 1
         return true
@@ -652,7 +660,8 @@ final class ViewLifecycle {
             check(restore.starts == 0, "forced restore forwards the service's raw state without declaring idle")
             restore.proxy.code = Client.State.disconnected.rawValue
             restore.refreshStatus()
-            check(restore.starts == 1, "the service observation and recovery callback reach Rust")
+            // The restore ran after the click and wins, as with 恢复网络 (§175).
+            check(restore.starts == (finished ? 0 : 1), "a connect behind the dialog follows its cancellation, not its completion")
         }
         let delayed = Client()
         delayed.proxy.blocked = true
@@ -839,7 +848,7 @@ final class ViewLifecycle {
             let probe = direct.loginPreparation
             check(probe.directLogin && probe.checks == 1, "unprotected login probes once")
             let finish = probe.done
-            if outcome == "cancel" { direct.resetGatewayPreparation() }
+            if outcome == "cancel" { direct.disconnect() }
             probe.landing = outcome == "ordinary" ? nil : "node.example:8443"
             probe.phase = outcome == "reject" ? .certificateRejected : outcome == "timeout" ? .timedOut : .ready
             finish?()
@@ -1613,7 +1622,7 @@ final class ViewLifecycle {
         setProtection(refused, false)
         answerHeld(refused)
         DispatchQueue.main.pass(60)
-        check(refused.starts == 0 && !refused.loginIntentActive && !refused.proxy.held && !refused.protectedLoginRetryPending,
+        check(refused.starts == 0 && !refused.proxy.held && !refused.protectedLoginRetryPending,
               "§173: a refused password is not tried again")
         let untrusted = recovering()
         PhysicalNetwork.available = true
@@ -1621,7 +1630,7 @@ final class ViewLifecycle {
         setProtection(untrusted, false)
         answerHeld(untrusted)
         DispatchQueue.main.pass(60)
-        check(untrusted.starts == 0 && !untrusted.loginIntentActive && !untrusted.proxy.held, "§173: nor after a rejected certificate")
+        check(untrusted.starts == 0 && !untrusted.protectedLoginRetryPending && !untrusted.proxy.held, "§173: nor after a rejected certificate")
         for stopFirst in [true, false] {
             let stopped = recovering()
             PhysicalNetwork.available = true
@@ -1679,4 +1688,6 @@ final class ViewLifecycle {
 '''
 for key, value in [('CALLBACKS', callbacks), ('METHODS', body), ('DISAPPEAR', disappear), ('EDITOR_FILL_BODY', fill_methods), ('LOGIN_GATEWAY_READINESS', readiness), ('PROTECTED_NOTICE', block((root/'Sources/Shared/HelperXPC.swift').read_text(), 'enum ProtectedLoginNotice'))]:
     fixture = fixture.replace(key, value)
-output.write_text(fixture)
+# The whole of §175, on this fixture's client.
+continuity = (root / 'Sources/App/HelperClient+LoginContinuity.swift').read_text().replace('extension HelperClient', 'extension Client')
+output.write_text(fixture + continuity.replace('import Foundation', '', 1))

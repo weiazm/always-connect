@@ -107,6 +107,9 @@ final class HelperClient {
     var endingApp = false
     var resettingNetwork = false
     func updateHoldReminder() {}
+    var stopUnconfirmed = false
+    func disconnect() {}
+    var later: [() -> Void] = []
     func syncStateAfterServiceRestart(resetConnection: Bool, pushRules: Bool, delayed: Bool = false) {}
     func egressRPC(_ call: (Service, @escaping (Bool) -> Void) -> Void, completion: @escaping (Bool?) -> Void) {
         guard HelperInstaller.installedHelperMatchesBundle else { completion(nil); return }
