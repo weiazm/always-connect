@@ -5,6 +5,7 @@
 # what stays, the from-App detach and wait), not the effect on a real Mac.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/test-jail.sh"
 UNINSTALL="$ROOT/scripts/uninstall.sh"
 WORK=$(mktemp -d /tmp/ac-uninstall-test.XXXXXX) || exit 1
 DONE=0

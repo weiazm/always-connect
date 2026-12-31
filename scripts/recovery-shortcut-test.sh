@@ -2,6 +2,7 @@
 # Real file copies in a temporary directory; never the user's Desktop.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/test-jail.sh"
 WORK=$(mktemp -d)
 DONE=0
 trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT

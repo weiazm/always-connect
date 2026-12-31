@@ -26,7 +26,7 @@ trap 'exit 143' TERM
 pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 
 # Side by side: own mktemp directory, no fixed port, no timing assertion.
-PARALLEL="ffi-abi arch-guard ci-shell-guard feature-coverage test-cases test-matrix state-matrix-check signal-notify-matrix vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
+PARALLEL="ffi-abi arch-guard ci-shell-guard test-jail feature-coverage test-cases test-matrix state-matrix-check signal-notify-matrix vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
 login-gateway system-roots egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui display-consistency uninstall
 privileged-bundle service-swap network-fallback sleep-wake connection-check quit settings-transport settings-recovery persisted-files upgrade-migration update-check env-isolation install-script
@@ -56,6 +56,10 @@ check_arch-guard() {
 check_ci-shell-guard() {
     python3 -I "$REPO/scripts/ci-shell-guard.py" &&
         python3 -I "$REPO/scripts/ci-shell-guard-test.py" && pass ci-shell-guard || fail ci-shell-guard
+}
+check_test-jail() {
+    python3 -I "$REPO/scripts/test-jail-guard.py" && python3 -I "$REPO/scripts/test-jail-guard-test.py" &&
+        python3 -I "$REPO/scripts/test-jail-test.py" && pass test-jail || fail test-jail
 }
 check_test-cases() { python3 -I "$REPO/scripts/test-cases-check-test.py" && pass test-cases || fail test-cases; }
 check_test-matrix() {
@@ -270,6 +274,9 @@ JOBS=${ALWAYSCONNECT_CHECK_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 2)}
 LOGS="$WORK/logs"
 mkdir "$LOGS" || exit 1
 STARTED=$(date +%s)
+# The whole run must leave the installed App, its files and settings alone,
+# also from the checks that do not run inside the test sandbox (DESIGN §168).
+python3 -I "$REPO/scripts/test_jail.py" --snapshot "$WORK/real-paths.json" || exit 1
 if [ "$JOBS" -gt 1 ]; then
   # shellcheck disable=SC2086
   printf '%s\n' $PARALLEL | xargs -P "$JOBS" -I{} sh -c 't0=$(date +%s); "$1" --one "$2" "$3" > "$3/logs/$2.log" 2>&1; [ "${GITHUB_ACTIONS:-}" = true ] && echo "  [parallel] $2 ($(( $(date +%s) - t0 ))s)" >&2; true' _ "$0" {} "$WORK"
@@ -297,6 +304,8 @@ for name in $PARALLEL $SERIAL; do
     fi
   fi
 done > "$LOGS/all.txt"
+python3 -I "$REPO/scripts/test_jail.py" --compare "$WORK/real-paths.json" > "$LOGS/real-paths.txt" 2>&1 ||
+  sed 's/^/FAIL real-installation: /' "$LOGS/real-paths.txt" >> "$LOGS/all.txt"
 cat "$LOGS/all.txt"
 FAILS=$(grep -c "^FAIL " "$LOGS/all.txt" || true)
 echo "checks ran with $JOBS worker(s) in $(( $(date +%s) - STARTED ))s"

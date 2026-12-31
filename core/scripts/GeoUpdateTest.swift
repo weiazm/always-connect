@@ -35,7 +35,7 @@ struct GeoUpdateTest {
 
     static func main() {
         let feed = CommandLine.arguments[1]
-        let suite = "geo-update-test-\(getpid())"
+        let suite = ProcessInfo.processInfo.environment["AC_TEST_SUITE"]!   // a file path inside the test's own directory
         GeoUpdater.store = UserDefaults(suiteName: suite)!
         defer { UserDefaults().removePersistentDomain(forName: suite) }
         var installs = 0

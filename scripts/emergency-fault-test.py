@@ -32,6 +32,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core" / "scripts" / "fault-stubs"))
 import driver  # noqa: E402
+sys.path.insert(0, str(ROOT / "scripts"))
+import test_jail  # noqa: E402
 
 EMERGENCY_TOOLS = (
     "pfctl",
@@ -62,41 +64,28 @@ SCRIPTS = (
 def _swap(text: str, old: str, new: str) -> str:
     """Redirect a real path of the script into the sandbox. A miss is fatal: when
     uninstall.sh reworded its root seam, a silent no-op replace here made this test
-    run `rm -rf /Applications/AlwaysConnect.app` on the developer's own Mac (§164)."""
+    run `rm -rf /Applications/AlwaysConnect.app` on the developer's own Mac (§168)."""
     if old not in text:
         raise RuntimeError(f"sandbox redirect no longer matches the script, refusing to run it: {old!r}")
     return text.replace(old, new)
 
 
-def _write_jail(base: Path) -> list[str]:
-    """Second layer: the kernel denies every write outside this case's directory,
-    so a missed redirect can never touch the real App, logs or temp directories.
-    /bin/ps is setuid and cannot start inside a sandbox, so it alone leaves it."""
-    real = str(base.resolve())
-    if '"' in real or "\\" in real:
-        raise RuntimeError(f"unsupported sandbox path: {real!r}")
-    profile = (
-        "(version 1)(allow default)"
-        '(allow process-exec (with no-sandbox) (literal "/bin/ps"))'
-        f'(deny file-write* (require-not (require-any (subpath "{real}") (subpath "/dev"))))'
-    )
-    return ["/usr/bin/sandbox-exec", "-p", profile]
+# On top of what every jailed test is denied: the stubs stand in for these, and
+# /bin/rm is replaced by the logging shim, so nothing may start the real ones.
+DENIED_TOOLS = [
+    *test_jail.SYSTEM_TOOLS, "/bin/rm", "/usr/bin/security", "/usr/bin/defaults", "/usr/bin/pkill",
+    "/usr/sbin/scutil", "/sbin/ifconfig", "/usr/sbin/ipconfig", "/usr/bin/dscacheutil",
+]
 
 
-def check_write_jail(work: Path) -> None:
-    """Prove the jail before any emergency script runs."""
-    inside, outside = work / "jail_probe", work / "jail_outside"
-    inside.mkdir()
-    outside.write_text("keep\n", encoding="utf-8")
-    subprocess.run(
-        [*_write_jail(inside), "/bin/bash", "-c", 'echo ok > "$1/in"; echo gone > "$2"; /bin/ps -axo pid= > "$1/ps"',
-         "probe", str(inside), str(outside)],
-        capture_output=True, timeout=10.0,
-    )
-    if not (inside / "in").exists() or outside.read_text(encoding="utf-8") != "keep\n":
-        raise RuntimeError("write jail is not effective, refusing to run the emergency scripts")
-    if len((inside / "ps").read_text(encoding="utf-8").splitlines()) < 2:
-        raise RuntimeError("/bin/ps does not work inside the write jail; process-tree cleanup would go untested")
+def _jail(sb: dict[str, Path], cmd: list[str]) -> list[str]:
+    return test_jail.jailed(cmd, [sb["base"]], DENIED_TOOLS)
+
+
+def _deletion_errors(sb: dict[str, Path]) -> list[str]:
+    base = str(sb["base"].resolve()) + "/"
+    inside, refused = test_jail.deletions(sb["rm_log"])
+    return [f"script tried to delete outside the sandbox: {p}" for p in [*refused, *(p for p in inside if not p.startswith(base))]]
 
 
 def _install_emergency_sandbox(base: Path) -> dict[str, Path]:
@@ -174,11 +163,15 @@ def _install_emergency_sandbox(base: Path) -> dict[str, Path]:
 
     stage = base / "stage"
     stage.mkdir(parents=True, exist_ok=True)
+    rm_log = base / "deletions.log"
+    rm_shim = test_jail.install_rm_shim(stub_root, [base], rm_log)
 
     # Patch scripts to run non-root inside sandbox without touching real host files or binaries.
     def patch_script(src: Path, dst: Path) -> None:
         text = src.read_text(encoding="utf-8")
         # Redirects that decide which files get written or deleted must all match.
+        if src.name != "dev-helper.sh":
+            text = _swap(text, "/bin/rm", str(rm_shim))
         if src.name == "reset-network.sh":
             text = _swap(text, 'SUPPORT="/Library/Application Support/AlwaysConnect"', f'SUPPORT="{support}"')
             text = _swap(text, "base=/private/tmp", f'base="{stage}"')
@@ -222,7 +215,7 @@ def _install_emergency_sandbox(base: Path) -> dict[str, Path]:
     patch_script(ROOT / "scripts" / "reset-network.sh", scripts_dir / "reset-network.sh")
     patch_script(ROOT / "scripts" / "dev-helper.sh", scripts_dir / "dev-helper.sh")
     patch_script(ROOT / "scripts" / "uninstall.sh", scripts_dir / "uninstall.sh")
-    return {"base": base, "stub_root": stub_root, "fake_root": fake_root, "support": support, "home": home, "scripts_dir": scripts_dir}
+    return {"base": base, "rm_log": rm_log, "stub_root": stub_root, "fake_root": fake_root, "support": support, "home": home, "scripts_dir": scripts_dir}
 
 
 def _run_emergency(name: str, sb: dict[str, Path], timeout: float = 18.0) -> subprocess.CompletedProcess[str]:
@@ -245,7 +238,7 @@ def _run_emergency(name: str, sb: dict[str, Path], timeout: float = 18.0) -> sub
     else:
         raise ValueError(name)
     return subprocess.run(
-        [*_write_jail(sb["base"]), *cmd], text=True, errors="replace", capture_output=True, env=env, timeout=timeout,
+        _jail(sb, cmd), text=True, errors="replace", capture_output=True, env=env, timeout=timeout,
     )
 
 
@@ -256,7 +249,7 @@ def _check_post_recovery(
     res: subprocess.CompletedProcess[str] | None = None,
 ) -> tuple[bool, list[str]]:
     stub_root = sb["stub_root"]
-    errs: list[str] = []
+    errs: list[str] = _deletion_errors(sb)
     pf_rules = (stub_root / "current.rules").read_text(encoding="utf-8").strip()
     is_pf_flush_fault = (
         rule is not None
@@ -292,6 +285,12 @@ def record_script(work: Path, name: str) -> list[dict[str, Any]]:
     # script looked somewhere else, i.e. at the real Mac.
     if name.startswith("uninstall-") and (sb["fake_root"] / "Applications" / "AlwaysConnect.app").exists():
         raise RuntimeError(f"{name} did not act on the sandboxed App:\n{res.stdout}\n{res.stderr}")
+    deleted = sorted({
+        str(Path(p).relative_to(sb["base"].resolve())) for p in test_jail.deletions(sb["rm_log"])[0]
+    })
+    print(f"{name} deleted {len(deleted)} paths, all inside its sandbox:", flush=True)
+    for path in deleted:
+        print(f"  - {path}", flush=True)
     trace = driver.load_trace(sb["stub_root"])
     # Verify PF flush + route restore happen BEFORE scutil / dscacheutil in reset-network flows.
     if name in ("reset-network-desktop", "reset-network", "dev-helper-recover"):
@@ -348,15 +347,16 @@ def check_uninstall_pf_blocked_guard(work: Path) -> list[tuple[bool, str]]:
                 results.append((False, f"HANG (>40s) in guard {variant} [{mode}]"))
                 continue
             elapsed = time.monotonic() - t0
+            outside = _deletion_errors(sb)
             app_exists = (sb["fake_root"] / "Applications" / "AlwaysConnect.app").exists()
             desk_exists = (sb["home"] / "Desktop" / "AlwaysConnect 恢复网络.command").exists()
             msg_ok = "未能确认防火墙拦截规则已清除" in (res.stdout + res.stderr)
-            if res.returncode != 0 and app_exists and desk_exists and msg_ok:
+            if res.returncode != 0 and app_exists and desk_exists and msg_ok and not outside:
                 results.append((True, f"PASS guard {variant} [{mode}] ({elapsed:.1f}s): App & Desktop kept"))
             else:
                 results.append((
                     False,
-                    f"FAIL guard {variant} [{mode}] (rc={res.returncode}, app={app_exists}, desk={desk_exists}, msg={msg_ok})\n{res.stdout}\n{res.stderr}",
+                    f"FAIL guard {variant} [{mode}] (rc={res.returncode}, app={app_exists}, desk={desk_exists}, msg={msg_ok}, {outside})\n{res.stdout}\n{res.stderr}",
                 ))
     return results
 
@@ -394,7 +394,7 @@ def check_disk_full_and_surviving_daemon(work: Path) -> list[tuple[bool, str]]:
     t0 = time.monotonic()
     try:
         res = subprocess.run(
-            [*_write_jail(sb["base"]), "/bin/bash", str(rn)],
+            _jail(sb, ["/bin/bash", str(rn)]),
             text=True, errors="replace", capture_output=True, env=env, timeout=18.0,
         )
         elapsed = time.monotonic() - t0
@@ -473,9 +473,10 @@ def check_broken_pipe_mid_recovery(work: Path) -> list[tuple[bool, str]]:
             env["PATH"] = f"{sb['stub_root']}:{env.get('PATH', '/usr/bin:/bin')}"
             env["ALWAYSCONNECT_TEST_ROOT"] = str(sb["stub_root"])
             env["ALWAYSCONNECT_RESET_CMD_TIMEOUT"] = "2"
-            cmd = [*_write_jail(sb["base"]), "/bin/bash", str(sb["scripts_dir"] / "reset-network.sh")]
+            cmd = ["/bin/bash", str(sb["scripts_dir"] / "reset-network.sh")]
             if variant == "reset-network":
                 cmd.extend(["--from-app", "--cleanup-only"])
+            cmd = _jail(sb, cmd)
 
             def _preexec(ign: bool = inherited_ign) -> None:
                 signal.signal(signal.SIGPIPE, signal.SIG_IGN if ign else signal.SIG_DFL)
@@ -529,9 +530,10 @@ def main() -> int:
 
     selected = (args.script,) if args.script else SCRIPTS
     modes = tuple(m.strip() for m in args.modes.split(",") if m.strip())
-    work = Path(tempfile.mkdtemp(prefix="ac-emergency-fault-"))
+    real = test_jail.RealPaths()
+    work = Path(tempfile.mkdtemp(prefix="ac-emergency-fault-")).resolve()
     try:
-        check_write_jail(work)
+        test_jail.self_check(work)
         traces: dict[str, list[dict[str, Any]]] = {}
         total_calls = 0
         for name in selected:
@@ -588,6 +590,11 @@ def main() -> int:
         return 0 if failed == 0 else 1
     finally:
         shutil.rmtree(work, ignore_errors=True)
+        changes = real.changes()
+        for change in changes:
+            print(f"FAIL: the real installation changed during this test: {change}", flush=True)
+        if changes:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

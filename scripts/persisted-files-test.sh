@@ -4,11 +4,12 @@
 # and VpncScript across corrupt/truncated/empty/legacy/future/no-write-permission/power-loss.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/test-jail.sh"
 WORK=$(mktemp -d)
 DONE=0
 trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 (cd "$ROOT/core" && cargo build --release --quiet)
-sed 's/group\.com\.alwaysconnect\.app/com.example.alwaysconnect.persistedfilestest/g' \
+sed "s|group\.com\.alwaysconnect\.app|$WORK/persistedfilestest|g" \
     "$ROOT/Sources/Shared/Models.swift" > "$WORK/Models.swift"
 SHARED=()
 for f in "$ROOT"/Sources/Shared/*.swift; do [ "$(basename "$f")" = Models.swift ] || SHARED+=("$f"); done

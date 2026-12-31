@@ -144,12 +144,17 @@ jobs:
           python3 -I scripts/ci-shell-guard.py
           python3 -I scripts/ci-shell-guard-test.py
           echo bash-3-2-shell-safety-and-ci-complet >> "$RUNNER_TEMP/ci-job-markers.txt"
+      - name: Tests of install, uninstall and recovery scripts use the sandbox (DESIGN §168)
+        run: |
+          python3 -I scripts/test-jail-guard.py
+          python3 -I scripts/test-jail-guard-test.py
+          echo sandbox-guard-for-destructive-tests >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Unified fault-injection stubs and fake route table
         run: |
           python3 -I core/scripts/fault-stubs/test_fault_stubs.py
           echo unified-fault-injection-stubs-and-fa >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Verify job completion markers and counts
-        run: python3 -I scripts/ci-job-verify.py --job checks --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected no-merge-conflict-markers-left-in-tr,ci-scope-cases,virtual-machine-test-case-registry-s,test-coverage-matrix-registry-spec-t,state-x-event-coverage-matrix-check,regression-selection-scheduled-patro,release-gate-and-publication-failure,swift-rust-parameters-are-32-bit-or,feature-coverage-and-action-bypass-c,architecture-guard-and-offline-cases,bash-3-2-shell-safety-and-ci-complet,unified-fault-injection-stubs-and-fa
+        run: python3 -I scripts/ci-job-verify.py --job checks --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected no-merge-conflict-markers-left-in-tr,ci-scope-cases,virtual-machine-test-case-registry-s,test-coverage-matrix-registry-spec-t,state-x-event-coverage-matrix-check,regression-selection-scheduled-patro,release-gate-and-publication-failure,swift-rust-parameters-are-32-bit-or,feature-coverage-and-action-bypass-c,architecture-guard-and-offline-cases,bash-3-2-shell-safety-and-ci-complet,sandbox-guard-for-destructive-tests,unified-fault-injection-stubs-and-fa
 
   rust-linux:
     needs: [reuse, changes]
@@ -796,6 +801,10 @@ jobs:
         run: |
           scripts/diagnostics-redaction-test.sh
           echo diagnostics-file-names-no-vpn-design >> "$RUNNER_TEMP/ci-job-markers.txt"
+      - name: Test sandbox replays the deleted-App accident (DESIGN §168)
+        run: |
+          python3 -I scripts/test-jail-test.py
+          echo test-sandbox-replays-the-accident >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Clean uninstall (fake file system, commands logged)
         # scripts/uninstall.sh (DESIGN.md §31): what goes, what stays
         # (Cisco, foreign bundles), the from-App detach and wait. The real
@@ -907,7 +916,7 @@ jobs:
   # Real openconnect against the mock gateway; needs the Xcode-built
   # background service, so it builds it too.
       - name: Verify job completion markers and counts
-        run: python3 -I scripts/ci-job-verify.py --job macos-harness-2 --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected update-check-github-releases-list-lo,production-test-env-isolation-and-in,private-descriptor-creation-and-expl,diagnostics-file-names-no-vpn-design,clean-uninstall-fake-file-system-com,network-recovery-fallback-installati,sleep-dark-wake-and-clock-rollback-c,quit-from-any-caller-terminatelater,signal-notification-wake-and-nwpathm,one-line-installer-install-sh-local,split-list-rules-domains-geosite-geo,saved-app-settings-through-nine-mana,guest-test-only-sing-box-server-stag,proxy-engine-install-rollback-and-le,configuration-sharing-export-import,one-keychain-item-for-every-secret-i,site-list-updates-synthetic-releases,on-demand-policy-connection-orchestr,egress-notification-actions-and-reco,slow-pfctl-overlap-matrix-ci-represe,fault-injection-c-02-c-03-core-flows,persisted-file-seven-fault-matrix-c,historical-release-settings-migratio,emergency-recovery-and-uninstall-fau
+        run: python3 -I scripts/ci-job-verify.py --job macos-harness-2 --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected update-check-github-releases-list-lo,production-test-env-isolation-and-in,private-descriptor-creation-and-expl,diagnostics-file-names-no-vpn-design,test-sandbox-replays-the-accident,clean-uninstall-fake-file-system-com,network-recovery-fallback-installati,sleep-dark-wake-and-clock-rollback-c,quit-from-any-caller-terminatelater,signal-notification-wake-and-nwpathm,one-line-installer-install-sh-local,split-list-rules-domains-geosite-geo,saved-app-settings-through-nine-mana,guest-test-only-sing-box-server-stag,proxy-engine-install-rollback-and-le,configuration-sharing-export-import,one-keychain-item-for-every-secret-i,site-list-updates-synthetic-releases,on-demand-policy-connection-orchestr,egress-notification-actions-and-reco,slow-pfctl-overlap-matrix-ci-represe,fault-injection-c-02-c-03-core-flows,persisted-file-seven-fault-matrix-c,historical-release-settings-migratio,emergency-recovery-and-uninstall-fau
   macos-openconnect:
     needs: [reuse, changes]
     if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.code == 'true' }}

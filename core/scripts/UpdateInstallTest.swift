@@ -22,7 +22,7 @@ struct UpdateInstallTest {
     static func main() {
         let args = CommandLine.arguments
         let (base, script, target, log, mode) = (args[1], args[2], args[3], args[4], args[5])
-        let suite = "com.alwaysconnect.update-install-test"
+        let suite = ProcessInfo.processInfo.environment["AC_TEST_SUITE"]!   // a file path inside the test's own directory
         UserDefaults().removePersistentDomain(forName: suite)
         UpdateChecker.store = UserDefaults(suiteName: suite)!
         defer { UserDefaults().removePersistentDomain(forName: suite) }

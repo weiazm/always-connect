@@ -3,6 +3,9 @@
 # in install-test.sh; this harness needs neither a keychain nor a signing identity.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# install.sh compares versions with osascript -l JavaScript; the sandbox still blocks Apple events.
+TEST_JAIL_ARGS=(--allow-tool /usr/bin/osascript)
+. "$ROOT/scripts/test-jail.sh"
 WORK=$(mktemp -d)
 DONE=0
 trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT

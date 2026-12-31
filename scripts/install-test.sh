@@ -8,16 +8,21 @@
 # Verification level: CI harness.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# install.sh compares versions with osascript -l JavaScript; the sandbox still blocks Apple events.
+TEST_JAIL_ARGS=(--allow-tool /usr/bin/osascript)
+. "$ROOT/scripts/test-jail.sh"
 WORK=$(mktemp -d)
 export TMPDIR="$WORK/tmp"
 mkdir -p "$TMPDIR"
 SERVER=""
 # shellcheck source=scripts/lib-test-identity.sh
 . "$ROOT/scripts/lib-test-identity.sh"
-# The scratch defaults suite's emptied plist file stays behind otherwise.
-SUITE_PLIST="$HOME/Library/Preferences/com.alwaysconnect.update-install-test.plist"
+export AC_TEST_SUITE="$WORK/update-install"
+# The signing keychain's search list and the App's update cache follow the home.
+export HOME="$WORK/home" CFFIXED_USER_HOME="$WORK/home"
+mkdir -p "$HOME/Library/Preferences" "$HOME/Library/Caches"
 DONE=0
-trap 'rc=$?; [ -n "$SERVER" ] && kill $SERVER 2>/dev/null; test_identity_cleanup; defaults delete com.alwaysconnect.update-install-test >/dev/null 2>&1 || true; rm -f "$SUITE_PLIST"; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
+trap 'rc=$?; [ -n "$SERVER" ] && kill $SERVER 2>/dev/null; test_identity_cleanup; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 FAILS=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }

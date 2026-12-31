@@ -3,6 +3,7 @@
 # and SIGINT/SIGHUP/SIGTERM handling (spec/test-matrix.toml, DESIGN §147).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/test-jail.sh"
 WORK=$(mktemp -d)
 DONE=0
 trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
@@ -60,7 +61,7 @@ else
 fi
 
 # 3. App & Helper notification/monitor matrix harness.
-sed "s/group\.com\.alwaysconnect\.app/com.example.$(basename "$WORK")/g" "$ROOT/Sources/Shared/Models.swift" > "$WORK/Models.swift"
+sed "s|group\.com\.alwaysconnect\.app|$WORK/settings|g" "$ROOT/Sources/Shared/Models.swift" > "$WORK/Models.swift"
 sed 's|"/opt/cisco/|"/nonexistent/notify-matrix/|g' "$ROOT/Sources/App/CiscoProfiles.swift" > "$WORK/CiscoProfiles.swift"
 SOURCES=("$WORK/Models.swift" "$WORK/CiscoProfiles.swift" "$ROOT/Sources/Helper/SystemWake.swift")
 for file in "$ROOT"/Sources/App/*.swift "$ROOT"/Sources/Shared/*.swift; do

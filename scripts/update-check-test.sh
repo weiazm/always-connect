@@ -5,12 +5,12 @@
 # (a scratch defaults suite). Verification level: CI harness.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/test-jail.sh"
 WORK=$(mktemp -d)
 SERVER=""
-# The scratch suite's emptied plist file stays behind otherwise.
-SUITE_PLIST="$HOME/Library/Preferences/com.alwaysconnect.update-check-test.plist"
+export AC_TEST_SUITE="$WORK/update-check"
 DONE=0
-trap 'rc=$?; [ -n "$SERVER" ] && kill $SERVER 2>/dev/null; defaults delete com.alwaysconnect.update-check-test >/dev/null 2>&1 || true; rm -f "$SUITE_PLIST"; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
+trap 'rc=$?; [ -n "$SERVER" ] && kill $SERVER 2>/dev/null; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 (cd "$ROOT/core" && cargo build --release --quiet)
 swiftc -O -D ALWAYSCONNECT_TEST_ENV -parse-as-library "$ROOT/Sources/Shared/PrivatePipe.swift" "$ROOT/Sources/Shared/TestEnvOverrides.swift" "$ROOT/Sources/App/UpdateChecker.swift" "$ROOT/Sources/App/AppQuit.swift" "$ROOT/core/scripts/UpdateCheckTest.swift" \
     "$ROOT/core/target/release/libalwaysconnect_core.a" -o "$WORK/test" 2>&1 | grep -v "built for newer" || true

@@ -75,7 +75,7 @@ struct ConfigShareTest {
     }
 
     static func main() {
-        precondition(AppGroups.suiteName.hasPrefix("com.example."), "the test must not use the App's own settings")
+        precondition(AppGroups.suiteName.hasPrefix("/"), "the test must not use the App's own settings")
         let legacyDNS = try? JSONDecoder().decode(DNSOverride.self, from: Data(#"{"primary":"203.0.113.53","companyFallback":true}"#.utf8))
         check("the old fallback preference selects tunnel DNS", legacyDNS?.fallback?.target == .tunnel)
         let legacyTunnel = try? JSONDecoder().decode(TunnelDNSSettings.self,
