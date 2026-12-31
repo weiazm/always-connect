@@ -262,6 +262,7 @@ extension HelperClient {
         let switched = serverSwitchDeferred
         serverSwitchDeferred = false
         if !continueLogin(after: .resumed), switched { continueLogin(after: .serverSwitched) }
+        relay?.repeatUnreachable()
     }
 
     /// Ambiguous timeout recovery (§161): keep `resettingNetwork == true` while
@@ -342,9 +343,10 @@ extension HelperClient {
     func applyAuthoritativeNetworkHeld(_ held: Bool, for phase: State) {
         if phase == .disconnected {
             networkHeld = held
-            if stopUnconfirmed && !isDisconnecting {
-                // Switched off while the service was away: tell the new one too (§175).
-                if held { disconnect() } else { stopUnconfirmed = false }
+            if let asked = stopAsked, !isDisconnecting {
+                // Switched off, and the service went before it did it: tell the new
+                // one (§175). The same one has the request and works on it.
+                if !held { stopAsked = nil } else if serviceMark.replaced(asked) { disconnect() }
             }
             if !held && !pfConfirmed { pfConfirmed = true }
             if held { refreshPfConfirmed() }

@@ -28,6 +28,7 @@ def block(text, marker):
     raise ValueError(marker)
 
 methods = [
+    'var engineCutOff:', 'struct ServiceMark', 'var stopUnconfirmed:', 'enum EngineRequest', 'func readStateAgain()', 'var localNetworkRecoveryUnconfirmed:',
     'func setupOnDemandDisconnection()', 'func verifyOnDemandIdle(',
     'func connectWithStoredCredentials(', 'func startStoredConnection(', 'func disconnect(\n', 'enum AskOutcome<Value>', 'func ask<Value>(', 'func askDetailed<Value>(', 'func retire(', 'func scheduleRestartRecovery(', 'func recoverAfterInterruption(', 'func giveUpOnService()', 'func endRestartRecovery()', 'func serviceAnswered()',
     'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'func protectedLoginPreviousStopFinished()', 'func scheduleProtectedLoginRetry(',
@@ -197,6 +198,7 @@ final class Relay {
         selectedExists ? ClientIdentity(digest: digest ?? selectedDigest) : nil
     }
     func stop() { stopped = true }
+    func repeatUnreachable() {}
 }
 enum GatewayMemory {
     static func load(_ host: String) -> (last: String?, addresses: [String]) { (nil, []) }
@@ -301,8 +303,10 @@ final class Client {
     var loginIntentActive = false, loginSettled = false, loginSession: UInt64 = 0, loginAllowsLookup = false, loginAnswerDue = false
     var loginStart = ProtectedLoginStart.automatic, loginStartUnfinished = false, loginLookupEnds = DispatchTime.now()
     var sessionLostWithService = false, sessionStopExpected = false, loginReachedEngine = false, sessionRestarting = false
-    var serverSwitchDeferred = false, engineAccepted = false, engineCutOff = false, keychainRefused = false
-    var serviceGivenUp = false, unansweredRelay: Relay?, serviceMissed = false, dropProtectionUntold = false, restartRecoveryAsking = false
+    var serverSwitchDeferred = false, keychainRefused = false, sessionWasUp = false, serviceLosses = 0
+    var engineRelay: Relay?, engineRequest = EngineRequest.none, stopAsked: ServiceMark?
+    var serviceMark: ServiceMark { ServiceMark(process: 0, losses: serviceLosses) }
+    var dropProtectionUntold = false, restartRecoveryAsking = false
     func recoverAfterInterruption(wasActive: Bool) { recoverAfterInterruption() }
     func fetchSessionInfo(completion: @escaping ((Int, Int)?) -> Void) { completion((1, 0)) }
     var gatewayTrustFailed = false
@@ -328,7 +332,6 @@ final class Client {
     var awaitingRestartRecovery = false
     var restartRecoveryPending = false
     var restartRecoveryGeneration = 0
-    var stopUnconfirmed = false
     var onDemandDebounce: DispatchWorkItem?
     var pendingOnDemandFacts: Int?
     let networkFacts = FactsReader()
@@ -414,7 +417,7 @@ final class Client {
     func markHelperReachable() { helperUnresponsive = false; helperAvailable = true; restartRecoveryPending = false }
     /// The service gives no answer within the App's 3 s.
     var rpcSilent = false
-    func egressRPC<Value>(_ call: @escaping (Proxy, @escaping (Value) -> Void) -> Void, completion: @escaping (Value?) -> Void) {
+    func egressRPC<Value>(late: (() -> Void)? = nil, _ call: @escaping (Proxy, @escaping (Value) -> Void) -> Void, completion: @escaping (Value?) -> Void) {
         if rpcSilent { completion(nil); return }
         call(proxy) { completion($0) }
     }

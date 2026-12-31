@@ -58,6 +58,7 @@ has_ask_detailed = 'func askDetailed<' in client_src
 body = '''import Foundation
 
 enum AppRole { static var isSettings = false }
+enum ProtectedLoginNotice { static let serviceGone = "gone" }
 
 struct EgressProtection: Equatable {
     var enabled: Bool = false
@@ -198,7 +199,7 @@ final class HelperClient {
     var loginIntentActive = false
     // The login side of §175 has its own fixture (login-continuity-test.sh).
     enum LoginTurn { case late, recovered }
-    var loginSettled = false, sessionLostWithService = false, restartRecoveryAsking = false, serviceGivenUp = false
+    var loginSettled = false, sessionLostWithService = false, restartRecoveryAsking = false
     var dropProtectionUntold = false
     func stopLogin(_ notice: String?) {}
     func dropLoginIntent() { loginIntentActive = false }
@@ -211,7 +212,9 @@ final class HelperClient {
     var awaitingRestartRecovery = false
     var restartRecoveryPending = false
     var restartRecoveryGeneration = 0
-    var stopUnconfirmed = false
+    var stopAsked: ServiceMark?
+    var stopUnconfirmed: Bool { stopAsked != nil }
+    final class Relay { func repeatUnreachable() {} }
     var proxyOnlyRunning = false
     var proxyOnlyError: String?
     var resettingNetwork = false

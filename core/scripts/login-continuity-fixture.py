@@ -25,7 +25,7 @@ BROKEN = {
     '2': [('HelperClient+LoginContinuity.swift', 'if !continueLogin(after: .serverSwitched) {',
            'if state != .disconnected || networkHeld { restartSession(at: target) } else {\n            cancelProtectedLoginRetry(); preparingEngine = false; sessions.invalidate(.serverChanged)\n            ProfileStore.saveProfile(profile);')],
     # A failed login without a hold only wrote a log line.
-    '3': [('HelperClient+Connection.swift', 'continueLogin(after: .failed, facts: facts, failure: reason)', '')],
+    '3': [('HelperClient+Connection.swift', 'if !continueLogin(after: .failed, facts: facts, failure: reason), !loginSettled {', 'do {')],
     # A saved account left the waiting login to cancel itself.
     '4': [('HelperClient+LoginContinuity.swift', 'continueLogin(after: .accountSaved)', ''),
           ('HelperClient.swift', 'continueLogin(after: .accountSaved)', ''),
@@ -36,22 +36,36 @@ BROKEN = {
         networkResetCancelled()''', '''    func forcedRestoreAbandoned() {
         resettingNetwork = false
         onDemandDisconnect.recover()''')],
-    # What the independent review found (§175.5).
+    # What the first review found (§175.5).
     # A relay that failed to start left the engine without one, and nobody tried again.
-    'r1': [('HelperClient+Connection.swift', 'if relay != nil, state != .disconnected { engineCutOff = true }  // prepareRelay stops it first.', ''),
-           ('HelperClient+Connection.swift', 'engineCutOff = state != .disconnected  // Its relay leads nowhere, also behind a dialog.', '')],
+    'r1': [('HelperClient.swift', 'engineRelay != nil && engineRelay !== relay }', 'false }'),
+           ('HelperClient+LoginContinuity.swift', '"was_up": sessionWasUp', '"was_up": false')],
     # The restarted service's first "disconnected" counted as an explained end.
-    'r2': [('HelperClient+LoginContinuity.swift', 'let ended = !detail.isEmpty && (', 'let ended = ('),
+    'r2': [('HelperClient+LoginContinuity.swift', 'if !detail.isEmpty, !localNetworkRecoveryUnconfirmed,', 'if !localNetworkRecoveryUnconfirmed,'),
            ('HelperClient+LoginContinuity.swift', 'loginSettled = loginExplained', '')],
     # Its first message ended the recovery's timers without recovering.
     'r3': [('HelperClient.swift', 'serviceAnswered()\n', 'restartRecoveryPending = false; restartRecoveryGeneration += 1\n')],
     # Every try began with the shortest pause.
     'r4': [('HelperClient+DropProtection.swift', 'self.letGoAndStart()', 'self.continueWithoutProtection()')],
-    # A refused keychain was read again by the login watch.
-    'r5': [('HelperClient+Connection.swift', 'watchLogin(again ? "failed" : "stopped")', 'watchLogin("failed")'),
+    # A refused keychain was read again.
+    'r5': [('HelperClient+Connection.swift', 'loginFacts(retryable: kind != .credentialUnavailable)', 'loginFacts(retryable: true)'),
            ('HelperClient+Connection.swift', 'self.keychainRefused = true', '')],
     # An answer after the disconnect still changed what the App believed.
     'r6': [('HelperClient+Connection.swift', 'if self.pendingProtectedStart == session {  // Not after a disconnect.', 'if self.loginSession == session {')],
+    # What the second one found, with the service's real session (§175.6).
+    # The new relay counted as the engine's only after the answer; the service speaks first.
+    's1': [('HelperClient+Connection.swift', 'engineRelay = relay\n', ''),
+           ('HelperClient+Connection.swift', 'if accepted == false { self?.engineRelay = before }', 'if accepted == true { self?.engineRelay = self?.relay }'),
+           ('HelperClient+LoginContinuity.swift', '"connecting": engineRequest == .asked', '"connecting": false')],
+    # The service stops its old engine for the next login: that made it a first one.
+    's2': [('HelperClient+LoginContinuity.swift', '"was_up": sessionWasUp', '"was_up": false')],
+    # A service gone for long replaced the reason a login had ended for.
+    's3': [('HelperClient+Connection.swift', 'if loginSettled && state == .disconnected { return }', '')],
+    # What was not answered in time was sent again on every status read.
+    's4': [('HelperClient+DropProtection.swift', 'if case .transportError = outcome {', 'if answer == nil {'),
+           ('HelperClient+DropProtection.swift', 'if answer == nil { self.refreshHeld() }', 'if answer == nil { self.readStateAgain() }')],
+    # Credentials being applied went on after the user's disconnect.
+    's5': [('HelperClient+Connection.swift', 'self.state != .disconnected, self.loginIntentActive, self.onDemand', 'self.state != .disconnected, self.onDemand')],
     # A late refusal cleared the login started since.
     'refusal': [('HelperClient.swift', ', self.loginSession == ended else', ' else')],
 }
@@ -83,13 +97,13 @@ def block(text, marker):
 
 methods = [
     # HelperClient.swift
-    'func credentialsChanged(', 'var panelConnectionState:', 'var ownLoginProgressText:', 'var awaitsCode:', 'var isDisconnecting:',
+    'func credentialsChanged(', 'var engineCutOff:', 'struct ServiceMark', 'var stopUnconfirmed:', 'enum EngineRequest', 'var panelConnectionState:', 'var ownLoginProgressText:', 'var awaitsCode:', 'var isDisconnecting:', 'var localNetworkRecoveryUnconfirmed:',
     'var switchIsOn:', 'var loginStopped:', 'var stoppedLogin:', 'var protectsDrops:', 'func markHelperReachable()', 'func markHelperUnreachable()',
     'static func ownLoginError(', 'func clearOwnLoginError()', 'private func updateOwnLoginError(', 'func updateNetworkHeld(for',
     'func refreshStatus()', 'func applyState(', 'func egressRPC<Value>(', 'enum AskOutcome<Value>', 'func ask<Value>(',
-    'func askDetailed<Value>(', 'private func helperTransportLost(',
+    'func askDetailed<Value>(', 'func readStateAgain()', 'private func helperTransportLost(',
     # HelperClient+Connection.swift
-    'func watchLogin(', 'func noteLoginReachedGateway(', 'private var loginAwaitsEngine:', 'func loginStepFailed(', 'func retryLoginLater()',
+    'func applyCredentialsToRunningSession(', 'func watchLogin(', 'func noteLoginReachedGateway(', 'private var loginAwaitsEngine:', 'func loginStepFailed(', 'func retryLoginLater()',
     'private func connect(server:', 'func disconnectByUser()', 'func disconnect(\n', 'private func retire(', 'func takeRelay(',
     'func whenOwnEngineStopped(', 'func connectWithStoredCredentials(', 'func startStoredConnection(', 'private func prepareDirectLogin(',
     'func cancelProtectedLoginRetry()', 'func protectedLoginPathChanged()', 'func protectedLoginPreviousStopFinished()',
@@ -111,9 +125,31 @@ types = '\n'.join([
     block((app / 'LoginGatewayPreparation.swift').read_text(), 'enum LoginGatewayReadiness'),
     block((root / 'Sources/Shared/HelperXPC.swift').read_text(), 'enum ProtectedLoginNotice'),
 ])
+helper = root / 'Sources/Helper'
+daemon = (helper / 'HelperDaemon.swift').read_text()
+snapshot = (helper / 'HelperDaemon+ReadSnapshot.swift').read_text()
+handover = (helper / 'HelperDaemon+Handover.swift').read_text()
+# An action the executor does not know must not pass in silence.
+assert handover.count('        default:\n            break\n        }\n    }\n\n    /// openconnect') == 1
+handover = handover.replace('        default:\n            break\n        }\n    }\n\n    /// openconnect',
+                            '        default:\n            fatalError("the session does not know the action " + action.type)\n        }\n    }\n\n    /// openconnect')
+session = '\n'.join([block(snapshot, marker) for marker in (
+    'struct ReadSnapshot', 'func publishReadSnapshot()', 'func currentReadSnapshot()', 'func getSessionInfo(', 'func getStatus(',
+    'func getNetworkHeld(', 'func getOwnProtectionHeld(')] + [block(daemon, marker) for marker in (
+    'func connect(\n', 'func disconnect(withReply', 'private func releaseEverythingLocked(', 'func publishManualStop()',
+    'func setDropProtection(', 'func prepareRestart(', 'private func startLoginHolder()', 'func loginPhysicalInterface()',
+    'private func loginDirectInterface()', 'private func installProtectedLogin(', 'func requestProtectedLogin(',
+    'private func finishPendingLogin(', 'func finishProtectedLogin(')]
+    + [block((helper / 'HelperDaemon+LoginCache.swift').read_text(), 'func getLoginGatewayReadiness(')])
+service = (root / 'core/scripts/LoginContinuityService.swift').read_text()
+service = service.replace('/* SESSION */', session).replace(
+    '/* PARSE CANDIDATE */', block((helper / 'LoginGatewayCache.swift').read_text(), 'static func parsePreparedCandidate('))
 harness = (root / 'core/scripts/LoginContinuityHarness.swift').read_text()
 harness = harness.replace('/* TYPES */', types).replace('/* METHODS */', body)
 output.mkdir(parents=True, exist_ok=True)
 (output / 'Client.swift').write_text(harness)
+(output / 'Service.swift').write_text(service)
+(output / 'Handover.swift').write_text(handover)
+(output / 'GatewayAddress.swift').write_text((root / 'Sources/Shared/GatewayAddress.swift').read_text())
 for name in ('HelperClient+LoginContinuity.swift', 'HelperClient+DropProtection.swift'):
     (output / name).write_text(files[name])

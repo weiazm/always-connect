@@ -88,8 +88,9 @@ extension HelperClient {
             return
         }
         dropProtectionUntold = false
-        ask({ $0.setDropProtection(on, withReply: $1) }) { answer in
-            if answer == nil { self.dropProtectionUntold = !ProfileStore.loadAppSettings().isDropProtectionOn }
+        askDetailed(late: { [weak self] in self?.readStateAgain() }, { $0.setDropProtection(on, withReply: $1) }) { (outcome: AskOutcome<Bool>) in
+            let answer = outcome.value
+            if case .transportError = outcome { self.dropProtectionUntold = !ProfileStore.loadAppSettings().isDropProtectionOn }
             // Only an outdated helper ignores drop protection; a 3 s timeout on a
             // matching helper is transient and must not lock the UI into the
             // outdated-helper warning (DESIGN §155).

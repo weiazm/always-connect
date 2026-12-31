@@ -109,7 +109,9 @@ final class HelperClient {
     func updateHoldReminder() {}
     /// No answer from the service, and how often it was asked meanwhile.
     var silent = false, asked = 0
-    var stopUnconfirmed = false
+    struct ServiceMark { func replaced(_ old: ServiceMark) -> Bool { false } }
+    let serviceMark = ServiceMark()
+    var stopAsked: ServiceMark?
     func disconnect() {}
     var later: [() -> Void] = []
     func syncStateAfterServiceRestart(resetConnection: Bool, pushRules: Bool, delayed: Bool = false) {}

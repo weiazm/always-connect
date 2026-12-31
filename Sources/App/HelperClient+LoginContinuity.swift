@@ -120,10 +120,10 @@ extension HelperClient {
             "asking": loginStartPending && loginAnswerDue, "unfinished": loginStartUnfinished,
             "retrying": protectedLoginRetryTimer != nil, "preparing": enginePreparationCurrent,
             "watched": loginWatch.state["armed"] as? Bool == true || loginWatch.state["awaiting_keychain"] as? Bool == true,
-            "restarting": sessionRestarting, "on_demand_busy": onDemand.connectionPending || onDemandDisconnect.waiting,
+            "restarting": sessionRestarting, "connecting": engineRequest == .asked, "on_demand_busy": onDemand.connectionPending || onDemandDisconnect.waiting,
             "permitted": onDemand.permitsConnection(), "auth_refused": authRefused,
             "trust_failed": gatewayTrustFailed, "credentials": hasCredentials && ProfileStore.loadUsername() != nil,
-            "keychain_refused": keychainRefused, "retryable": retryable,
+            "was_up": sessionWasUp, "keychain_refused": keychainRefused, "retryable": retryable,
         ]
     }
 
@@ -185,17 +185,15 @@ extension HelperClient {
         restartSessionGeneration &+= 1
         sessionRestarting = false
         serverSwitchDeferred = false
-        serviceGivenUp = false
         pendingProtectedStart = nil
         forgetLoginProgress()
     }
 
     /// What the service was asked for or showed belongs to an earlier start.
     func forgetLoginProgress() {
-        loginReachedEngine = false
         loginAnswerDue = false
         loginStartUnfinished = false
-        engineAccepted = false
+        engineRequest = .none
     }
 
     func noteLoginRequest(allowLookup: Bool, start: ProtectedLoginStart) {
@@ -205,7 +203,7 @@ extension HelperClient {
         loginSettled = false
         loginAllowsLookup = allowLookup
         loginStart = start
-        sessionStopExpected = false
+        if start == .manual { sessionWasUp = false }
         forgetLoginProgress()
     }
 
@@ -213,7 +211,7 @@ extension HelperClient {
     /// looking alive, and somebody has to take over.
     func lateLogin(_ session: UInt64) {
         if pendingProtectedStart == session { pendingProtectedStart = nil }
-        if loginSession == session { preparingEngine = false }
+        if loginSession == session { preparingEngine = false; watchLogin("stopped") }
         continueLogin(after: .late)
     }
 
@@ -221,38 +219,33 @@ extension HelperClient {
     func noteLoginProgress(from old: State, wasDisconnecting: Bool) {
         sessionLostWithService = false
         if state != .disconnected {
-            engineAccepted = false
+            if engineRequest != .none { watchLogin("started") }  // Its engine is there.
+            if engineRequest == .taken { engineRequest = .none }
             loginStartUnfinished = false
-            if let given = unansweredRelay {
-                // A connect given up on was carried out after all, with a relay long gone.
-                unansweredRelay = nil
-                if relay !== given { engineCutOff = true }
-            }
-            if !engineCutOff { protectedLoginRetry.noteProgress() }
-            if !sessionStopExpected { loginReachedEngine = true }
             // A session from before this App was launched: the user's, too.
             if sessions.untouched { loginIntentActive = true }
             if state == .connected {
+                sessionWasUp = true
+                protectedLoginRetry.noteProgress()
                 loginSettled = false  // Whatever it said before is gone from the screen.
             } else if engineCutOff {
                 continueLogin(after: .late)  // Its engine cannot come back by itself.
             }
             return
         }
-        engineCutOff = false
         guard !isDisconnecting else { return }
-        let failedAtOnce = engineAccepted && !detail.isEmpty
+        let failedAtOnce = engineRequest == .taken && !detail.isEmpty
         guard old != .disconnected || wasDisconnecting || failedAtOnce else { return }
-        // A service that was replaced says "disconnected", too, but no reason with it.
-        let ended = !detail.isEmpty && (loginReachedEngine || failedAtOnce)
-        sessionStopExpected = false
-        loginReachedEngine = false
-        if failedAtOnce { engineAccepted = false; preparingEngine = false }
-        if ended, !loginStartPending, !protectedLoginRetryPending, !enginePreparationCurrent, !sessionRestarting {
-            loginSettled = true  // The service ended it for good and its reason is on screen.
+        if failedAtOnce { engineRequest = .none; preparingEngine = false }
+        // The service gives a reason only for a login that ended for good; one it
+        // stopped for the next start, or lost with its process, comes without.
+        if !detail.isEmpty, !localNetworkRecoveryUnconfirmed, !loginStartPending, protectedLoginRetryTimer == nil,
+           !enginePreparationCurrent, !sessionRestarting, engineRequest != .asked {
+            loginSettled = true
+            sessions.invalidate(.disconnect)  // Nor does a relay or password still on its way start it again.
+            watchLogin("stopped")
             dropProgressNotice()
         } else {
-            // An older session went; the start it made way for may have been called off meanwhile.
             continueLogin(after: .late)
         }
     }
@@ -262,6 +255,7 @@ extension HelperClient {
     func stopLogin(_ notice: String?) {
         loginSettled = true  // Until it is known whether anything says why.
         cancelProtectedLoginRetry()
+        watchLogin("stopped")
         if pendingProtectedStart != nil { pendingProtectedStart = nil }
         preparingEngine = false
         if let notice {

@@ -107,24 +107,22 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var loginLookupEnds = DispatchTime.now()
     /// 正在重连 set by the App for a session that ended with its service.
     var sessionLostWithService = false
-    /// The App stopped the relay the running engine uses, and no other took over yet.
-    var engineCutOff = false
-    /// The relay of a connect the service never answered: it may still carry it out.
-    var unansweredRelay: CertificateRelay?
+    /// The relay the service was last told to run its engine through. While it
+    /// is not `relay`, the engine cannot reach the gateway by itself (§175.6).
+    var engineRelay: CertificateRelay?
+    var engineCutOff: Bool { state != .disconnected && engineRelay != nil && engineRelay !== relay }
     /// The keychain refused the password; only the user's next step reads it again.
     var keychainRefused = false
-    /// The service did not come back in time; its next answer goes on from there.
-    var serviceGivenUp = false
-    /// The service showed this login under way: its end is this login's end.
-    var loginReachedEngine = false
-    /// The App itself ended the session on the way to another start.
-    var sessionStopExpected = false
+    /// Connected since the user last asked for it: from then on it is brought
+    /// back however long that takes, not given up after a few tries.
+    var sessionWasUp = false
     /// Ending one session to start another (`restartSession`).
     var sessionRestarting = false
     /// Switched behind the restore dialog; done when it closes.
     var serverSwitchDeferred = false
-    /// The service took this login's connect; its first state is still to come.
-    var engineAccepted = false
+    /// The connect of this login: on its way, or taken with no state shown yet.
+    enum EngineRequest { case none, asked, taken }
+    var engineRequest = EngineRequest.none
     var pendingProtectedStart: UInt64? {
         didSet { if pendingProtectedStart == nil && oldValue != nil { scheduleDeferredHelperUpdateCheck() } }
     }
@@ -476,7 +474,8 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         helperConnectionRefused = false
         helperUnavailableReason = nil
         if lastError.flatMap(Self.ownLoginError) == nil { lastError = nil }
-        helperUnresponsive = false
+        // Its status reads answer even while the disconnect waits (§175.6).
+        if !stopUnconfirmed { helperUnresponsive = false }
         serviceAnswered()
     }
 
@@ -762,10 +761,12 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         let wasDisconnecting = isDisconnecting
         updateOwnLoginError(state: parsed, detail: detail)
-        if parsed != .disconnected && preparingEngine { preparingEngine = false }
+        // Not on the word of an engine that is about to be replaced (§175.6).
+        if parsed != .disconnected && engineRequest != .none { preparingEngine = false }
         // The detail first: "disconnected" next to the previous detail read
         // as a manual end and took the card down before it could say why (§132).
-        self.detail = detail
+        // A replaced service knows nothing of why the last login ended; the App still does.
+        if !(parsed == .disconnected && state == .disconnected && detail.isEmpty && loginSettled) { self.detail = detail }
         if parsed == .awaitingApproval, state != .awaitingApproval { approvalSince = Date() }
         noteLoginReachedGateway(parsed, detail: detail)
         state = parsed
@@ -805,7 +806,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             // ended; once anything else happens, a later one is unrelated.
             recordAwaitingTerminal = nil
             terminalReasonCode = 0
-        } else if old == .disconnected, detail.isEmpty, terminalReasonCode == 6 {
+        } else if old == .disconnected, self.detail.isEmpty, terminalReasonCode == 6 {
             terminalReasonCode = 0
         }
         if let record = dropTracker.handle(
@@ -888,6 +889,13 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
                 if reason == 7 {
                     self.loginIntentActive = false
                     self.onDemand.credentialsRefused()
+                } else if [2, 5].contains(reason), !self.loginSettled, self.engineRequest == .none,
+                          self.activeConnectionCredentials != nil,
+                          self.activeConnectionProfileServer == ProfileStore.loadProfile().server {
+                    // The gateway or the phone said no to this very login while the App
+                    // was still trying: that is the answer, not one more reason to ring
+                    // (§175.6). Another server chosen since has not been asked yet.
+                    self.stopLogin(nil)
                 }
                 self.applyTerminalToDrop(reason, retries: retries)
                 Notifier.shared.notifyTerminal(reasonCode: reason, detail: self.lastError ?? self.detail)
@@ -897,13 +905,13 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
 
     /// §89.2. Call from the main App on its main queue.
 
-    func egressRPC<Value>(_ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Value) -> Void) -> Void,
+    func egressRPC<Value>(late: (() -> Void)? = nil, _ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Value) -> Void) -> Void,
                           completion: @escaping (Value?) -> Void) {
         guard HelperInstaller.installedHelperMatchesBundle else {
             completion(nil)
             return
         }
-        ask(call, completion: completion)
+        ask(late: late, call, completion: completion)
     }
 
     /// Distinguishes a live-but-slow background service (`.timedOut`) from a
@@ -927,15 +935,25 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// (§134.4). What has to be cleaned up afterwards goes into `completion`,
     /// never into the reply alone: a stuck service once kept the relay's port
     /// that way, and no later login could start.
-    func ask<Value>(within limit: TimeInterval = 3,
+    /// `late`: for requests that change the session. The service carries them
+    /// out even when it was too busy to answer in time; its answer then says
+    /// that what the App shows is old. Never a reason to send it again.
+    func ask<Value>(within limit: TimeInterval = 3, late: (() -> Void)? = nil,
                     _ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Value) -> Void) -> Void,
                     completion: @escaping (Value?) -> Void) {
-        askDetailed(within: limit, call) { outcome in
+        askDetailed(within: limit, late: late, call) { outcome in
             completion(outcome.value)
         }
     }
 
-    func askDetailed<Value>(within limit: TimeInterval = 3,
+    /// A request was carried out after the App had stopped waiting for it.
+    func readStateAgain() {
+        guard !resettingNetwork, !endingApp else { return }
+        refreshStatus()
+        refreshHeld()
+    }
+
+    func askDetailed<Value>(within limit: TimeInterval = 3, late: (() -> Void)? = nil,
                             _ call: @escaping (AlwaysConnectHelperProtocol, @escaping (Value) -> Void) -> Void,
                             completion: @escaping (AskOutcome<Value>) -> Void) {
         var pending = true
@@ -943,19 +961,12 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
             guard pending else { return }
             pending = false
             completion(result)
-            switch result {
-            case .timedOut: serviceMissed = true
-            case .value where serviceMissed && !resettingNetwork:
-                // It answers again: what it did meanwhile was never heard (§175.5).
-                serviceMissed = false
-                refreshStatus()
-                refreshHeld()
-            default: break
-            }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + limit) { finish(.timedOut) }
         ensureConnection(onError: { DispatchQueue.main.async { finish(.transportError) } }) { proxy in
-            call(proxy) { result in DispatchQueue.main.async { finish(.value(result)) } }
+            call(proxy) { result in
+                DispatchQueue.main.async { if pending { finish(.value(result)) } else { late?() } }
+            }
         }
     }
 
@@ -982,11 +993,11 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     var restartRecoveryAsking = false
     /// 断线保护 went off and the service running now has not taken it.
     var dropProtectionUntold = false
-    /// A request ran out of time, so the service's state may differ from ours.
-    var serviceMissed = false
     /// The user's disconnect, until the service has confirmed it: a service
     /// that went away meanwhile takes the request with it (§134.4).
-    var stopUnconfirmed = false
+    var stopUnconfirmed: Bool { stopAsked != nil }
+    /// Which service was asked; only another one has to be told again.
+    var stopAsked: ServiceMark?
     var restartRecoveryGeneration = 0
 
     // MARK: - Settings process mirror (§32.15)
@@ -1098,7 +1109,7 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         rejectedLoginHeld = false
         clearLoginChallenge()
         // The engine it started for this login is gone with it (§175).
-        if engineAccepted { engineAccepted = false; preparingEngine = false }
+        if engineRequest == .taken { engineRequest = .none; preparingEngine = false }
         // A new process starts with protection on: a hold of the old one stays until it is told.
         dropProtectionUntold = !ProfileStore.loadAppSettings().isDropProtectionOn
         // Nothing is left to log out through a detached relay (§134.4).

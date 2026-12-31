@@ -760,6 +760,15 @@ final class CertificateRelay {
         ))
     }
 
+    /// Says once more that the gateway's address is silent, if it still is:
+    /// nobody could act on it the first time (§175.6).
+    func repeatUnreachable() {
+        queue.async { [weak self] in
+            guard let self, self.silentHandshakes >= 3, let ip = self.gatewayIp else { return }
+            self.onGatewayUnreachable?(ip)
+        }
+    }
+
     // MARK: - Helpers
 
     /// Throwaway listener identity: a self-signed RSA certificate made
