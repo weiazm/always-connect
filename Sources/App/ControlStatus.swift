@@ -82,6 +82,7 @@ enum ControlStatus {
             "last_error": redactedDetail(
                 (manager.localNetworkRecoveryUnconfirmed ? manager.detail : nil)
                     ?? manager.lastError ?? manager.autoStopNotice ?? manager.loginProtectionNotice
+                    ?? manager.authRefusedNotice
             ),
             "last_drop": manager.lastDrop.map(drop) as Any? ?? null,
         ]

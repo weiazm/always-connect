@@ -31,6 +31,7 @@ const FIXED: &[&str] = &[
     "后台服务没有及时接受出口保护设置",
     "未确认网络已恢复直连，请检查后台服务后重试。",
     "登录网关证书校验失败",
+    "上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复",
     "无法验证跳转后的登录网关，请重试",
     // The certificate relay.
     "钥匙串里没有可用的公司证书，请在设置里选择证书",
@@ -182,6 +183,7 @@ mod tests {
             }
             texts.extend(all(source, r#"(?:loginStepFailed|finish)\((?:\.\w+\()?"([^"]+)"|\?\? "：([^"]+)""#));
         }
+        texts.extend(all(include_str!("../../Sources/App/HelperClient.swift"), r#"authRefusedText: String \{ "([^"]+)""#));
         texts.extend(all(block(include_str!("../../Sources/Shared/HelperXPC.swift"), "enum ProtectedLoginNotice"), r#" = "([^"]+)""#));
         texts.extend(all(include_str!("../../Sources/Helper/HelperDaemon.swift"),
                          r#"(?:blockOnly: true, notice: |reject\(|reply\(false, \[\], )"([^"]+)""#));

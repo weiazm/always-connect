@@ -425,6 +425,16 @@ struct DisplayConsistencyHarness {
                 check(cliLastError.contains("本地网络恢复未确认"),
                       "[\(row.id)] INVARIANT: CLI last_error surfaces unconfirmed recovery (got \(cliLastError))")
             }
+            if row.id == "09b-stopped-rejected-password" {
+                // §166: the command line gives the reason the panel gives.
+                let reason = cli["last_error"] as? String ?? ""
+                check(!reason.isEmpty && reason == client.stateLine && reason == client.authRefusedNotice && look.line == reason
+                      && (menuButton.toolTip ?? "").contains(reason),
+                      "[\(row.id)] CLI last_error is the panel's sentence (got '\(reason)', panel '\(client.stateLine)')")
+            } else {
+                check(client.authRefusedNotice == nil && !(cli["last_error"] as? String ?? "").contains("已暂停自动连接"),
+                      "[\(row.id)] no refused-password reason without a refusal")
+            }
             if row.id == "01e-disconnecting" {
                 let tooltip = menuButton.toolTip ?? ""
                 check(!client.switchIsOn && !client.showsConnected,
@@ -432,6 +442,26 @@ struct DisplayConsistencyHarness {
                 check(tooltip.contains("正在断开") && header.look.headline.contains("正在断开") && look.line.contains("正在断开"),
                       "[\(row.id)] INVARIANT: all surfaces show 正在断开… (tooltip=\(tooltip), panel=\(header.look.headline), settings=\(look.line))")
             }
+        }
+
+        // §166: a new password or a manual connect clears the reason, through the machine that set it.
+        client.applyRemoteSnapshot("{\"state\":0,\"detail\":\"\",\"helperAvailable\":true}")
+        client.onDemand.changed = { client.authRefused = client.onDemand.authRefused }
+        client.onDemand.authRefusedChanged = { _ in }
+        client.onDemand.connect = {}
+        client.onDemand.connectAtLaunch = {}
+        client.onDemand.active = { false }
+        client.onDemand.autoConnect = { false }
+        let clearings: [(String, () -> Void)] = [
+            ("a new password", { client.onDemand.credentialsChanged() }),
+            ("a manual connect", { client.onDemand.requestConnection(manual: true) {} }),
+        ]
+        for (what, clear) in clearings {
+            client.onDemand.credentialsRefused()
+            check(ControlStatus.snapshot()["last_error"] as? String == HelperClient.authRefusedText,
+                  "[authRefused] a refused password reaches CLI last_error")
+            clear()
+            check(ControlStatus.snapshot()["last_error"] is NSNull, "[authRefused] \(what) clears CLI last_error")
         }
 
         // Notification:ControlPrompt.changed -> ControlStatus.observe() + snapshot()["waiting"]

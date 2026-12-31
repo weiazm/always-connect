@@ -282,8 +282,8 @@ struct PanelView: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if manager.authRefused, manager.state == .disconnected {
-                Text("上次账号或密码被拒绝，已暂停自动连接。更新密码或手动连接后恢复")
+            if let notice = manager.authRefusedNotice {
+                Text(notice)
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)

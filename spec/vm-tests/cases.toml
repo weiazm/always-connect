@@ -1467,6 +1467,28 @@ expect = [
 refs = ["DESIGN §25.2", "O1"]
 
 [[case]]
+id = "CLI-11"
+feature = "cli-control"
+type = "regression"
+priority = "P2"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/display-consistency-test.sh"
+timeout_sec = 180
+title = "密码被拒后 status 的 last_error 与面板同一句话（模拟）"
+run = ["scripts/display-consistency-test.sh"]
+expect = [
+  "密码被拒并恢复直连后，last_error 与面板、设置、菜单栏提示的原因逐字相同",
+  "更新密码或手动连接后，last_error 变回 null",
+  "其他状态不出现这句话",
+]
+refs = ["DESIGN §一百六十六"]
+notes = "面板写着已暂停自动连接，命令行的 last_error 是 null，脚本无从知道为什么不再自动连接。"
+
+[[case]]
 id = "RUN-01"
 feature = "cli-control"
 type = "smoke"
