@@ -8372,6 +8372,32 @@ refs = ["DESIGN §151"]
 notes = "DROP-15 暴露：hand_back.rs 原把 503/暂时性错误与 401 同等判为 gateway_answered，导致删除 session.json 并多弹一次手机确认。"
 
 [[case]]
+id = "DROP-23"
+feature = "drop-protection"
+type = "regression"
+priority = "P0"
+method = "vm"
+group = "protection"
+isolation = "fresh-base"
+cuts_network = true
+requires = ["tls_cert"]
+entry = "py:skywalk_cases:case_drop_23"
+timeout_sec = 220
+harness = "batch"
+title = "开机前残留 QUIC 用户态连接提醒、退出消退与无残留不误报"
+steps = [
+  "在干净克隆刚开机且 AlwaysConnect 尚未安装、net.filter_state 为空时，启动 quic-reminder-probe 与宿主机建立真实 QUIC 连接，核实其在物理网卡走用户态 Skywalk（Port > 1）",
+  "安装启动 AlwaysConnect 并启用断线保护进入封网，记录该既有 QUIC 的漏包数作为已知限制，并检查 alwaysconnect status --json 与 checkup --json",
+  "退出 quic-reminder-probe 后复查 status --json，确认残留提醒消失；随后在 net.filter_state 已含 pf 后新建 QUIC 连接，复查确认无误报",
+]
+expect = [
+  "存在开机前残留 QUIC 时，status --json 的 pre_protection_flows 报出 detected、filter_state_before=empty、程序名与退出重开指引，checkup 报出 protection.pre_flows（warning=true, passed=false）",
+  "退出对应程序后 user_flow_count 归 0、提醒消失；net.filter_state 含 pf 后新建的 QUIC 连接走内核 BSD 且不误报；报告如实记录漏包数与已知限制（用户 2026-12-31 选定只提醒不加开机任务）",
+]
+refs = ["DESIGN §163"]
+notes = "开机后首次触碰 PF 之前已建连的 QUIC 流绕过防火墙（pfctl -s states 为 0）；重设/删加同 IP 与删路由均经实测证伪，用户 2026-12-31 决定不加开机任务、改为准确提醒。去掉修复时本用例必失败。"
+
+[[case]]
 id = "DNS-30"
 feature = "route-dns"
 type = "regression"
