@@ -312,6 +312,10 @@ const LOGIN_CHALLENGE_TIMEOUT: &str = "没有及时输入验证码，已停止�
 const LOGIN_CONFIG_TIMEOUT: &str = "登录已通过，但配置 Cisco 网络超时，正在保留会话重试";
 const LOGIN_CONFIG_REPEATED: &str = "登录已通过，但连续配置 Cisco 网络失败（可能有其他 VPN 占用路由或网络不稳定），正在重试";
 pub(crate) const LOGIN_SERVER_UNAVAILABLE: &str = "VPN 服务器暂时不可用，正在重试";
+/// An engine whose hold on the network went to another connection (§171).
+const LOGIN_SUPERSEDED: &str = "这次登录已经失效，请重新连接";
+/// Time for the stop of a really replaced engine to arrive.
+const SUPERSEDED_RECHECK_SECS: f64 = 2.0;
 
 /// Whom to connect to after an attempt that never reached the tunnel, and
 /// whether that is the gateway. With no gateway address known, connecting to
@@ -353,6 +357,7 @@ pub(crate) fn login_failure_detail(detail: &str) -> Option<&'static str> {
         LOGIN_CONFIG_TIMEOUT,
         LOGIN_CONFIG_REPEATED,
         LOGIN_SERVER_UNAVAILABLE,
+        LOGIN_SUPERSEDED,
     ]
         .into_iter().find(|label| *label == detail)
 }
@@ -869,6 +874,8 @@ struct Core {
     route_error: Option<String>,
     /// Attempts in a row that ended before the connect hook (§81).
     unhooked_attempts: u32,
+    /// The previous start found the network hold given away (§171).
+    superseded_once: bool,
     path_probe: Option<u64>,
     last_probe_reachable: Option<bool>,
     /// Probes in a row the gateway did not answer through this router, and
@@ -1063,6 +1070,7 @@ impl Engine {
                 network_retries: RetryBook::default(),
                 route_error: None,
                 unhooked_attempts: 0,
+                superseded_once: false,
                 path_probe: None,
                 last_probe_reachable: None,
                 dead_probes: 0,

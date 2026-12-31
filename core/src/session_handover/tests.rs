@@ -54,6 +54,13 @@ struct SimWorld {
     has_saved_cookie: bool,
     /// Whether a running engine has reached `Connected` at least once.
     connected_engines: BTreeSet<EngineId>,
+    /// `NetworkGuard`'s own-holder generation, the generation up to which PF
+    /// loads are suppressed, and each engine's own generation (§171).
+    guard_generation: u64,
+    suppressed_generation: u64,
+    holders: BTreeMap<EngineId, u64>,
+    /// Engines that ever ran with drop protection: only they can load PF.
+    protecting: BTreeSet<EngineId>,
     /// Trace of steps for clear failure diagnostics.
     trace: Vec<String>,
 }
@@ -96,6 +103,10 @@ impl SimWorld {
             password_spawns: 0,
             has_saved_cookie: false,
             connected_engines: BTreeSet::new(),
+            guard_generation: 0,
+            suppressed_generation: 0,
+            holders: BTreeMap::new(),
+            protecting: BTreeSet::new(),
             trace: Vec::new(),
         }
     }
@@ -155,7 +166,10 @@ impl SimWorld {
         }
         self.last_user_op = Some(LastUserOp::LoginHolder);
         self.trace.push("StartLoginHolder".into());
-        self.apply(Event::StartLoginHolder)
+        let actions = self.apply(Event::StartLoginHolder);
+        self.guard_generation += 1; // HelperSession.startLoginHolder takes a new holder.
+        self.assert_step_invariants();
+        actions
     }
 
     fn fire_timeout(&mut self, idx: usize) -> Vec<Action> {
@@ -235,8 +249,9 @@ impl SimWorld {
             }
             Action::EnableDropProtection => {
                 // Armed once an engine starts or login holder installs.
+                self.suppressed_generation = 0;
             }
-            Action::SupersedeGuard => {}
+            Action::SupersedeGuard => self.guard_generation += 1,
             Action::DisableDropProtectionAndReleaseGuard => {
                 assert!(
                     self.user_allowed_pf_release,
@@ -244,6 +259,7 @@ impl SimWorld {
                     self.trace
                 );
                 self.pf_held = false;
+                self.suppressed_generation = self.suppressed_generation.max(self.guard_generation);
             }
             Action::SupersedeAndReleaseGuard { .. } => {
                 assert!(
@@ -252,6 +268,7 @@ impl SimWorld {
                     self.trace
                 );
                 self.pf_held = false;
+                self.guard_generation += 1;
             }
             Action::StopEngine { tx, engine, .. } => {
                 self.pending_stops.push((*tx, *engine, false));
@@ -321,6 +338,11 @@ impl SimWorld {
                     self.trace
                 );
                 self.live_children.insert(*engine);
+                self.guard_generation += 1; // Engine::new takes a new holder.
+                self.holders.insert(*engine, self.guard_generation);
+                if self.sm.drop_protection() {
+                    self.protecting.insert(*engine);
+                }
                 self.dirty_routes_owner = Some(*engine);
                 if self.sm.drop_protection() {
                     self.pf_held = true;
@@ -359,13 +381,17 @@ impl SimWorld {
             Action::StopProxyOnly { .. } => {
                 self.proxy_only_reconciled = false;
             }
+            Action::UpdateEngineDropProtection { engine, on } => {
+                if *on {
+                    self.protecting.insert(*engine);
+                }
+            }
             Action::ReconcileProxyOnly => {
                 self.proxy_only_reconciled = true;
             }
             Action::ShutdownFinish { .. }
             | Action::StopAllProxies
             | Action::PrepareRestart { .. }
-            | Action::UpdateEngineDropProtection { .. }
             | Action::UpdateEngineEgress { .. }
             | Action::RerouteDropProtectionChanged => {}
         }
@@ -398,6 +424,25 @@ impl SimWorld {
                 count,
                 self.trace
             );
+        }
+        // Invariant 8 (§171): the engine in use is never superseded; one on its
+        // way out always is.
+        for (engine, holder) in &self.holders {
+            let stale = *holder != self.guard_generation;
+            if self.sm.active_engine() == Some(*engine) {
+                assert!(!stale, "the active engine was superseded! trace={:?}", self.trace);
+            } else if self.live_children.contains(engine) {
+                assert!(stale, "a replaced engine still owns the guard! trace={:?}", self.trace);
+            }
+            // Invariant 9 (§144.4): with drop protection off nothing late can
+            // close the network again.
+            if !self.sm.drop_protection() && self.protecting.contains(engine) && self.live_children.contains(engine) {
+                assert!(
+                    stale || *holder <= self.suppressed_generation,
+                    "a late PF load could block the network after drop-off! trace={:?}",
+                    self.trace
+                );
+            }
         }
         // Invariant 7: whenever the user's latest op is Connect, UI must NEVER
         // remain on "正在断开…" (Disconnecting), including during Case 2 handover.
