@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import time
 
 import lifecycle_cases as lifecycle
 
@@ -19,6 +20,9 @@ _PROXY_ANCHOR = "com.apple/301.AlwaysConnectProxy"
 _PROXY_DNS_KEY = "State:/Network/Service/AlwaysConnect-Proxy/DNS"
 _SEPARATOR = "\n-- reuse gate --\n"
 _TIMEOUT = 8
+_FALLBACK_SETTLE_SECONDS = 3.0
+_NETWORK_SETTLE_SECONDS = 2.0
+_POLL_INTERVAL = 0.2
 _FORBIDDEN_PROCESSES = frozenset({
     "openconnect",
     "alwaysconnect-proxy",
@@ -402,6 +406,58 @@ def _direct_tls(host, guest, defaults):
            "TLS probe route differs from the physical default")
 
 
+def _check_fallback(guest):
+    """Verify fallback is disarmed.
+
+    If `deadline.json` is still present, fail immediately (real disarm failure).
+    If `deadline.json` is already gone but launchd's WatchPaths worker is still
+    exiting, wait up to `_FALLBACK_SETTLE_SECONDS` before reporting the worker
+    as stuck.
+    """
+    deadline = time.monotonic() + _FALLBACK_SETTLE_SECONDS
+    while True:
+        status = _read("Guest fallback status unavailable", lifecycle._fallback_status, guest)
+        if status.get("deadline_present"):
+            raise ReuseGateError("Guest network fallback deadline file remains")
+        if lifecycle._fallback_is_clean(status):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ReuseGateError("Guest network fallback worker is still running")
+        time.sleep(min(_POLL_INTERVAL, remaining))
+
+
+def _check_network_settled(guest, before):
+    """Read network state, allowing a short settle window for async OS teardown.
+
+    Synchronous residue (routes, aliases, AlwaysConnect/Proxy DNS keys) fails
+    immediately. Dying child processes (`ps` reap) and `scutil --dns` unicast
+    propagation after cleanup get up to `_NETWORK_SETTLE_SECONDS` when verifying
+    against a baseline.
+    """
+    deadline = time.monotonic() + (_NETWORK_SETTLE_SECONDS if before is not None else 0.0)
+    while True:
+        try:
+            routes, aliases, dns, dns_summary, defaults = _read("Guest network state unavailable", _network, guest)
+        except ReuseGateError as error:
+            if before is not None and error.errors == ("Residual tunnel or capture processes remain",):
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(_POLL_INTERVAL, remaining))
+                    continue
+            raise
+        _check(before is None or routes == before._routes, "Guest routes changed")
+        _check(before is None or aliases == before._aliases, "Guest interface aliases changed")
+        if before is not None and dns != before._dns:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(_POLL_INTERVAL, remaining))
+                continue
+            diff = _dns_diff_summary(before._dns_summary, dns_summary)
+            raise ReuseGateError(f"Guest DNS state changed ({diff})")
+        return routes, aliases, dns, dns_summary, defaults
+
+
 def _inspect(host, guest, before=None):
     identity = _read("Guest identity unavailable", _identity, guest)
     _check(before is None or identity == before._guest, "Baseline belongs to another guest boot")
@@ -415,18 +471,12 @@ def _inspect(host, guest, before=None):
     _check(before is None or app == before._app, "Installed App changed")
     _check(before is None or status == before._status, "Configured connection state changed")
 
-    _check(_read("Guest fallback status unavailable", lifecycle._fallback_clean, guest),
-           "Guest network fallback is still armed or running")
+    _check_fallback(guest)
     anchors = _read("Project PF anchors unavailable", guest.root, "/bin/sh", "-ec", _ANCHORS, "reuse-gate",
                     host.PROTECTION_ANCHOR, _PROXY_ANCHOR).stdout
     _check(anchors in ("present", "absent"), "Project PF anchors unavailable")
     _check(anchors == "absent", "Project PF rules remain")
-    routes, aliases, dns, dns_summary, defaults = _read("Guest network state unavailable", _network, guest)
-    _check(before is None or routes == before._routes, "Guest routes changed")
-    _check(before is None or aliases == before._aliases, "Guest interface aliases changed")
-    if before is not None and dns != before._dns:
-        diff = _dns_diff_summary(before._dns_summary, dns_summary)
-        raise ReuseGateError(f"Guest DNS state changed ({diff})")
+    routes, aliases, dns, dns_summary, defaults = _check_network_settled(guest, before)
     keychain = _read("Guest keychain state unavailable", _keychain, guest)
     _check(before is None or keychain == before._keychain, "Guest keychain state changed")
     config = _read("Private config comparison unavailable", _config_digest, guest)

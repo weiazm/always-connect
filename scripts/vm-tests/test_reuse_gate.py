@@ -125,9 +125,13 @@ class Guest:
                 raise self.status
             return reply(json.dumps(self.status))
         if args == ("/bin/sh", "-ec", reuse_gate._NETWORK):
+            scutil_dns = self.scutil_dns.pop(0) if isinstance(self.scutil_dns, list) and len(self.scutil_dns) > 1 else (
+                self.scutil_dns[0] if isinstance(self.scutil_dns, list) else self.scutil_dns)
+            ps_output = self.ps_output.pop(0) if isinstance(self.ps_output, list) and len(self.ps_output) > 1 else (
+                self.ps_output[0] if isinstance(self.ps_output, list) else self.ps_output)
             return reply(reuse_gate._SEPARATOR.join((
                 self.routes, IPV6_ROUTES, self.lo0, self.en0, self.proxy_dns,
-                self.scutil_dns, self.ac_services, self.ps_output,
+                scutil_dns, self.ac_services, ps_output,
             )))
         if args == ("/bin/sh", "-ec", reuse_gate._KEYCHAIN):
             return reply(reuse_gate._SEPARATOR.join((
@@ -152,7 +156,9 @@ class Guest:
         if args[:2] == ("/bin/sh", "-c") and args[-1] == HOST.FALLBACK_FILE:
             return reply(self.deadline)
         if args == ("/bin/launchctl", "print", HOST.FALLBACK_JOB):
-            return reply(self.job)
+            job = self.job.pop(0) if isinstance(self.job, list) and len(self.job) > 1 else (
+                self.job[0] if isinstance(self.job, list) else self.job)
+            return reply(job)
         if args == ("/bin/sh", "-ec", reuse_gate._ANCHORS, "reuse-gate",
                     HOST.PROTECTION_ANCHOR, "com.apple/301.AlwaysConnectProxy"):
             assert "-sr" in args[2] and "-sn" in args[2]
@@ -222,13 +228,61 @@ class ReuseGateTests(unittest.TestCase):
             reuse_gate.snapshot(HOST, self.guest)
 
     def test_fallback_deadline_and_active_worker_block_reuse(self):
-        self.guest.deadline = "present"
-        self.assert_rejected("Guest network fallback is still armed or running")
+        # Deadline file still present fails immediately (no settling wait).
+        with patch.object(reuse_gate.time, "sleep") as sleep_mock:
+            self.guest.deadline = "present"
+            self.assert_rejected("Guest network fallback deadline file remains")
+            sleep_mock.assert_not_called()
+
+        # Deadline file gone, worker transiently exiting within 3 s -> passes.
         self.guest.deadline = "absent"
+        self.guest.job = ["\tstate = running\n\tpid = 124", "\tstate = running\n\tpid = 124", "\tstate = spawn scheduled"]
+        with patch.object(reuse_gate, "_POLL_INTERVAL", 0.0):
+            self.assertEqual(self.verdict(), {"ok": True, "errors": []})
+        self.guest.commands.clear()
+
+        # Deadline file gone, worker stays running past 3 s -> distinct worker error.
         self.guest.job = "\tstate = running\n\tpid = 124"
-        self.assert_rejected("Guest network fallback is still armed or running")
+        clock = [0.0]
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_sleep(dt):
+            clock[0] += dt
+
+        with patch.object(reuse_gate.time, "monotonic", side_effect=fake_monotonic), \
+             patch.object(reuse_gate.time, "sleep", side_effect=fake_sleep):
+            self.assert_rejected("Guest network fallback worker is still running")
+            self.assertGreaterEqual(clock[0], reuse_gate._FALLBACK_SETTLE_SECONDS)
+
         self.guest.job = "\tstate = spawn scheduled"
         self.assertEqual(self.verdict(), {"ok": True, "errors": []})
+
+    def test_transient_exiting_process_and_dns_propagation_settle(self):
+        # Transient dying process settles within 2 s.
+        self.guest.ps_output = [PS_OUTPUT + "/usr/sbin/tcpdump\n", PS_OUTPUT]
+        with patch.object(reuse_gate, "_POLL_INTERVAL", 0.0):
+            self.assertEqual(self.verdict(), {"ok": True, "errors": []})
+        self.guest.commands.clear()
+
+        # Transient unicast DNS propagation settles within 2 s.
+        self.guest.ps_output = PS_OUTPUT
+        self.guest.scutil_dns = [
+            SCUTIL_DNS + "\nresolver #4\n  domain : transient.example\n  nameserver[0] : 10.99.88.77\n  if_index : 5 (en1)\n",
+            SCUTIL_DNS,
+        ]
+        with patch.object(reuse_gate, "_POLL_INTERVAL", 0.0):
+            self.assertEqual(self.verdict(), {"ok": True, "errors": []})
+        self.guest.commands.clear()
+
+        # Residual AlwaysConnect DNS key fails immediately without waiting.
+        self.guest.scutil_dns = SCUTIL_DNS
+        self.guest.ac_services = "subKey [0] = State:/Network/Service/AlwaysConnect/DNS\n"
+        with patch.object(reuse_gate.time, "sleep") as sleep_mock:
+            self.assert_rejected("AlwaysConnect DNS registration remains")
+            sleep_mock.assert_not_called()
+        self.guest.ac_services = ""
 
     def test_pf_redirect_is_residue_even_with_a_clean_status(self):
         self.guest.rules = f"rdr from {PRIVATE} to any"
@@ -296,7 +350,8 @@ class ReuseGateTests(unittest.TestCase):
         self.guest.scutil_dns = SCUTIL_DNS + (
             f"\nresolver #4\n  domain : {PRIVATE}\n  nameserver[0] : 10.99.88.77\n  if_index : 5 (en1)\n"
         )
-        result = self.verdict()
+        with patch.object(reuse_gate, "_NETWORK_SETTLE_SECONDS", 0.0):
+            result = self.verdict()
         self.assertIs(result["ok"], False)
         self.assertEqual(len(result["errors"]), 1)
         err = result["errors"][0]
@@ -306,13 +361,14 @@ class ReuseGateTests(unittest.TestCase):
         self.assertNotIn("10.99.88.77", err)
 
     def test_rejects_residual_tunnel_proxy_gate_or_capture_processes(self):
-        for proc in ("/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect",
-                     "/Library/PrivilegedHelperTools/AlwaysConnect-proxy/bin/alwaysconnect-proxy",
-                     "/usr/sbin/tcpdump",
-                     "alwaysconnect-gate"):
-            with self.subTest(proc=proc):
-                self.guest.ps_output = PS_OUTPUT + proc + "\n"
-                self.assert_rejected("Residual tunnel or capture processes remain")
+        with patch.object(reuse_gate, "_NETWORK_SETTLE_SECONDS", 0.0):
+            for proc in ("/Library/PrivilegedHelperTools/AlwaysConnect-openconnect/bin/openconnect",
+                         "/Library/PrivilegedHelperTools/AlwaysConnect-proxy/bin/alwaysconnect-proxy",
+                         "/usr/sbin/tcpdump",
+                         "alwaysconnect-gate"):
+                with self.subTest(proc=proc):
+                    self.guest.ps_output = PS_OUTPUT + proc + "\n"
+                    self.assert_rejected("Residual tunnel or capture processes remain")
 
     def test_rejects_leftover_cstp_keychain_or_changed_app_keychain_entries(self):
         self.guest.keychain_files = KEYCHAIN_FILES + "cstp-0123456789.keychain-db\n"
