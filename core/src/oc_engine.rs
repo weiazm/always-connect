@@ -945,6 +945,9 @@ pub struct Shared {
     awake_clock: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
     #[cfg(test)]
     local_ip_hook: Mutex<Option<Arc<dyn Fn(&str) -> Option<std::net::Ipv4Addr> + Send + Sync>>>,
+    /// The caller of a stop held up right after the signal (§181).
+    #[cfg(test)]
+    after_stop_signal: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 pub struct Engine {
@@ -1114,6 +1117,8 @@ impl Engine {
             awake_clock: Mutex::new(None),
             #[cfg(test)]
             local_ip_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_stop_signal: Mutex::new(None),
         });
         let s = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -1139,11 +1144,16 @@ impl Engine {
     pub fn stop(&self, keep_session: bool, notify: bool) {
         self.shared.stopping.store(true, Ordering::SeqCst);
         self.shared.gate.stop();
-        // Flag and signal before queueing Event::Stop so an in-flight network
-        // transition does not delay openconnect's logout or force-kill (§141).
         self.shared.install_manual_flag_file();
-        self.shared.signal_child_stop(keep_session);
+        // Queued before the signal: what openconnect says and does because of
+        // it then always finds the stop already taken, never a refused login
+        // or a drop (§181). Queueing does not wait for the engine, so an
+        // in-flight network transition still delays neither openconnect's
+        // logout nor its force-kill (§141).
         self.send(Event::Stop { keep_session, notify });
+        self.shared.signal_child_stop(keep_session);
+        #[cfg(test)]
+        if let Some(pause) = self.shared.after_stop_signal.lock().unwrap().clone() { pause(); }
     }
 
     /// Runs `work` on the engine thread, after what was asked of it before, and waits
@@ -1177,6 +1187,20 @@ impl Engine {
     #[cfg(test)]
     pub(super) fn set_test_awake_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
         *self.shared.awake_clock.lock().unwrap() = Some(clock);
+    }
+
+    /// A stop's caller loses the CPU right after the signal, until the engine
+    /// is dealing with openconnect's exit (§181).
+    #[cfg(test)]
+    pub(super) fn hold_stops_until_the_exit_is_handled(&self) {
+        let shared = Arc::downgrade(&self.shared);
+        *self.shared.after_stop_signal.lock().unwrap() = Some(Arc::new(move || {
+            let Some(shared) = shared.upgrade() else { return };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && shared.child_pid.lock().unwrap().is_some() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }));
     }
 
     /// The platform's HTTPS-through-the-tunnel probe (§66.4).

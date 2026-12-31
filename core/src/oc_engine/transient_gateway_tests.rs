@@ -543,6 +543,50 @@ while :; do sleep 0.05; done
     h.stop_and_cleanup();
 }
 
+/// Disconnecting a live tunnel: openconnect is gone before the engine takes the
+/// stop (§181). That is no drop, so nothing is blocked once more and no new
+/// login begins. The same exit without a stop still blocks the network.
+#[test]
+fn only_an_exit_nobody_asked_for_is_a_drop() {
+    let script = r#"#!/bin/sh
+D=$(dirname "$0")
+read -r cred
+echo "$cred" >> "$D/starts.log"
+trap 'exit 1' TERM HUP
+echo 'AC_HOOK connect tun=utun99 gateway=198.51.100.7'
+while [ ! -f "$D/drop" ]; do sleep 0.02; done
+exit 1
+"#;
+    for (stop, keep_session) in [(true, false), (true, true), (false, false)] {
+        let h = ProbeHarness::new("stop-or-drop", script, |c| c.test_backoff_cap = Some(30.0));
+        h.arm_login_hold();
+        h.engine.start();
+        assert!(wait_for(WAIT, || h.details.lock().unwrap().iter().any(|(code, _)| *code == 4)));
+        let loads = || std::fs::read_to_string(h.dir.join("pfctl.log")).unwrap().lines().filter(|l| l.contains("-f -")).count();
+        // The rules for the tunnel are in place before the drop or the stop.
+        assert!(wait_for(WAIT, || h.engine.info().tunnel_if.is_some()));
+        let (loaded, reported) = (loads(), h.details.lock().unwrap().len());
+        if stop {
+            h.engine.hold_stops_until_the_exit_is_handled();
+            h.engine.stop(keep_session, true);
+            assert!(h.stopped.recv_timeout(Duration::from_secs(5)).is_ok());
+            assert_eq!(loads(), loaded, "nothing is blocked again on the way out");
+            assert_eq!(h.details.lock().unwrap()[reported..], [(0, String::new())]);
+            assert_eq!(h.starts().len(), 1);
+            assert_eq!(h.engine.info().last_terminal, Some(Terminal::StoppedManual as i32));
+            drop(h.engine);
+            let _ = std::fs::remove_dir_all(&h.dir);
+        } else {
+            std::fs::write(h.dir.join("drop"), "").unwrap();
+            assert!(wait_for(WAIT, || h.details.lock().unwrap().len() > reported));
+            assert!(loads() > loaded, "a real drop blocks the network");
+            assert_eq!(h.pf_flushes(), 0);
+            assert_eq!(h.engine.info().last_terminal, None);
+            h.stop_and_cleanup();
+        }
+    }
+}
+
 /// 9. Cap reached -> single fallback login asks phone ONCE and succeeds (saving
 /// SESSION2 from `> Cookie: webvpn=SESSION2`), then tunnel CONNECT hits 503
 /// again for 7+ more attempts before recovering: MUST reuse SESSION2 without
