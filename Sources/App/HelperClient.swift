@@ -158,9 +158,49 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
     /// "正在确认" instead of "已拦住", while keeping `networkHeld` and the
     /// restore-direct escape hatch available.
     @Published var pfConfirmed = true
+    /// Sanitized snapshot of pre-protection user-space Skywalk connections (§163).
+    struct PreProtectionFlows: Decodable, Equatable {
+        var status: String
+        var filterStateBefore: String
+        var userApps: [String]
+        var userDisplayApps: [String]?
+        var userFlowCount: Int
+        var systemProcesses: [String]
+        var systemFlowCount: Int
+        var bootSession: String?
+        var panelNotice: String?
+        var noticeProtection: String?
+        var noticeVpnAndProtection: String?
+        var noticeVpnOnly: String?
+
+        var displayApps: [String] { userDisplayApps ?? userApps }
+    }
+
     /// Old connections the pre-login cleanup could not clear; login went
     /// ahead under the strict block (§94.2). Reported by the service.
     @Published var oldStateNotice: String?
+    /// Pre-protection user-space Skywalk connections still alive on physical
+    /// interfaces from before AlwaysConnect first touched pf (§163).
+    @Published var preProtectionFlows: PreProtectionFlows?
+    @Published var preProtectionNotice: String?
+
+    /// Context-matched reminder text: never mentions 断线保护 when it is off,
+    /// and stays nil when both VPN and drop protection are off (§163).
+    var activePreProtectionNotice: String? {
+        guard let flows = preProtectionFlows else { return nil }
+        if showsConnected {
+            return protectsDrops ? (flows.noticeVpnAndProtection ?? flows.panelNotice) : flows.noticeVpnOnly
+        }
+        if protectsDrops || networkHeld {
+            return flows.noticeProtection ?? flows.panelNotice
+        }
+        return nil
+    }
+
+    func syncPreProtectionNotice() {
+        let next = activePreProtectionNotice
+        if preProtectionNotice != next { preProtectionNotice = next }
+    }
     @Published var egressLine: String?
     @Published var egressLevel: EgressProtection.Level = .unknown
     @Published var egressNotices: [EgressProtection.BlockedGroupNotice] = []
@@ -749,6 +789,10 @@ final class HelperClient: NSObject, ObservableObject, AlwaysConnectHelperClientP
         }
         if !gatewayTrustFailed {
             Notifier.shared.handleTransition(from: old, to: parsed, blocking: protectsDrops)
+        }
+        syncPreProtectionNotice()
+        if (parsed == .connected && old != .connected) || (networkHeld && old == .disconnected) {
+            refreshPreProtectionFlows(notifyIfNeeded: true)
         }
         updateHoldReminder()
         // Session info (DESIGN.md §十九): the retry count is live

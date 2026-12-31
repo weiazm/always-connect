@@ -256,6 +256,49 @@ fn connection(data: &Value, out: &mut String) {
         on_off(&row["autoConnect"])
     )
     .unwrap();
+    pre_protection_flows(&data["splitStatus"]["preProtectionFlows"], out);
+}
+
+fn safe_proc_name(value: &Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    if text.is_empty() || text.len() > 64 {
+        return None;
+    }
+    if !text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b' ')) {
+        return None;
+    }
+    if text.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+fn pre_protection_flows(row: &Value, out: &mut String) {
+    if !row.is_object() {
+        return;
+    }
+    let status = match row["status"].as_str() {
+        Some("clear") => "无残留",
+        Some("detected") => "发现残留",
+        Some("unknown") => "未知",
+        _ => return,
+    };
+    let before = match row["filterStateBefore"].as_str() {
+        Some("empty") => "空",
+        Some("pf_present") => "已含pf",
+        _ => "未知",
+    };
+    let user_flows = row["userFlowCount"].as_u64().unwrap_or(0);
+    let sys_flows = row["systemFlowCount"].as_u64().unwrap_or(0);
+    let user_apps: Vec<String> = list(&row["userApps"]).iter().take(16).filter_map(safe_proc_name).collect();
+    let sys_procs: Vec<String> = list(&row["systemProcesses"]).iter().take(16).filter_map(safe_proc_name).collect();
+    writeln!(
+        out,
+        "开机前用户态旧连接：{status}（启动前 filter_state={before}，用户程序 {user_flows} 条 [{}]，系统后台 {sys_flows} 条 [{}]）",
+        user_apps.join("、"),
+        sys_procs.join("、")
+    )
+    .unwrap();
 }
 
 fn split(data: &Value, out: &mut String) {
@@ -656,6 +699,7 @@ pub(crate) fn checkup_id(id: &Value, legacy_item: &Value) -> &'static str {
         "protection.pf",
         "protection.anchor",
         "protection.states",
+        "protection.pre_flows",
         "protection.ipv6",
         "protection.peer_tunnels",
         "split.direct_table",
@@ -1160,5 +1204,27 @@ mod tests {
         );
         assert_eq!(tampered, format!("{NOT_REPORTED}\n"));
         assert!(!tampered.contains("LEAK_CANARY"));
+    }
+
+    #[test]
+    fn pre_protection_flows_renders_names_and_counts_only_without_addresses() {
+        let mut out = String::new();
+        pre_protection_flows(
+            &json!({
+                "status": "detected",
+                "filterStateBefore": "empty",
+                "userApps": ["Safari", "192.0.2.9", "bad/name"],
+                "userFlowCount": 2,
+                "systemProcesses": ["networkservicepr"],
+                "systemFlowCount": 1
+            }),
+            &mut out,
+        );
+        assert!(out.contains("发现残留"), "out={out}");
+        assert!(out.contains("Safari"), "out={out}");
+        assert!(out.contains("networkservicepr"), "out={out}");
+        assert!(!out.contains("192.0.2.9"), "IP must be rejected: {out}");
+        assert!(!out.contains("bad/name"), "unsafe name must be rejected: {out}");
+        assert_eq!(checkup_id(&json!("protection.pre_flows"), &Value::Null), "protection.pre_flows");
     }
 }

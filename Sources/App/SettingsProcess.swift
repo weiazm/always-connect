@@ -199,6 +199,12 @@ final class SettingsLink {
         case "observabilitySnapshot":
             client.fetchObservability("diag.snapshot", args: "{\"redact\":true}") { [weak self] json in self?.reply(id, json) }
             return
+        case "observabilityPreFlows":
+            client.fetchObservability("pre-protection-flows") { [weak self] json in self?.reply(id, json) }
+            return
+        case "observabilityPreCheckup":
+            client.fetchObservability("pre-protection-checkup") { [weak self] json in self?.reply(id, json) }
+            return
         case "hotkey": HotkeyManager.shared.apply(ProfileStore.loadAppSettings())
         case "approvalCard": ApprovalPrompt.shared.settingsChanged()
         case "quit":

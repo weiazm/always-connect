@@ -209,6 +209,9 @@ final class NetworkGuard {
     /// JSON string value of the old-connection notice (§94.2), if any.
     var oldStateNoticeJSON: String? { Self.take(ac_guard_old_state_notice_json()) }
 
+    /// Cached JSON object of pre-protection Skywalk user-space flows (§163), O(1).
+    var preProtectionFlowsJSON: String? { Self.take(ac_skywalk_residuals_json()) }
+
     var lastRelease: Release? {
         guard let json = Self.take(ac_guard_last_release()) else { return nil }
         return try? JSONDecoder.iso.decode(Release.self, from: Data(json.utf8))
@@ -316,6 +319,7 @@ private func ac_guard_update_login_networks(_ rules: UnsafePointer<CChar>) -> Un
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).
 func ac_guard_owner_lost(_ sessionActive: Bool) -> Bool { ac_guard_owner_lost_c32(sessionActive ? 1 : 0) }
 @_silgen_name("ac_guard_adopt_at_start") func ac_guard_adopt_at_start()
+@_silgen_name("ac_skywalk_residuals_json") private func ac_skywalk_residuals_json() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("ac_guard_text")
 private func ac_guard_text_c32(_ connected: UInt32, _ inputs: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 /// Bool and 8/16-bit values cross to Rust as 32-bit integers (DESIGN.md §79.5).

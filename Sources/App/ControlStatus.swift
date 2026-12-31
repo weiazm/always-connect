@@ -35,6 +35,26 @@ enum ControlStatus {
         let holding = StatusLook.presentation(for: manager).holding
         var dropProtection: [String: Any] = ["on": manager.protectsDrops, "holding": holding]
         if holding && !p.pfConfirmed { dropProtection["confirmed"] = false }
+        let preFlows: [String: Any] = {
+            guard let pre = manager.preProtectionFlows else {
+                return [
+                    "status": "unknown",
+                    "filter_state_before": "unknown",
+                    "user_apps": [String](),
+                    "user_flow_count": 0,
+                    "system_flow_count": 0,
+                    "notice": null,
+                ]
+            }
+            return [
+                "status": pre.status,
+                "filter_state_before": pre.filterStateBefore,
+                "user_apps": pre.displayApps,
+                "user_flow_count": pre.userFlowCount,
+                "system_flow_count": pre.systemFlowCount,
+                "notice": manager.activePreProtectionNotice as Any? ?? null,
+            ]
+        }()
         return [
             "version": version,
             "connection": [
@@ -46,6 +66,7 @@ enum ControlStatus {
             ],
             "waiting": waiting as Any? ?? null,
             "drop_protection": dropProtection,
+            "pre_protection_flows": preFlows,
             "split": split(settings, manager),
             "egress": egress(settings, manager),
             "helper": [
@@ -82,6 +103,7 @@ enum ControlStatus {
             await within(seconds: 0.5) {
                 await refreshFailedProxyStartup(manager)
                 await refreshDNSHealth(manager)
+                await refreshPreProtectionFlows(manager)
             }
             return .success(snapshot())
         case "version": return .success(["version": version])
@@ -157,6 +179,13 @@ enum ControlStatus {
                 await task.value
                 finish()
             }
+        }
+    }
+
+    private static func refreshPreProtectionFlows(_ manager: HelperClient) async {
+        guard manager.helperAvailable, HelperInstaller.installedHelperMatchesBundle else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            manager.refreshPreProtectionFlows { continuation.resume() }
         }
     }
 

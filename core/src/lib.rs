@@ -53,6 +53,7 @@ pub mod rules;
 pub mod service_sync;
 pub mod session;
 pub mod session_handover;
+pub mod skywalk_residuals;
 pub mod split_policy;
 pub mod split_proxy;
 pub mod state_machine;

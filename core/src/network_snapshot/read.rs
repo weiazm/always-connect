@@ -158,6 +158,12 @@ fn reply(action: &str, args: &Value, helper: bool) -> Value {
     match action {
         #[cfg(target_os = "macos")]
         "router" => serde_json::to_value(super::system::router_check(helper)).unwrap_or(Value::Null),
+        "pre-protection-flows" if helper => {
+            serde_json::to_value(crate::skywalk_residuals::refresh_now()).unwrap_or(Value::Null)
+        }
+        "pre-protection-checkup" if helper => {
+            serde_json::to_value(crate::skywalk_residuals::checkup_item_fresh()).unwrap_or(Value::Null)
+        }
         "summary" if helper => {
             let route_ledger = RUNTIME.get().map(|runtime| {
                 let boot = crate::route_owner::current_boot_session();

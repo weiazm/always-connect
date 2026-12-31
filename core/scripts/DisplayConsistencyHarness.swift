@@ -476,7 +476,74 @@ struct DisplayConsistencyHarness {
         check(client.switchIsOn && client.stateLine == "等待网络恢复",
               "[R4-B2] Settings remoteSnapshot round-trip agrees on switchIsOn=\(client.switchIsOn) stateLine='\(client.stateLine)'")
 
-        print("DisplayConsistencyHarness completed \(rows.count) state rows + ControlPrompt.changed + R4-B2, failures=\(failures)")
+        // §163: Pre-protection Skywalk residual reminder wording matches context
+        // (dropProtection × VPN connected) and stays compact inside PanelView.
+        let samplePre = HelperClient.PreProtectionFlows(
+            status: "detected",
+            filterStateBefore: "empty",
+            userApps: ["com.apple.WebKit.Networking", "Google Chrome Helper", "Slack Helper", "Mail"],
+            userDisplayApps: ["Safari", "Google Chrome", "Slack", "Mail"],
+            userFlowCount: 9,
+            systemProcesses: ["nsurlsessiond"],
+            systemFlowCount: 2,
+            bootSession: "test-boot",
+            panelNotice: "Safari、Google Chrome 等 4 个程序还有开 AlwaysConnect 之前的旧连接，断线保护拦不住；退出再打开它们就好。另有系统自己的连接，通常几十秒到几分钟内会自行结束，不用手动处理。",
+            noticeProtection: "Safari、Google Chrome 等 4 个程序还有开 AlwaysConnect 之前的旧连接，断线保护拦不住；退出再打开它们就好。另有系统自己的连接，通常几十秒到几分钟内会自行结束，不用手动处理。",
+            noticeVpnAndProtection: "Safari、Google Chrome 等 4 个程序还有开 AlwaysConnect 之前的旧连接，不走 Cisco VPN，断线保护也拦不住；退出再打开它们就好。另有系统自己的连接，通常几十秒到几分钟内会自行结束，不用手动处理。",
+            noticeVpnOnly: "Safari、Google Chrome 等 4 个程序还有开 AlwaysConnect 之前的旧连接，仍走本地网络，不走 Cisco VPN；退出再打开它们就好。另有系统自己的连接，通常几十秒到几分钟内会自行结束，不用手动处理。"
+        )
+        client.preProtectionFlows = samplePre
+        var settings = ProfileStore.loadAppSettings()
+        // Case A: dropProtection=false, disconnected -> no notice
+        settings.dropProtection = false
+        ProfileStore.saveAppSettings(settings)
+        client.applyRemoteSnapshot("{\"state\":0,\"detail\":\"\",\"helperAvailable\":true,\"networkHeld\":false}")
+        client.syncPreProtectionNotice()
+        check(client.preProtectionNotice == nil,
+              "[§163] dropProtection=off & disconnected hides preProtectionNotice (got '\(client.preProtectionNotice ?? "nil")')")
+        // Case B: dropProtection=false, connected -> VPN-only wording, never mentions 断线保护
+        client.applyRemoteSnapshot("{\"state\":4,\"detail\":\"tunnel up\",\"helperAvailable\":true,\"networkVerdict\":\"ok\"}")
+        client.syncPreProtectionNotice()
+        check((client.preProtectionNotice ?? "").contains("不走 Cisco VPN")
+              && !(client.preProtectionNotice ?? "").contains("断线保护"),
+              "[§163] dropProtection=off & connected uses VPN-only notice without mentioning 断线保护")
+        // Case C: dropProtection=true, connected -> mentions both Cisco VPN and 断线保护
+        settings.dropProtection = true
+        ProfileStore.saveAppSettings(settings)
+        client.syncPreProtectionNotice()
+        check((client.preProtectionNotice ?? "").contains("不走 Cisco VPN，断线保护也拦不住"),
+              "[§163] dropProtection=on & connected mentions both VPN and drop protection")
+        // Case D: dropProtection=true, disconnected/blocking -> mentions 断线保护拦不住
+        client.applyRemoteSnapshot("{\"state\":5,\"detail\":\"dropped\",\"helperAvailable\":true,\"networkHeld\":true}")
+        client.syncPreProtectionNotice()
+        check((client.preProtectionNotice ?? "").contains("断线保护拦不住")
+              && !(client.preProtectionNotice ?? "").contains("不走 Cisco VPN"),
+              "[§163] dropProtection=on & blocking mentions drop protection only")
+        // Case E: Offscreen full PanelView render with preProtectionNotice stays compact (§152.3)
+        let previewPanel = PanelView(
+            manager: client,
+            profile: profile,
+            onStart: {},
+            onStop: {},
+            preview: PanelPreview(
+                speed: PanelSpeed.Totals(ready: true, total: [180_000, 42_000], vpn: [180_000, 42_000], direct: [0, 0], proxy: [0, 0]),
+                preProtectionNotice: samplePre.noticeProtection
+            )
+        )
+        let panelHost = NSHostingView(rootView: previewPanel.frame(width: 312))
+        let fittedHeight = panelHost.fittingSize.height
+        check(fittedHeight > 120 && fittedHeight <= 520,
+              "[§163] PanelView with 4-app preProtectionNotice stays compact (height=\(Int(fittedHeight))pt)")
+        if let dir = dumpDir {
+            let _ = renderColorCounts(
+                previewPanel, width: 312, height: max(360, ceil(fittedHeight) + 8),
+                savePNG: dir.appendingPathComponent("panel-pre-flows-dark.png")
+            )
+        }
+        client.preProtectionFlows = nil
+        client.syncPreProtectionNotice()
+
+        print("DisplayConsistencyHarness completed \(rows.count) state rows + ControlPrompt.changed + R4-B2 + §163, failures=\(failures)")
         if failures > 0 { exit(1) }
     }
 }

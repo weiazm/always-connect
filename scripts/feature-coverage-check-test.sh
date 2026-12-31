@@ -98,6 +98,7 @@ verdict(&mut out, reference, protection, "probe.dns", "Fixture");
 ''',
     "core/src/diagnostics.rs": 'Section { id: "fixture.bundle" }\n',
     "core/src/network_snapshot/system.rs": "",
+    "core/src/skywalk_residuals.rs": "",
     "scripts/example-test.sh": "",
     "Sources/App/HelperClient.swift": (
         "final class HelperClient {\n"

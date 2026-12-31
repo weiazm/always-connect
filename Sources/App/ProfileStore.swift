@@ -517,6 +517,19 @@ enum ProfileStore {
     /// Secure Client, until they close the panel's note (§124).
     static let connectionMovedNoteKey = "AlwaysConnectConnectionMovedNote"
 
+    /// Boot session UUID for which the one-shot pre-protection residual-flow
+    /// notification has already been posted (§163).
+    static let preProtectionNotifiedBootKey = "AlwaysConnectPreProtectionNotifiedBoot"
+
+    static func consumePreProtectionNotification(bootSession: String) -> Bool {
+        let token = bootSession.isEmpty ? "current-run" : bootSession
+        if UserDefaults.standard.string(forKey: preProtectionNotifiedBootKey) == token {
+            return false
+        }
+        UserDefaults.standard.set(token, forKey: preProtectionNotifiedBootKey)
+        return true
+    }
+
     /// Every launch of the App: settings from the retired connection method
     /// become the App's own connection (§124). True when somebody who had
     /// been connecting the old way has to be told.

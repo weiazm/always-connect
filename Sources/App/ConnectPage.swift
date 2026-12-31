@@ -50,8 +50,11 @@ struct ConnectPage: View {
             } header: {
                 Text("断线了怎么办")
             } footer: {
-                if egressDisabledWithDrop {
-                    Footnote("出口保护已关闭。Cisco 需要重新连接一次才能生效。")
+                VStack(alignment: .leading, spacing: 4) {
+                    if egressDisabledWithDrop {
+                        Footnote("出口保护已关闭。Cisco 需要重新连接一次才能生效。")
+                    }
+                    Footnote("开机后、首次打开 AlwaysConnect 之前已建好的少数 QUIC 连接不受断线保护约束；在「通用」打开「开机时自动打开」能减少这种情况。")
                 }
             }
         }
