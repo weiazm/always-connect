@@ -112,7 +112,6 @@ def case_own_tun_35(scratch)
         lifecycle_mark(session.id, 'waiting-for-network')
         lifecycle_wait(session.id, 'account-saved', 18)
       end
-      protection_request(session.id, 'restore-dhcp-service', seconds: 28)
 
       saved_user, = Open3.capture3('/usr/bin/defaults', 'read', 'group.com.alwaysconnect.app', 'username')
       check(saved_user.strip == 'vm-cstp-fixture-2',
@@ -127,6 +126,8 @@ def case_own_tun_35(scratch)
       { reconnected_after_account_save_seconds: elapsed, state: connected_state }
     ensure
       cli('disconnect') rescue nil
+      wait_until(10, 'OWN-TUN-35: cleanup disconnect did not settle') { connected_state == 'disconnected' } rescue nil
+      protection_request(session.id, 'restore-dhcp-service', seconds: 28) rescue nil
       cli('drop-protection', 'on') rescue nil
     end
   end
