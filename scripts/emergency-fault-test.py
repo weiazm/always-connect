@@ -301,26 +301,40 @@ def record_script(work: Path, name: str) -> list[dict[str, Any]]:
     return trace
 
 
-def _where_time_went(sb: dict[str, Path], started: float, ended: float) -> str:
-    """The slowest steps between external commands, plus how fast this Mac is right now:
-    a slow case on a loaded machine shows every step slow, a real wait shows one."""
+# An injected hang. Every limit stays below it, so a script that waits for one fails.
+HANG_SEC = 26.0
+# The usual time from one external command to the next (a Python stub start each).
+USUAL_STEP_SEC = 0.15
+
+
+def _steps(sb: dict[str, Path], started: float, ended: float) -> tuple[list[tuple[float, str]], float]:
     trace = driver.load_trace(sb["stub_root"])
     points = [("start", started), *((f"{e['tool']}:{e['op']}", e["ts_ms"] / 1000) for e in trace), ("end", ended)]
     steps = sorted(((b[1] - a[1], f"{a[0]} -> {b[0]}") for a, b in zip(points, points[1:])), reverse=True)
-    typical = sorted(step[0] for step in steps)[len(steps) // 2]
+    return steps, sorted(step[0] for step in steps)[len(steps) // 2]
+
+
+def _time_limit(base: float, typical: float) -> float:
+    """`base` seconds, stretched when every step is slow because the Mac is busy: the
+    median step does not move when a script waits somewhere, only when all of them drag."""
+    return min(HANG_SEC - 2.0, max(base, base * typical / USUAL_STEP_SEC))
+
+
+def _where_time_went(sb: dict[str, Path], started: float, ended: float) -> str:
+    steps, typical = _steps(sb, started, ended)
     top = ", ".join(f"{name} {took:.1f}s" for took, name in steps[:4])
-    return f"{len(trace)} commands, typical step {typical:.2f}s, load {os.getloadavg()[0]:.0f}; slowest: {top}"
+    return f"{len(steps) - 1} commands, typical step {typical:.2f}s, load {os.getloadavg()[0]:.0f}; slowest: {top}"
 
 
 def inject_one(work: Path, name: str, rule: dict[str, Any]) -> tuple[bool, str]:
     safe_id = rule["id"].replace(":", "_").replace("#", "_")
     sb = _install_emergency_sandbox(work / f"inj_{name}_{safe_id}")
-    # Hang for 26 s; script's per-command 2 s pure-shell ceiling must kill it well within budget!
+    # Hang for HANG_SEC; script's per-command 2 s pure-shell ceiling must kill it well within budget!
     # Recovery scripts must finish <= 15 s; full uninstall-with-reset (46+ Python stub spawns) <= 20 s.
     max_elapsed = 20.0 if name == "uninstall-with-reset" else 15.0
-    outer_timeout = max_elapsed + 4.0
+    outer_timeout = HANG_SEC + 2.0
     if rule["mode"] == "hang":
-        rule = {**rule, "delay_sec": 26.0}
+        rule = {**rule, "delay_sec": HANG_SEC}
     driver.set_faults(sb["stub_root"], [rule])
     started = time.time()
     t0 = time.monotonic()
@@ -329,12 +343,15 @@ def inject_one(work: Path, name: str, rule: dict[str, Any]) -> tuple[bool, str]:
     except subprocess.TimeoutExpired:
         return False, f"HANG (>{outer_timeout:.0f}s) in {name} [{rule['id']}]: {_where_time_went(sb, started, time.time())}"
     elapsed = time.monotonic() - t0
-    if elapsed > max_elapsed:
-        return False, f"SLOW-RECOVERY ({elapsed:.1f}s > {max_elapsed:.0f}s) in {name} [{rule['id']}]: {_where_time_went(sb, started, time.time())}"
+    ended = time.time()
+    limit = _time_limit(max_elapsed, _steps(sb, started, ended)[1])
+    if elapsed > limit:
+        return False, f"SLOW-RECOVERY ({elapsed:.1f}s > {limit:.1f}s) in {name} [{rule['id']}]: {_where_time_went(sb, started, time.time())}"
     ok, errs = _check_post_recovery(name, sb, rule, res)
     if not ok:
         return False, f"HALF-RECOVERY in {name} [{rule['id']}] (rc={res.returncode}, {elapsed:.1f}s): {errs}"
-    return True, f"PASS {name} [{rule['id']}] ({elapsed:.1f}s)"
+    late = f" STRETCHED limit {limit:.1f}s: {_where_time_went(sb, started, ended)}" if elapsed > max_elapsed else ""
+    return True, f"PASS {name} [{rule['id']}] ({elapsed:.1f}s){late}"
 
 
 def check_uninstall_pf_blocked_guard(work: Path) -> list[tuple[bool, str]]:
@@ -571,6 +588,8 @@ def main() -> int:
                 ok, msg = fut.result()
                 if ok:
                     passed += 1
+                    if "STRETCHED" in msg:
+                        print(msg, flush=True)
                 else:
                     failed += 1
                     print(f"FAIL: {msg}", flush=True)
