@@ -381,6 +381,7 @@ extension HelperClient {
         if AppRole.isSettings { SettingsLink.shared.send("dropProtectionChanged"); return }
         resetGatewayPreparation()
         updateEgressMonitoring()
+        syncPreProtectionNotice()
         if !ProfileStore.loadAppSettings().isDropProtectionOn {
             if pendingProtectedStart != nil || protectedLoginRetryPending { disconnect() }
             rejectedLoginHeld = false

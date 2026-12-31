@@ -8696,3 +8696,54 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
 - 虚拟机实测（`UI-03` 连续 5 轮，单槽）：修复前 5/5 失败（9/9 次提交密码尝试均为 `restore-complete` 同秒 `xpc-disconnected` 且 `pf rules=0 / holding=True`）；修复后 **5/5 一次通过**（0 次重试，密码提交至直连 `4.7–4.8 s`，至设置回滚完成 `6.9–7.0 s`，`https_status=200`，`protection_rules=0`）。
 
 
+
+## 一百六十三、开机前残留 Skywalk 用户态连接（QUIC/TCP）的实测与提醒方案（DROP-23，2026-12-31）
+
+### 163.1 现象与虚拟机实测数据
+- 排查 `ENV-06`、`ENV-07` 封网窗口内 `pfctl -s states` 为 0 仍抓到物理网卡出站包时，在 macOS 27.3.1 一次性签名来宾（用户态网络）对照 `bsd_tcp`、`nw_tcp`、`url_session`、`nw_udp` 与 `NWConnection(.quic)`（IPv4 `quic4` 及来宾内隔离 `feth0` ↔ `feth1` IPv6 `quic6`）证实：
+  1. **开机后、AlwaysConnect 首次触碰 `com.apple/300.AlwaysConnect` 锚点之前**，`sysctl net.filter_state` 为空，macOS 允许系统进程与普通用户 App 在物理网卡上建立用户态 Skywalk flowswitch 通道（`skywalkctl flow -n` 中 `Port > 1`、非 `kernel_task`）。
+  2. **普通 TCP / HTTP/2 / UDP 在首次封网瞬间即被系统吊销**：`bsd_tcp`、`nw_tcp`、`url_session`、`nw_udp`（IPv4 与 IPv6）在加载 `block drop out quick all`（`net.filter_state: "" → "pf"`）后 1 ms 内均收 `ENETDOWN`/`ENOTCONN`，0 漏包。
+  3. **已建连的 `NWConnection(.quic)`（IPv4 `quic4` 与隔离 IPv6 `quic6`，普通用户 App 无需任何特权）完全绕过 PF 且不中断**：在 `pfctl -s states == 0` 下，`active` 与 `idle` 探针均未收到 `ENETDOWN`，持续双向收发 100% 用户数据（IPv4 45/45、35/35、25/25 包；隔离 `feth0↔feth1` IPv6 26/26 包），直走物理网卡且不经 VPN 隧道，直至进程退出。
+  4. **系统进程开机态残余流（5 轮 25 s 无处理基线）**：`quic4`（`networkserviceproxy`、`WeatherWidget`、`amsaccountsd`）持续 **5–60 包 / 332 B–61.7 KB**，最晚 **22.3 s**；4/5 轮中系统 `tcp4`（`parsecd`、`com.apple.geod`、`networkserviceproxy`）也发出 **31–3,003+ B** 负载（最晚 2.7 s）及 0 字节 `FIN`/`RST`。`v0.7.33` 存在完全相同行为，非 0.7.36 回归。
+  5. **锚点首次被触碰之后**：`net.filter_state` 锁定为 `"pf"` 直至重启，之后所有新建连接（含 IPv4/IPv6 QUIC）全部强制走内核 BSD 栈（`Port = 1`），`pf` 100% 拦截。
+
+### 163.2 XNU 源码根因与已证伪的清除手段
+- 核查 `apple-oss-distributions/xnu`（`main` 及 `xnu-11215.81.4` / `xnu-11417.101.15` / `xnu-12377.1.9`）：
+  - `bsd/net/pf.c:354-358, 11131-11195`：`com.apple/300.AlwaysConnect` 不在 `compatible_anchors[]` 内，触碰后 `net_filter_event_mark(NET_FILTER_EVENT_PF, false)` 置位 `net.filter_state = "pf"`（`bsd/skywalk/lib/net_filter_event.c:55,171`，macOS 15 / 26 / 27 一致），`bsd/net/dlil.c:1318-1336` + `fsw.c:1376-1421` 清除 `NETAGENT_FLAG_NEXUS_PROVIDER` 并调 `necp_update_all_clients()`，但内核**不主动吊销**已建立的 `flow_entry`。
+  - `bsd/skywalk/nexus/flowswitch/fsw_dp.c:3166-3236`：Skywalk TX 直接 `fsw_frame → netif_qset_enqueue`，绕过 `ip_output()`/`ip6_output()` 与 `pf_test(PF_OUT)`。
+  - **发行版 macOS 无可用清流接口**：`SIOCSIFLOWPOWER`（`bsd/net/if.c:4827-4833`）与 `kern.skywalk.flowswitch.*` 均为 `#if (DEVELOPMENT || DEBUG)`（返回 `EOPNOTSUPP`）；`kern.skywalk.netif.default_drop`（`nx_netif_filter.c:35-55`）需私有 entitlement；`necp_session_open`（`bsd/net/necp.c:1034-1053`）需 `necp_is_platform_binary`（返回 `EACCES`）；`NEFilter*` 需 Apple Developer ID + System Extension（§35 无开发者签名）。
+  - **虚拟机逐一证伪的曲线手段**：
+    - 重设同 IPv4（`ifconfig en0 inet <ip> netmask <mask>`，+0.1 s ×6）：**0/6 失败**（`fsw_dp.c:1754-1757` `_flow_route_laddr_validate` 仍返回 `TRUE`），且在登录中惊动 AlwaysConnect 自身换网检测。
+    - 删 IPv4 后等 0.2/0.35/1.5 s 再加回同 IPv4（×6）：**0/6 失败**（即便 1.5 s 内接口完全无 IPv4 地址，活跃 `quic4` 仍继续发包，恢复后 35/35 与 34/34 全部穿透）。
+    - 删全局与 `-ifscope` 默认路由（×6）：**0/6 失败**（`flow_route.c:1077-1089` 保留 `FLOWRTF_HAS_LLINFO`，`fsw_dp.c:3216` 沿用旧路由器 MAC 发包）。
+    - 删默认路由 + `arp -d <gw>`（×3）：**0/3 失败**（局域网/网关 ARP 重解析触发 `flow_route.c:1144` `ROUTE_LLENTRY_RESOLVED`，重新置位 `FLOWRTF_HAS_LLINFO | FLOWRTF_RESOLVED`）。
+  - **自然衰减对照**（仅启动翻 `net.filter_state`、不封网）：系统用户态流 55 → 1.1 s 剩 9 → 10.1 s 时系统 `quic4` 归 0 → 120 s 仍剩 2 条空闲 `parsecd` `tcp4`；而普通 App 活跃 `NWConnection(.quic)` 不会自然衰减。
+
+### 163.3 用户决定与提醒方案（2026-12-31）
+- 用户明确选择**「不加开机小任务，只提醒」**（继续严守 §25.6 开机不运行我们的程序，且不杀其他进程、不做网卡 down/up、不放松断线保护、不新增自动断开 VPN）。
+- **核心逻辑全在 Rust**（`core/src/skywalk_residuals.rs`）：
+  1. **启动前采样与初始态**：`NetworkGuard::adopt_at_start` 首次触碰锚点**之前**经 `sysctlbyname("net.filter_state")` 记下启动前状态（`empty` / `pf_present` / `unknown`）；触碰完成后立即在独立短线程跑一次 `/usr/sbin/skywalkctl flow -n`。首次扫描完成前状态为 `checking` 且 `cached_snapshot_json()` 返回 `None`，绝不在未查完前误报 `clear`。
+  2. **按需查询，严禁后台常驻轮询**：仅在（a）后台服务启动后、（b）开始封网或连上 VPN 时（并安排一次性的 15 s 延迟复查，若仍有用户程序残留再发通知，避免切网瞬态误报）、（c）用户打开面板（仅在存在用户程序残留时复用既有活动计时器按 5 s 节流复查，无用户残留或关闭面板即停止）或运行体检 / CLI `status`（`ControlStatus` 并发在 0.5 s 内刷新，高负载超时回落缓存不阻塞）时查询。
+  3. **macOS 15 / 26 / 27 格式解析与严格失败兜底**：按表头 + `NetIf / Port / [Adv] / Flags / [State] / [RTT(支持带空格单位如 0.22 ms)] / Process.PID` 结构解析，过滤物理网卡（`en<数字>`）、用户态（`Port > 1` 且非 `kernel_task`）、排除监听与已失效/本地多播流。物理网卡上**任意一行**解析失败且未发现其他用户程序残留时，一律按 `unknown` 处理并在日志记录未识别条数（不记原始行与 IP）；即使启动前 `filter_state` 已含 `pf`（后台服务同次开机重启），命令失败或表头无法识别也返回 `unknown`，绝不当成 `clear`。
+  4. **按 PID 追责主程序与路径归类（PID 仅驻内存）**：用行尾 PID 在内存里经 `responsibility_get_pid_responsible_for_pid` + `proc_pidpath` 查负责它的主程序路径：`/System/Library/`、`/Library/Apple/`、`/usr/libexec/`、`/usr/sbin/`、`/sbin/`、`/usr/bin/`、`/bin/` 以及独立 `.appex/`（如桌面小组件）、`.xpc/` 自动归为系统进程；位于 `.app` 包（含 `/Applications/`、`~/Applications/`、`/System/Applications/` 及 Cryptexes 下的 `Safari.app` 等）的取最外层 `.app` 显示名，不会把 Mail 等其他程序的 `com.apple.WebKit.Networking` 误报成 Safari。仅当 PID 查不到时才回落名称判断，并将 `com.apple.WebKit*` 显示为「Safari 或其他显示网页的程序」。PID 仅在内存中使用，绝不进状态、JSON、诊断包或日志。
+  5. **不打扰原则与场景化措辞**：
+     - **仅系统残留**、**正在确认（`checking`）**、**没能确认（`unknown`）** 三种情况：**面板和系统通知一律保持安静**，只在体检、`status --json` 与诊断包里如实写出；
+     - 面板与通知**仅在存在用户可退出重开的程序残留**时出现：
+       - 断线保护关且未连 VPN：面板不提醒、不发通知；
+       - 断线保护关且连着 VPN：只说「仍走本地网络，不走 Cisco VPN」，不提断线保护；
+       - 断线保护开且连着 VPN：说「不走 Cisco VPN，断线保护也拦不住」；
+       - 断线保护开（含封网）：说「断线保护拦不住」。
+     - 连上 VPN 或进入封网后 15 s 复查若仍有用户程序残留，经既有 `Notifier` 发一次系统通知（按 `kern.bootsessionuuid` 每次开机最多一次，不弹窗）。
+  6. **面板、体检、CLI、设置与诊断包**：
+     - 面板：紧凑单条提示（`lineLimit(4)`，位于滚动区 `details` 内，与 §152.3 高度锁兼容，不因网站/程序数量撑高面板）；
+     - 体检：`protection.pre_flows` 项（用户程序残留或 `unknown` 标为「留意」，仅系统残留标为「提示」，无残留标为「通过」，并附在「设置 → 通用」打开「开机时自动打开」的建议）；连接页「断线了怎么办」脚注同步提示；
+     - CLI：`alwaysconnect status --json` 返回脱敏 `pre_protection_flows`（`status`、`filter_state_before`、`user_apps`、`user_flow_count`、`system_flow_count`、`unparsed_physical_rows`、`notice`）；
+     - 诊断包：`core/src/diagnostics.rs` 仅记录状态、启动前 `filter_state`、程序显示名与条数（及未识别条数），零 IP/端口/PID；
+     - GitHub Actions：`scripts/ci-macos-e2e-runner.sh` 在 `macos-15` / `macos-15-intel` / `macos-26` 上只读记录 `net.filter_state` 与 `skywalkctl flow -n` 表头格式（零流表原始行与 IP）。
+
+### 163.4 验证级别
+- **Rust 单测**（`core/src/skywalk_residuals_tests.rs`、`core/src/diagnostics.rs`）：覆盖 macOS 15 / 26 / 27（含带空格 RTT 单位）输出格式、PID→主程序路径归类（Mail 的 WebKit 不误报 Safari、未知 `/System/Library` 守护进程与 `.appex` 自动归系统、无 PID 时 WebKit 退回「Safari 或其他显示网页的程序」）、仅系统残留与 `unknown` 面板静默、单条未识别物理网卡行与 `PfPresent` 失败报 `unknown`、未查前为 `checking` 且缓存返回 `None`、JSON 与诊断包零 IP/端口/PID 泄漏。
+- **本机构建与门禁**：`scripts/build-local.sh --tests`、`scripts/display-consistency-test.sh`（含 `ControlStatus` 超时回落缓存断言与四态措辞矩阵）、`arch-guard-check.py`、`ffi-abi-check.py`、`feature-coverage-check-test.sh`、`scan.py`。
+- **离屏截图（深色 + 浅色）**：验证封网提醒、连上 VPN 提醒与仅系统残留静默三种面板的深/浅色布局与紧凑高度（§152.3）。
+- **虚拟机实测（`DROP-23`）**：开机前建真实 `NWConnection(.quic)`（含普通程序与伪装为 `com.apple.WebKit.Networking` 的非 Safari `.app`），启动 AlwaysConnect 并封网后核实 `status --json`、体检 `protection.pre_flows`、脱敏诊断包均如实报出程序名且不误报为 Safari；两探针退出后即使仍有系统后台残留，面板/通知 `notice` 归 `null` 保持安静；`net.filter_state` 含 `pf` 后新建 QUIC 零误报；同时如实记录 QUIC 漏包作为已知限制。
+- **GitHub 机器只读核验（未运行，待推 PR 后由 CI 执行）**：`macos-15`、`macos-15-intel`、`macos-26` 的 `net.filter_state` 与 `skywalkctl flow -n` 表头格式检查。

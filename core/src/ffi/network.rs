@@ -245,6 +245,15 @@ pub extern "C" fn ac_guard_old_state_notice_json() -> *mut c_char {
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Cached sanitized snapshot of pre-protection Skywalk user-space flows
+/// (§163), O(1) without spawning any subprocess.
+#[no_mangle]
+pub extern "C" fn ac_skywalk_residuals_json() -> *mut c_char {
+    crate::skywalk_residuals::cached_snapshot_json()
+        .map(owned)
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub extern "C" fn ac_guard_new_own_holder() -> *mut c_char {
     guard().map(|g| owned(g.new_own_holder())).unwrap_or(std::ptr::null_mut())

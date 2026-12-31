@@ -970,6 +970,7 @@ impl Shared {
                     guard_start.duration_since(hook_start).as_millis(), guard_start.elapsed().as_millis()));
                 self.retire_datagram(c);
                 self.report(c, c.problem().unwrap_or("tunnel up"));
+                crate::skywalk_residuals::refresh_async(true);
                 self.route_networks_direct(c);
                 c.request_reroute(crate::reroute::CONNECTION);
                 if c.protected_sites.is_some() {
@@ -1032,6 +1033,7 @@ impl Shared {
                 c.server_disconnected = false;
                 c.server_disconnect_reason = None;
                 self.report(c, "tunnel up");
+                crate::skywalk_residuals::refresh_async(true);
                 c.request_reroute(crate::reroute::CONNECTION);
             }
             _ => {}

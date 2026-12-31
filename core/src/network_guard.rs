@@ -685,6 +685,7 @@ impl Guard {
         }
         if !connected {
             self.ensure_blocking_states_cleared_default(s, inputs);
+            crate::skywalk_residuals::refresh_async(true);
         }
         None
     }
@@ -1075,6 +1076,8 @@ impl Guard {
     /// grace clock. Another boot: drop it, block nothing. Files of older
     /// builds (pf-state.json) are dropped too.
     pub fn adopt_at_start(self: &Arc<Self>) {
+        crate::skywalk_residuals::record_before_first_anchor_touch();
+        let _skywalk_after_start = crate::skywalk_residuals::AfterStartGuard;
         self.clear_legacy_proxy_at_start();
         let mut s = self.state.lock().unwrap();
         let legacy = self.settings.support_dir.join("pf-state.json");

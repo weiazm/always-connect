@@ -19,11 +19,41 @@ extension HelperClient {
             struct PfCheck: Decodable {
                 var pfConfirmed: Bool?
                 var oldStateNotice: String?
+                var preProtectionFlows: PreProtectionFlows?
             }
             guard let decoded = try? JSONDecoder().decode(PfCheck.self, from: Data(text.utf8)) else { return }
             if self.oldStateNotice != decoded.oldStateNotice { self.oldStateNotice = decoded.oldStateNotice }
+            if let pre = decoded.preProtectionFlows, self.preProtectionFlows != pre {
+                self.preProtectionFlows = pre
+            }
+            self.syncPreProtectionNotice()
             let confirmed = decoded.pfConfirmed ?? true
             if self.pfConfirmed != confirmed { self.pfConfirmed = confirmed }
+        }
+    }
+
+    /// On-demand check of pre-protection user-space Skywalk connections (§163),
+    /// called when the panel opens (and while visible only if residuals exist),
+    /// when blocking/VPN starts, or when CLI `status --json` asks. Never polled
+    /// in the background while the panel is closed.
+    func refreshPreProtectionFlows(notifyIfNeeded: Bool = false, completion: (() -> Void)? = nil) {
+        guard !AppRole.isSettings, helperAvailable, HelperInstaller.installedHelperMatchesBundle else {
+            completion?()
+            return
+        }
+        fetchObservability("pre-protection-flows") { [weak self] text in
+            defer { completion?() }
+            guard let self, let text else { return }
+            guard let decoded = try? JSONDecoder().decode(PreProtectionFlows.self, from: Data(text.utf8)) else { return }
+            if self.preProtectionFlows != decoded { self.preProtectionFlows = decoded }
+            self.syncPreProtectionNotice()
+            if notifyIfNeeded,
+               decoded.status == "detected",
+               decoded.userFlowCount > 0,
+               let notice = self.activePreProtectionNotice, !notice.isEmpty,
+               ProfileStore.consumePreProtectionNotification(bootSession: decoded.bootSession ?? "") {
+                Notifier.shared.notifyPreProtectionFlows(notice)
+            }
         }
     }
 
@@ -236,6 +266,7 @@ extension HelperClient {
                 var splitRunning: Bool?; var splitWarning: String?; var pfError: String?; var dnsNotice: String?
                 var oldStateNotice: String?
                 var pfConfirmed: Bool?
+                var preProtectionFlows: PreProtectionFlows?
                 var dnsHealth: [DNSHealth]?
                 struct Reroute: Decodable { let last: RoutingChange? }
                 var reroute: Reroute?
@@ -247,6 +278,10 @@ extension HelperClient {
             }
             let status = try? JSONDecoder().decode(Status.self, from: Data(text.utf8))
             if self.oldStateNotice != status?.oldStateNotice { self.oldStateNotice = status?.oldStateNotice }
+            if let pre = status?.preProtectionFlows, self.preProtectionFlows != pre {
+                self.preProtectionFlows = pre
+            }
+            self.syncPreProtectionNotice()
             let confirmed = status?.pfConfirmed ?? true
             if self.pfConfirmed != confirmed { self.pfConfirmed = confirmed }
             let change = status?.reroute?.last

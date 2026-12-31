@@ -23,6 +23,8 @@ extension HelperClient {
             switch action {
             case "router": command = "observabilityRouter"
             case "diag.snapshot": command = "observabilitySnapshot"
+            case "pre-protection-flows": command = "observabilityPreFlows"
+            case "pre-protection-checkup": command = "observabilityPreCheckup"
             default: command = "observabilitySummary"
             }
             SettingsLink.shared.send(command, done: completion)

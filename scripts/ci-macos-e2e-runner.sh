@@ -120,6 +120,27 @@ for absent in "$HELPER_BIN" "$PLIST" "$FALLBACK_PLIST"; do
 done
 echo "PASS [2/7] manual sudo dev-helper.sh install rejected ad-hoc bundle with zero residue"
 
+# 3b. Read-only macOS 15/26 Skywalk contract check (DESIGN §163):
+#     verify net.filter_state sysctl and skywalkctl flow -n header format
+#     WITHOUT printing any raw flow rows or IP addresses to CI logs.
+FILTER_BEFORE=$(sysctl -n net.filter_state 2>&1 || printf '<missing>')
+echo "INFO [skywalk] macOS $OS_VER ($ARCH) net.filter_state before helper: '$FILTER_BEFORE'"
+if [ -x /usr/sbin/skywalkctl ]; then
+    SW_OUT=$(sudo /usr/sbin/skywalkctl flow -n 2>&1 || true)
+    SW_HEADER=$(printf '%s\n' "$SW_OUT" | head -n 1)
+    SW_LINES=$(printf '%s\n' "$SW_OUT" | wc -l | tr -d ' ')
+    echo "INFO [skywalk] skywalkctl flow -n header ($SW_LINES lines): $SW_HEADER"
+    printf '%s\n' "$SW_HEADER" | grep -qi "Proto" && \
+        printf '%s\n' "$SW_HEADER" | grep -qi "NetIf" && \
+        printf '%s\n' "$SW_HEADER" | grep -qi "Port" && \
+        printf '%s\n' "$SW_HEADER" | grep -qi "Flags" && \
+        printf '%s\n' "$SW_HEADER" | grep -qi "Process" || {
+        echo "WARN [skywalk] unrecognized skywalkctl flow -n header on macOS $OS_VER ($ARCH)" >&2
+    }
+else
+    echo "INFO [skywalk] /usr/sbin/skywalkctl absent on macOS $OS_VER ($ARCH)"
+fi
+
 # 4. Real manual sudo install into /Applications and LaunchDaemon helper + fallback install.
 [ ! -e /Applications/AlwaysConnect.app ] || { echo "FAIL unexpected existing /Applications/AlwaysConnect.app" >&2; exit 1; }
 sudo ditto "$ROOT/.local-build/AlwaysConnect.app" /Applications/AlwaysConnect.app
@@ -136,6 +157,8 @@ INST_HASH=$(sudo shasum -a 256 "$HELPER_BIN" | awk '{print $1}')
 [ "$APP_HASH" = "$INST_HASH" ]
 "$OC_BIN" --version | grep -qi "GnuTLS"
 "$OC_BIN" --version | grep -qi "DTLS"
+FILTER_AFTER=$(sysctl -n net.filter_state 2>&1 || printf '<missing>')
+echo "INFO [skywalk] macOS $OS_VER ($ARCH) net.filter_state after helper: '$FILTER_AFTER'"
 echo "PASS [3/7] manual sudo App + LaunchDaemon helper + fallback installed and matched ($ARCH)"
 
 # 4. Arm independent 60s root recovery watchdog before touching routes or pf.

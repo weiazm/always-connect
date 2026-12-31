@@ -35,6 +35,29 @@ enum ControlStatus {
         let holding = StatusLook.presentation(for: manager).holding
         var dropProtection: [String: Any] = ["on": manager.protectsDrops, "holding": holding]
         if holding && !p.pfConfirmed { dropProtection["confirmed"] = false }
+        let preFlows: [String: Any] = {
+            guard let pre = manager.preProtectionFlows else {
+                let pending = manager.helperAvailable && HelperInstaller.installedHelperMatchesBundle
+                return [
+                    "status": pending ? "checking" : "unknown",
+                    "filter_state_before": "unknown",
+                    "user_apps": [String](),
+                    "user_flow_count": 0,
+                    "system_flow_count": 0,
+                    "unparsed_physical_rows": 0,
+                    "notice": null,
+                ]
+            }
+            return [
+                "status": pre.status,
+                "filter_state_before": pre.filterStateBefore,
+                "user_apps": pre.displayApps,
+                "user_flow_count": pre.userFlowCount,
+                "system_flow_count": pre.systemFlowCount,
+                "unparsed_physical_rows": pre.unparsedPhysicalRows ?? 0,
+                "notice": manager.activePreProtectionNotice as Any? ?? null,
+            ]
+        }()
         return [
             "version": version,
             "connection": [
@@ -46,6 +69,7 @@ enum ControlStatus {
             ],
             "waiting": waiting as Any? ?? null,
             "drop_protection": dropProtection,
+            "pre_protection_flows": preFlows,
             "split": split(settings, manager),
             "egress": egress(settings, manager),
             "helper": [
@@ -80,8 +104,10 @@ enum ControlStatus {
         switch action {
         case "status":
             await within(seconds: 0.5) {
-                await refreshFailedProxyStartup(manager)
-                await refreshDNSHealth(manager)
+                async let a: Void = refreshFailedProxyStartup(manager)
+                async let b: Void = refreshDNSHealth(manager)
+                async let c: Void = refreshPreProtectionFlows(manager)
+                _ = await (a, b, c)
             }
             return .success(snapshot())
         case "version": return .success(["version": version])
@@ -141,9 +167,10 @@ enum ControlStatus {
     }
 
     /// Wait at most `seconds` for optional status refreshes so `status --json`
-    /// never blocks 3–6 s on a slow XPC read; the refresh still finishes
-    /// updating the cached flags in the background (§141).
-    private static func within(seconds: TimeInterval, _ work: @escaping @MainActor () async -> Void) async {
+    /// never blocks 3–6 s on a slow XPC read or busy `skywalkctl`; on timeout
+    /// `snapshot()` falls back immediately to cached state while the refresh
+    /// finishes updating cached flags in the background (§141, §163).
+    static func within(seconds: TimeInterval, _ work: @escaping @MainActor () async -> Void) async {
         let task = Task { @MainActor in await work() }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             var done = false
@@ -157,6 +184,13 @@ enum ControlStatus {
                 await task.value
                 finish()
             }
+        }
+    }
+
+    private static func refreshPreProtectionFlows(_ manager: HelperClient) async {
+        guard manager.helperAvailable, HelperInstaller.installedHelperMatchesBundle else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            manager.refreshPreProtectionFlows { continuation.resume() }
         }
     }
 

@@ -40,6 +40,9 @@ struct PanelView: View {
     @State private var siteCount = DirectSites.sites(ProfileStore.loadAppSettings()).count
     /// Other VPNs / proxies seen at panel open (§27.2).
     @State private var neighbors: [NeighborNotice] = []
+    /// Throttle panel-open pre-protection residual re-checks to ~5 s and only
+    /// while user apps have residuals (§163).
+    @State private var lastPreFlowsRefresh: Date = .distantPast
     private let activityTimer = Timer.publish(every: 2, tolerance: 0.4, on: .main, in: .common).autoconnect()
     /// Latencies only while the panel shows them: at once, then every 2 s.
     private let healthTimer = Timer.publish(every: 1, tolerance: 0.2, on: .main, in: .common).autoconnect()
@@ -132,6 +135,8 @@ struct PanelView: View {
             // Also refreshes the split status (正在直连, proxied totals).
             speed.start()
             manager.refreshEgress()
+            lastPreFlowsRefresh = Date()
+            manager.refreshPreProtectionFlows()
             quality.load(qualityInput)
             checkHealth()
             let active = manager.state != .disconnected
@@ -156,6 +161,20 @@ struct PanelView: View {
             selectedServer = profile.server
         }
         .onReceive(activityTimer) { _ in manager.expireGatewayPreparation() }
+        .onReceive(activityTimer) { _ in
+            // While the panel is open and user-quittable apps still have
+            // pre-protection residuals, re-check every ~5 s so quitting &
+            // reopening them clears the line promptly; zero polling for
+            // system-only, unknown, clear, or after panel close (§163).
+            if preview == nil,
+               let pre = manager.preProtectionFlows,
+               pre.status == "detected",
+               pre.userFlowCount > 0,
+               Date().timeIntervalSince(lastPreFlowsRefresh) >= 4.8 {
+                lastPreFlowsRefresh = Date()
+                manager.refreshPreProtectionFlows()
+            }
+        }
         .onReceive(healthTimer) { _ in if preview == nil { checkHealth() } }
         .onChange(of: manager.showsConnected) { quality.reset(); checkHealth() }
         .onChange(of: preview?.quality?.headline) { if let sample = preview?.quality { quality.showPreview(sample) } }
@@ -299,6 +318,13 @@ struct PanelView: View {
                 Text(notice)
                     .font(.caption)
                     .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let notice = preview?.preProtectionNotice ?? manager.preProtectionNotice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let warning = manager.splitWarning, manager.showsConnected {
@@ -1027,6 +1053,7 @@ struct PanelPreview {
     var update: UpdateChecker.Available? = nil
     var updateInstalling: Bool? = nil
     var updateInstallStep: UpdateChecker.InstallStep? = nil
+    var preProtectionNotice: String? = nil
     var onLayout: ((String, CGRect) -> Void)? = nil
     var onActions: (([String: () -> Void]) -> Void)? = nil
 }

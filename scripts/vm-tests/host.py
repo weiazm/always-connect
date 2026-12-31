@@ -60,6 +60,7 @@ import quality_ui_cases
 import ui_flow_cases
 import ui_settings_cases
 import no_real_mac_cases
+import skywalk_cases
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -863,6 +864,7 @@ def stage_inputs(reuse_app=False, *, output=None, app_zip=None):
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     (inputs / "AlwaysConnect.sha256").write_text(f"{digest}  AlwaysConnect.zip\n")
     command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/guest-display.swift", "-o", inputs / "guest-display")
+    command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/quic-reminder-probe.swift", "-o", inputs / "quic-reminder-probe")
     system_check = inputs / "system-check"
     command("/usr/bin/xcrun", "swiftc", "-O", REPO / "Sources/Shared/RootBootstrap.swift",
             REPO / "scripts/vm-tests/system-check.swift", "-o", system_check)
@@ -2912,7 +2914,7 @@ def run_case(guest, output, case_id, dns_control=None):
                        release_recovery_cases, sharing_cases, connected_cases, chaos_cases, env_time_soak_cases,
                        cisco_import_cases, dns_picker_cases, security_cases, proxy_input_cases,
                        quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases,
-                       no_real_mac_cases)
+                       no_real_mac_cases, skywalk_cases)
                       if hasattr(module, method)), globals().get(method))
     if host_case is not None:
         attachments = ()
@@ -2922,6 +2924,8 @@ def run_case(guest, output, case_id, dns_control=None):
             attachments = ("chaos-config.json", "chaos-failure.json", "result.json")
         if case_id == "OWN-TUN-30":
             attachments = ("panel-proxy-warning.png", "result.json")
+        if case_id == "DROP-23":
+            attachments = ("skywalk-experiment.json",)
         if case_id == "DIAG-11":
             attachments = (*UI_DIAGNOSTIC_REPORTS, "panel-discovery.png", "save-name.png", "ui-failure.png")
         quality_case = any(hasattr(module, method) for module in (quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases))
@@ -3300,7 +3304,7 @@ def run_group(group, rows, *, record_boot=None, candidate=None, fresh_base=False
                                                     for case_id in selected),
                        record_boot=record_boot,
                        install_app=not (len(selected) == 1 and selected[0] in
-                                        quality_system_cases.PERFORMANCE_CASES | {"UPD-03", "UPD-05", "MIG-05", "MIG-06", "MIG-07", "PERF-01"}))
+                                        quality_system_cases.PERFORMANCE_CASES | {"UPD-03", "UPD-05", "MIG-05", "MIG-06", "MIG-07", "PERF-01", "DROP-23"}))
         except Exception as error:
             notes = getattr(error, "__notes__", [])
             # The worker log keeps where clone setup or teardown failed.

@@ -195,6 +195,7 @@ class RegistryCheck:
                     for identifier in code_ids(path.read_text(encoding="utf-8"), ["LeakCheckItem", "(", "id", ":"])
                 }
                 | code_ids(self.read("core/src/network_snapshot/system.rs"), item)
+                | code_ids(self.read("core/src/skywalk_residuals.rs"), item)
                 | code_ids(self.read("Sources/App/ControlStatus.swift"), ["return", ".", "success", "(", "["])
             ),
             "diagnostics_bundle": code_ids(self.read("core/src/diagnostics.rs"), field),

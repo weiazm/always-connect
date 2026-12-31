@@ -82,6 +82,9 @@ extension HelperSession {
             if let notice = NetworkGuard.shared.oldStateNoticeJSON, status.last == "}" {
                 status = status == "{}" ? "{\"oldStateNotice\":\(notice)}" : "\(status.dropLast()),\"oldStateNotice\":\(notice)}"
             }
+            if let preFlows = NetworkGuard.shared.preProtectionFlowsJSON, status.last == "}" {
+                status = status == "{}" ? "{\"preProtectionFlows\":\(preFlows)}" : "\(status.dropLast()),\"preProtectionFlows\":\(preFlows)}"
+            }
             if !NetworkGuard.shared.isConfirmedSnapshot, status.last == "}" {
                 status = status == "{}" ? "{\"pfConfirmed\":false}" : "\(status.dropLast()),\"pfConfirmed\":false}"
             }
