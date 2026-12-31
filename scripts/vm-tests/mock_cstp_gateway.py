@@ -133,6 +133,17 @@ def echo_answer(packet, gateway):
     return None
 
 
+def proxied_destination(packet):
+    """The proxy's own address (198.19.128.0/17) a tunnelled packet is for, if any.
+
+    Such an address means something only on the Mac. In the tunnel it is a
+    connection that took the wrong road (DESIGN §178).
+    """
+    if len(packet) < 20 or packet[0] >> 4 != 4 or packet[16] != 198 or packet[17] != 19 or packet[18] < 128:
+        return None
+    return socket.inet_ntoa(packet[16:20])
+
+
 def login_form(field, message=None):
     kind = "password" if field == "password" else "text"
     msg = f"<message>{message}</message>" if message else ""
@@ -373,6 +384,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.server.record("signed-off")
                     return
                 if kind == DATA:
+                    stray = proxied_destination(payload)
+                    if stray:
+                        self.server.record("proxied-address-in-tunnel", destination=stray)
                     if mtu_cap is not None and len(payload) > mtu_cap:
                         self.server.record("mtu-dropped", size=len(payload), cap=mtu_cap)
                         continue
