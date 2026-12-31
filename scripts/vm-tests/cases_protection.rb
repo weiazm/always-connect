@@ -144,7 +144,7 @@ def protection_cleanup(id, address)
   wait_until(8, 'The guest did not recover HTTPS for guarded rollback') { protection_https(address).zero? }
   needs_dhcp_restore =
     (%w[DROP-05 DROP-06].include?(id) && File.file?(File.join(lifecycle_case_dir(id), 'capture-result.reply'))) ||
-    (id == 'OFF-01' && !https_probe('--head', '--max-time', '2').last.success?) ||
+    id == 'OFF-01' ||
     (id == 'DROP-02' && File.file?(File.join(lifecycle_case_dir(id), 'renew-dhcp.reply')))
   if needs_dhcp_restore
     # ipconfig restores an address, but it may leave a temporary service

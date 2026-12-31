@@ -502,6 +502,14 @@ def _panel_frame(guest):
         return None
 
 
+def _dismiss_blocking_prompts(guest):
+    """Dismiss covering macOS system prompts (Local Network or login Keychain)
+    via one unified Guest entry point, keeping unit-test Mocks compatible."""
+    if callable(getattr(type(guest), "dismiss_blocking_prompts", None)):
+        return guest.dismiss_blocking_prompts()
+    return guest.approve_local_network_prompt()
+
+
 def _open_panel(guest):
     host = _host()
     x, y = menu_button(guest)
@@ -530,15 +538,15 @@ def _open_panel(guest):
         panel_rows = all(term in text for term in ("分流代理", "出口保护", "断线保护"))
         return toolbar or (panel_rows and any(term in text for term in ("诊断包", "恢复网络", "网络已拦截", "退出")))
 
-    # The first panel of a guest can raise the local network prompt, which
-    # closes it again. Answer that and open the panel once more.
+    # The first panel of a guest can raise a macOS Local Network or Keychain prompt,
+    # which closes or covers it. Dismiss that and open the panel once more.
     for _ in range(2):
         if not visible(read()):
             read(click=True)
         with suppress(RuntimeError):
             host.await_condition(8, "The guest menu panel did not open", lambda: visible(read()))
             return read
-        guest.approve_local_network_prompt()
+        _dismiss_blocking_prompts(guest)
     # Keep what was there: a panel without its toolbar is a product fault.
     connection, secret = guest.console()
     with connection:

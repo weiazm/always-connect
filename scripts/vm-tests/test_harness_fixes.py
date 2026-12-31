@@ -359,6 +359,14 @@ puts JSON.generate(res)
         self.assertIn("defaults delete group.com.alwaysconnect.app username", body)
         self.assertIn('"username", "-string", prev_user', body)
 
+    def test_off01_always_restores_dhcp_service_after_link_down(self):
+        src = (Path(__file__).parent / "cases_protection.rb").read_text()
+        start = src.index("def protection_cleanup(")
+        end = src.index("def protection_guard(")
+        body = src[start:end]
+        self.assertIn("id == 'OFF-01' ||", body)
+        self.assertNotIn("(id == 'OFF-01' && !https_probe", body)
+
 
 if __name__ == "__main__":
     unittest.main()

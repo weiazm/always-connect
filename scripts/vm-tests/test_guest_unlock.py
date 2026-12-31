@@ -107,6 +107,26 @@ class GuestUnlockTest(unittest.TestCase):
         screen.macro.assert_not_called()
         screen.click.assert_called_once_with(round(0.56 * 2048), round(0.44 * 1536))
 
+    def test_dismisses_covering_keychain_prompt_in_unified_handler(self):
+        # EGR-16: macOS login-keychain prompt covered the open menu panel.
+        keychain_rows = [{"text": text, "x": x, "y": y} for x, y, text in (
+            (0.496, 0.239, "AlwaysConnect wants to access key"),
+            (0.521, 0.260, '"com.alwaysconnect.app" in your keychain.'),
+            (0.511, 0.290, 'To allow this, enter the "login" keychain password.'),
+            (0.414, 0.341, "Password:"),
+            (0.432, 0.399, "Always Allow"),
+            (0.565, 0.399, "Deny"),
+            (0.654, 0.398, "Allow"),
+        )]
+        screen = Mock(width=2048, height=1536)
+        with patch.object(host, "password", return_value="fixture"), patch.object(host.time, "sleep"):
+            self.assertTrue(host.Guest._dismiss_blocking_prompt(screen, keychain_rows))
+        screen.macro.assert_called_once_with("fixture")
+        self.assertEqual(screen.click.call_args_list, [
+            call(round(0.414 * 2048), round(0.341 * 1536)),
+            call(round(0.432 * 2048), round(0.399 * 1536)),
+        ])
+
     def test_ignores_desktop_text_without_the_lock_screen(self):
         screen = Mock(width=2000, height=1500)
         screen.text.return_value = [

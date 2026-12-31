@@ -84,6 +84,65 @@ class QualityObservations(unittest.TestCase):
             self.assertTrue(ui.text("以后也允许从加拿大出去", read=lambda: next(reads)))
         guest.approve_local_network_prompt.assert_called_once_with()
 
+    def test_panel_survives_covering_keychain_prompt(self):
+        asked = [
+            row("AlwaysConnect wants to access key", 0.50, 0.24),
+            row('"com.alwaysconnect.app" in your keychain.', 0.52, 0.26),
+            row('To allow this, enter the "login" keychain password.', 0.51, 0.29),
+        ]
+        panel = [row("出口保护", 0.67, 0.30), row("正常 · VM SOCKS5", 0.80, 0.30)]
+
+        class FakeGuest:
+            def __init__(self):
+                self.dismissed = 0
+
+            def dismiss_blocking_prompts(self):
+                self.dismissed += 1
+                return True
+
+        guest = FakeGuest()
+        reads = iter([asked, panel])
+        with patch("quality_ui_cases._open_panel", return_value=lambda: next(reads)) as opened:
+            self.assertEqual(GuestUI(guest).panel()(), panel)
+        self.assertEqual(guest.dismissed, 1)
+        self.assertEqual(opened.call_count, 2)
+
+    def test_settings_scrolls_back_to_top_when_heading_was_scrolled_off(self):
+        # DNS-23: Settings opened with the Connection tab left scrolled down.
+        from contextlib import contextmanager
+        guest = Mock()
+        ui = GuestUI(guest)
+        screen = Mock(width=2048, height=1536)
+        scrolls = []
+        screen.scroll_down.side_effect = lambda x, y, ticks: scrolls.append((x, y, ticks))
+
+        @contextmanager
+        def fake_screen():
+            yield screen
+
+        ui.screen = fake_screen
+        ui.bounds = Mock(return_value=(0.2, 0.1, 0.5, 0.7))
+        ui.labels = Mock(return_value=[row("连接", 0.35, 0.13)])
+        ui.point = Mock()
+        # First check (before scrolling) and first scroll step miss; second scroll step reveals heading.
+        ui.rows = Mock(side_effect=[
+            [row("自定义公司域名", 0.4, 0.4)],
+            [row("自定义公司域名", 0.4, 0.4)],
+            [row("打开 App 时自动连接", 0.4, 0.25)],
+        ])
+        with patch("quality_ui_cases._host") as host:
+            def fake_await(_seconds, desc, fn):
+                res = fn()
+                if not res:
+                    raise RuntimeError(desc)
+                return res
+
+            host.return_value.await_condition.side_effect = fake_await
+            bounds = ui.settings("连接", reopen=False)
+        self.assertEqual(bounds, (0.2, 0.1, 0.5, 0.7))
+        self.assertEqual(len(scrolls), 2)
+        self.assertTrue(all(ticks < 0 for _, _, ticks in scrolls))
+
     def test_proxy_health_is_associated_with_the_named_row(self):
         rows = [row("VM SOCKS5", 0.35, 0.27), row("正常", 0.33, 0.3),
                 row("VM second SOCKS5", 0.37, 0.36), row("连不上", 0.34, 0.39)]

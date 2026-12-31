@@ -572,6 +572,51 @@ class Guest:
         screen.click(round(allow["x"] * screen.width), round(allow["y"] * screen.height))
         return True
 
+    @staticmethod
+    def _is_fixture_keychain_prompt(text):
+        return all(label in text for label in (
+            "alwaysconnect wants to access", "com.alwaysconnect.app", "in your keychain", "login"))
+
+    @staticmethod
+    def _submit_password_prompt(screen, rows, matches, *, submit=True, input_password=None,
+                                confirm_labels=("ok", "好", "update settings", "allow access"), require_button=False):
+        text = " ".join(row["text"] for row in rows).casefold()
+        field = next((row for row in rows
+                      if row["text"].strip().rstrip(":：").casefold() in {"password", "密码"}
+                      and 0.30 < row["x"] < 0.75 and 0.22 < row["y"] < 0.78), None)
+        if not matches(text) or not field:
+            return False
+        if not submit:
+            return True
+        confirm = next((row for row in rows
+                        if row["text"].strip().casefold() in confirm_labels
+                        and 0.35 < row["x"] < 0.75 and 0 < row["y"] - field["y"] < 0.18), None)
+        if require_button and confirm is None:
+            return False
+        screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
+        time.sleep(0.15)
+        screen.macro(password() if input_password is None else input_password)
+        if confirm is not None:
+            screen.click(round(confirm["x"] * screen.width), round(confirm["y"] * screen.height))
+        else:
+            screen.macro("<enter>")
+        time.sleep(0.4)
+        return True
+
+    @staticmethod
+    def _dismiss_blocking_prompt(screen, rows):
+        """Dismiss any unexpected macOS system prompt covering UI or admin dialogs
+        (Local Network permission prompt or login-keychain access prompt)."""
+        if Guest._dismiss_local_network_prompt(screen, rows):
+            time.sleep(0.35)
+            return True
+        if Guest._submit_password_prompt(
+            screen, rows, Guest._is_fixture_keychain_prompt,
+            confirm_labels=("always allow", "始终允许"), require_button=True,
+        ):
+            return True
+        return False
+
     def approve_password_prompt(self, matches, *, submit=True, input_password=None,
                                 confirm_labels=("ok", "好", "update settings", "allow access"), require_button=False):
         connection, secret = self.console()
@@ -581,28 +626,17 @@ class Guest:
             if Guest._dismiss_local_network_prompt(screen, rows):
                 time.sleep(0.35)
                 return False
-            text = " ".join(row["text"] for row in rows).casefold()
-            field = next((row for row in rows
-                          if row["text"].strip().rstrip(":：").casefold() in {"password", "密码"}
-                          and 0.30 < row["x"] < 0.75 and 0.22 < row["y"] < 0.78), None)
-            if not matches(text) or not field:
-                return False
-            if not submit:
+            if Guest._submit_password_prompt(
+                screen, rows, matches, submit=submit, input_password=input_password,
+                confirm_labels=confirm_labels, require_button=require_button,
+            ):
                 return True
-            confirm = next((row for row in rows
-                            if row["text"].strip().casefold() in confirm_labels
-                            and 0.40 < row["x"] < 0.75 and 0 < row["y"] - field["y"] < 0.18), None)
-            if require_button and confirm is None:
+            if Guest._submit_password_prompt(
+                screen, rows, Guest._is_fixture_keychain_prompt,
+                confirm_labels=("always allow", "始终允许"), require_button=True,
+            ):
                 return False
-            screen.click(round(field["x"] * screen.width), round(field["y"] * screen.height))
-            time.sleep(0.15)
-            screen.macro(password() if input_password is None else input_password)
-            if confirm is not None:
-                screen.click(round(confirm["x"] * screen.width), round(confirm["y"] * screen.height))
-            else:
-                screen.macro("<enter>")
-            time.sleep(0.4)
-            return True
+            return False
 
     def approve_cstp_key(self):
         return self.approve_password_prompt(
@@ -614,8 +648,7 @@ class Guest:
 
     def approve_fixture_vault(self):
         return self.approve_password_prompt(
-            lambda text: all(label in text for label in (
-                "alwaysconnect wants to access", "com.alwaysconnect.app", "in your keychain", "login")),
+            Guest._is_fixture_keychain_prompt,
             confirm_labels=("always allow", "始终允许"), require_button=True)
 
     def approve_local_network_prompt(self):
@@ -624,6 +657,13 @@ class Guest:
             screen = Console(connection, secret)
             rows = screen.text(str(OCR))
             return Guest._dismiss_local_network_prompt(screen, rows)
+
+    def dismiss_blocking_prompts(self):
+        connection, secret = self.console()
+        with connection:
+            screen = Console(connection, secret)
+            rows = screen.text(str(OCR))
+            return Guest._dismiss_blocking_prompt(screen, rows)
 
 
 APP_BUILD_PATHS = ("Sources", "core", "scripts", "project.yml", "install.sh", "third_party", "LICENSE",

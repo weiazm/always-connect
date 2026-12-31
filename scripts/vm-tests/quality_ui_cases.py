@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from console import png
 from lifecycle_cases import (
-    HELPER, _app_pid, _await_file, _guest_result, _host, _job_pid,
+    HELPER, _app_pid, _await_file, _dismiss_blocking_prompts, _guest_result, _host, _job_pid,
     _observe_detached_case, _open_panel, _panel_state, _require,
     _saved_guest_config, _seed_hold_account,
 )
@@ -22,11 +22,14 @@ def _normalize(text):
     return re.sub(r"\s+", "", text).replace("...", "…").translate(str.maketrans("•・", "··"))
 
 
-def _has_local_network_prompt(rows):
+def _has_blocking_prompt(rows):
     if not isinstance(rows, list):
         return False
     text = _normalize("".join(row["text"] for row in rows if isinstance(row, dict) and "text" in row)).casefold()
-    return "alwaysconnect" in text and ("devicesonlocalnetworks" in text or "本地网络" in text)
+    if "alwaysconnect" not in text:
+        return False
+    return ("devicesonlocalnetworks" in text or "本地网络" in text
+            or ("wantstoaccess" in text and "com.alwaysconnect.app" in text and "keychain" in text))
 
 
 class GuestUI:
@@ -73,7 +76,7 @@ class GuestUI:
 
     def panel_rows(self):
         rows = self.rows_in("menu-panel")
-        if not rows and self.guest.approve_local_network_prompt():
+        if not rows and _dismiss_blocking_prompts(self.guest):
             _open_panel(self.guest)
             rows = self.rows_in("menu-panel")
         return rows
@@ -88,12 +91,18 @@ class GuestUI:
 
     def expect(self, description, predicate, *, seconds=9, read=None):
         read = read or self.rows
+        checked_screen_prompt = False
 
         def check():
+            nonlocal checked_screen_prompt
             rows = read()
             result = predicate(rows)
-            if not result and _has_local_network_prompt(rows) and self.guest.approve_local_network_prompt():
+            if not result and _has_blocking_prompt(rows) and _dismiss_blocking_prompts(self.guest):
                 result = predicate(read())
+            elif not result and not checked_screen_prompt:
+                checked_screen_prompt = True
+                if callable(getattr(type(self.guest), "dismiss_blocking_prompts", None)) and self.guest.dismiss_blocking_prompts():
+                    result = predicate(read())
             return result
 
         return _host().await_condition(seconds, description, check)
@@ -187,7 +196,25 @@ class GuestUI:
                     screen.click(round((x + width / 2) * screen.width + offset), round(y * screen.height + 52))
         heading = {"连接": "打开 App 时自动连接", "分流": "同一网站命中多处时", "出口保护": "添加保护"}.get(page)
         if heading:
-            self.text(heading, read=lambda: self.rows(region=self.settings_bounds))
+            read_settings = lambda: self.rows(region=self.settings_bounds)
+            expected = _normalize(heading)
+            has_heading = lambda rows: expected in "".join(_normalize(r["text"]) for r in rows)
+            found = False
+            with suppress(RuntimeError):
+                found = bool(self.expect(f"The guest did not show {heading}", has_heading,
+                                         seconds=2.5, read=read_settings))
+            if not found:
+                # A previous case on the same clone may leave the Settings page
+                # scrolled down; scroll back toward the top and verify the heading.
+                for _ in range(10):
+                    with self.screen() as screen:
+                        screen.scroll_down(round(screen.width * (x + width * 0.95)),
+                                           round(screen.height * (y + height * 0.50)), -8)
+                    if has_heading(read_settings()):
+                        found = True
+                        break
+            if not found:
+                self.text(heading, read=read_settings)
         return self.settings_bounds
 
     def close_settings(self):
@@ -199,19 +226,18 @@ class GuestUI:
         _host().await_condition(6, "Settings did not close", lambda: self.window("settings-window") is None)
 
     def panel(self):
-        """Open the panel. macOS can ask about the local network right then,
-        above all after the App restarted, and the question closes the panel."""
+        """Open the panel. macOS can ask about the local network or keychain right then,
+        above all after the App restarted, and the dialog can close or cover the panel."""
         try:
             read = _open_panel(self.guest)
         except RuntimeError:
-            if not self.guest.approve_local_network_prompt():
+            if not _dismiss_blocking_prompts(self.guest):
                 raise
             read = _open_panel(self.guest)
 
         def rows():
             seen = read()
-            if "devicesonlocalnetworks" in _normalize("".join(row["text"] for row in seen)).casefold() \
-                    and self.guest.approve_local_network_prompt():
+            if _has_blocking_prompt(seen) and _dismiss_blocking_prompts(self.guest):
                 _open_panel(self.guest)
                 seen = read()
             return seen
@@ -219,14 +245,16 @@ class GuestUI:
         return rows
 
     def answer_network_prompt(self, seconds=8):
-        """Answer the local network prompt before a case clicks anything.
+        """Answer any blocking system prompt (Local Network or login Keychain)
+        before a case clicks anything.
 
         On macOS 27 the App first asks when the open panel measures the
         network with a proxy on, so the image cannot be baked past it.
         """
         self.panel()
         with suppress(RuntimeError):
-            _host().await_condition(seconds, "No local network prompt", self.guest.approve_local_network_prompt)
+            _host().await_condition(seconds, "No blocking system prompt",
+                                    lambda: _dismiss_blocking_prompts(self.guest))
 
     def scroll_to(self, label):
         x, y, width, height = self.settings_bounds
