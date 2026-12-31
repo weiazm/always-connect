@@ -606,14 +606,20 @@ class Guest:
     @staticmethod
     def _dismiss_blocking_prompt(screen, rows):
         """Dismiss any unexpected macOS system prompt covering UI or admin dialogs
-        (Local Network permission prompt or login-keychain access prompt)."""
+        (Local Network permission prompt or login-keychain access prompt).
+
+        Wait 0.5 s afterwards before clicking the menu bar icon again: dismissing
+        a system prompt collapses the panel and the App ignores menu-bar clicks
+        within 0.3 s of closing.
+        """
         if Guest._dismiss_local_network_prompt(screen, rows):
-            time.sleep(0.35)
+            time.sleep(0.5)
             return True
         if Guest._submit_password_prompt(
             screen, rows, Guest._is_fixture_keychain_prompt,
             confirm_labels=("always allow", "始终允许"), require_button=True,
         ):
+            time.sleep(0.1)
             return True
         return False
 
@@ -624,7 +630,7 @@ class Guest:
             screen = Console(connection, secret)
             rows = screen.text(str(OCR))
             if Guest._dismiss_local_network_prompt(screen, rows):
-                time.sleep(0.35)
+                time.sleep(0.5)
                 return False
             if Guest._submit_password_prompt(
                 screen, rows, matches, submit=submit, input_password=input_password,
@@ -635,6 +641,7 @@ class Guest:
                 screen, rows, Guest._is_fixture_keychain_prompt,
                 confirm_labels=("always allow", "始终允许"), require_button=True,
             ):
+                time.sleep(0.1)
                 return False
             return False
 
@@ -656,7 +663,12 @@ class Guest:
         with connection:
             screen = Console(connection, secret)
             rows = screen.text(str(OCR))
-            return Guest._dismiss_local_network_prompt(screen, rows)
+            if Guest._dismiss_local_network_prompt(screen, rows):
+                # Dismissing a system prompt collapses the panel and the App ignores
+                # menu-bar icon clicks within 0.3 s of closing; wait 0.5 s before clicking.
+                time.sleep(0.5)
+                return True
+            return False
 
     def dismiss_blocking_prompts(self):
         connection, secret = self.console()

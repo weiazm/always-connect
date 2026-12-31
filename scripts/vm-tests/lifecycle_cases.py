@@ -504,10 +504,17 @@ def _panel_frame(guest):
 
 def _dismiss_blocking_prompts(guest):
     """Dismiss covering macOS system prompts (Local Network or login Keychain)
-    via one unified Guest entry point, keeping unit-test Mocks compatible."""
+    via one unified Guest entry point, keeping unit-test Mocks compatible.
+
+    Wait 0.5 s after dismissal before clicking the menu bar icon again: dismissing
+    a system modal collapses the panel and the App ignores clicks within 0.3 s.
+    """
     if callable(getattr(type(guest), "dismiss_blocking_prompts", None)):
         return guest.dismiss_blocking_prompts()
-    return guest.approve_local_network_prompt()
+    if guest.approve_local_network_prompt():
+        time.sleep(0.5)
+        return True
+    return False
 
 
 def _open_panel(guest):

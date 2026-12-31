@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import zlib
 
-from console import menu_button, run_ocr
+from console import run_ocr
 
 
 def case_dns_21(guest, output):
@@ -164,26 +164,26 @@ class _ShareImportConsole:
         return self.host.await_condition(seconds, f"Guest did not display {label}", lambda: self.visible(label))
 
     def open_preview(self, filename, *, downloads=False):
-        x, y = menu_button(self.guest)
-        menu = {"x": x, "y": y}
-        footer_label = "分流直连和断线保护"
-        if not self.visible(footer_label):
-            self.click(menu)
+        from lifecycle_cases import _open_panel
 
-        def unobstructed_footer():
-            # An active proxy/exit fixture can trigger the guest's native
-            # permission prompt over the open panel before import starts.
-            approved = self.guest.approve_local_network_prompt()
-            footer = self.visible(footer_label)
-            if approved and footer is None:
-                self.click(menu)
-            return footer
+        read_panel = _open_panel(self.guest)
 
-        footer = self.host.await_condition(9, f"Guest did not display {footer_label}", unobstructed_footer)
-        fallback = self.offset({"x": x, "y": footer["y"]}, dx=-224, dy=86)
-        row_y = fallback["y"]
-        settings = next((row for row in self.rows("设置") if abs(row["y"] - row_y) < 0.012), None)
-        self.click(settings or fallback)
+        def settings_button():
+            rows = read_panel()
+            footer = max((row for row in rows if "恢复网络" in row["text"]),
+                         key=lambda row: row["y"], default=None)
+            if footer is None:
+                return None
+            x, y = footer["x"], footer["y"]
+            settings = next(
+                (row for row in rows
+                 if row["text"].strip() in {"设置", "没置"}
+                 and 0.04 < x - row["x"] < 0.25 and abs(row["y"] - y) < 0.022),
+                None,
+            )
+            return settings or {"x": max(0.0, x - 0.15), "y": y}
+
+        self.click(self.host.await_condition(9, "The menu panel toolbar was not visible", settings_button))
         self.click(self.wait("通用", 12))
         for _ in range(4):
             row = self.visible("导入…")

@@ -367,6 +367,31 @@ puts JSON.generate(res)
         self.assertIn("id == 'OFF-01' ||", body)
         self.assertNotIn("(id == 'OFF-01' && !https_probe", body)
 
+    def test_modal_dismissal_waits_past_panel_cooldown_and_open_preview_uses_open_panel(self):
+        import host
+        import sharing_cases
+        from unittest.mock import Mock, patch
+
+        rows = [
+            {"text": 'Allow "AlwaysConnect" to find', "x": 0.49, "y": 0.30},
+            {"text": "devices on local networks?", "x": 0.49, "y": 0.33},
+            {"text": "Don't Allow", "x": 0.44, "y": 0.44},
+            {"text": "Allow", "x": 0.56, "y": 0.44},
+        ]
+        screen = Mock(width=2048, height=1536)
+        sleeps = []
+        with patch.object(host.time, "sleep", side_effect=sleeps.append):
+            self.assertTrue(host.Guest._dismiss_blocking_prompt(screen, rows))
+        self.assertGreaterEqual(sum(sleeps), 0.5)
+
+        src = (Path(__file__).parent / "sharing_cases.py").read_text()
+        start = src.index("def open_preview(")
+        end = src.index("self.click(self.wait(\"通用\"", start)
+        body = src[start:end]
+        self.assertIn("_open_panel(self.guest)", body)
+        self.assertNotIn("menu_button", body)
+        self.assertNotIn("approve_local_network_prompt", body)
+
 
 if __name__ == "__main__":
     unittest.main()
