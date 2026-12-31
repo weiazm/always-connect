@@ -854,6 +854,9 @@ def case_chaos_01(scratch)
                 check(restored.values_at('same_default_route', 'ipv4_present') == [true, true],
                       'The guest link did not come back up after chaos link_down')
               end
+              # ipconfig set en0 DHCP drops the guest test-DNS binding; restore it right away
+              # so subsequent mid-seed disconnect steps still have usable IPv4 DNS.
+              protection_request(id, 'restore-dhcp-service', seconds: 28)
             when 'switch_router'
               router_lease = VMFaults.start_fault('router-switch', seconds: 180)
               connected_settled(session, seconds: 45) if !overlap_next && expected[:connected] && !expected[:dns_down]
