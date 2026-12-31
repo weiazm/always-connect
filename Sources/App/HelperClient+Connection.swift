@@ -1001,7 +1001,7 @@ extension HelperClient {
         }
     }
 
-    func confirmRelayRecovery() {
+    func confirmRelayRecovery(attempt: Int = 0) {
         let incident = relayIncident
         guard state == .connected, gatewayTrustFailed,
               let pin = revalidatedRelayPin, pendingRecovery != incident else { return }
@@ -1010,6 +1010,15 @@ extension HelperClient {
         egressRPC({ $0.hasVerifiedRelayTunnel(pin, incident: incident, withReply: $1) }) { verified in
             guard generation == self.relayGeneration, incident == self.relayIncident else { return }
             self.pendingRecovery = nil
+            if verified == nil, attempt < 5 {
+                // No answer is not a no: the icon kept its certificate error
+                // until the panel was opened (§175.4).
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                    guard let self, generation == self.relayGeneration, incident == self.relayIncident else { return }
+                    self.confirmRelayRecovery(attempt: attempt + 1)
+                }
+                return
+            }
             guard verified == true, self.state == .connected, self.revalidatedRelayPin == pin else { return }
             self.gatewayTrustFailed = false  // Checks the network again.
             self.rejectedLoginHeld = false

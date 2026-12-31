@@ -20,7 +20,7 @@ members = [
     'enum State: Int', 'var awaitsCode: Bool', 'var ownLoginProgressText: String?', 'var panelConnectionState: State', 'var stateLine: String', 'static var authRefusedText: String', 'var showsConnected: Bool',
     'var localNetworkRecoveryUnconfirmed: Bool',
     'var certificateProtectionText: String', 'func showGatewayRejection()',
-    'func observeRelayTrust(', 'func confirmRelayRecovery()',
+    'func observeRelayTrust(', 'func confirmRelayRecovery(',
     'func updateNetworkHeld(', 'func applyAuthoritativeNetworkHeld(', 'var cutOff: Bool',
 ]
 status_source = (repo / 'Sources/App/ControlStatus.swift').read_text()
@@ -107,13 +107,15 @@ final class HelperClient {
     var endingApp = false
     var resettingNetwork = false
     func updateHoldReminder() {}
+    /// No answer from the service, and how often it was asked meanwhile.
+    var silent = false, asked = 0
     var stopUnconfirmed = false
     func disconnect() {}
     var later: [() -> Void] = []
     func syncStateAfterServiceRestart(resetConnection: Bool, pushRules: Bool, delayed: Bool = false) {}
     func egressRPC(_ call: (Service, @escaping (Bool) -> Void) -> Void, completion: @escaping (Bool?) -> Void) {
-        guard HelperInstaller.installedHelperMatchesBundle else { completion(nil); return }
+        guard HelperInstaller.installedHelperMatchesBundle, !silent else { asked += 1; completion(nil); return }
         call(service) { completion($0) }
     }
-''' + '\n'.join(declaration(m) for m in members) + '\n}\n'
+''' + '\n'.join(declaration(m) for m in members).replace('DispatchQueue.main.asyncAfter(deadline: .now() + 5) {', 'self.later.append {') + '\n}\n'
     + f'func reportedHolding(_ manager: HelperClient) -> Bool {{ {holding} }}\n')

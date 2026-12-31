@@ -72,6 +72,17 @@ struct Round2AppFixesHarness {
             check(c3.proxy.egressCalls.count == 1, "R2-8E: explicit false reply does not send redundant rollback")
         }
 
+        // 3. §175.4: a failed save starts the proxies-only start again that it cancelled.
+        for (answer, running) in [(Bool?.none, true), (false, true), (false, false)] {
+            let c = resetEnv()
+            c.proxyOnlyStartup.running = running
+            if answer == nil { c.nextEgressRPCTimesOut = true }
+            c.testApplyEgress(EgressProtection(enabled: true, tag: "desired")) { _ in }
+            if let answer { c.proxy.egressCalls[0].1(answer) }
+            check(c.proxyOnlyStartup.cancelCount == 1 && c.pushDirectDomainsCount == (running ? 1 : 0),
+                  "§175.4: a cancelled proxies-only start (\(running)) runs again after a save that failed (\(String(describing: answer)))")
+        }
+
         // 4. Low-5: saveEgress failure while Helper is outdated explicitly instructs updating Helper.
         do {
             let c = resetEnv()

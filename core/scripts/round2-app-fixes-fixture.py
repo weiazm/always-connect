@@ -93,7 +93,8 @@ final class OnDemand {
 
 final class ProxyOnlyStartupStub {
     var cancelCount = 0
-    func cancel() { cancelCount += 1 }
+    var running = false
+    func cancel() { cancelCount += 1; running = false }
 }
 
 final class ProxyStub {
