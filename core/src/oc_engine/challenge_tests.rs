@@ -16,6 +16,7 @@ use std::sync::mpsc::Receiver;
 ///             ids and names of their own
 ///   unknown   a prompt that no form explains
 ///   slow      the gateway takes its time to check the code
+///   signalled the question waits; a signal ends the prompt as openconnect's
 const SCRIPT: &str = r#"#!/bin/sh
 root=$(dirname "$0")
 mode=$(cat "$root/mode" 2>/dev/null)
@@ -110,6 +111,10 @@ else
     printf '< </config-auth>\n'
 fi
 printf 'Response:' >&2
+if [ "$mode" = signalled ]; then
+    trap "printf '\nfgets (stdin): Interrupted system call\n' >&2; exit 1" TERM HUP
+    while :; do sleep 0.01; done
+fi
 if ! read -r answer; then
     printf '\nfgets (stdin): Inappropriate ioctl for device\n' >&2
     exit 1
@@ -313,6 +318,29 @@ fn a_manual_stop_retires_a_pending_question() {
     assert!(f.question().is_none());
     assert!(!f.engine.answer_challenge("123456"));
     assert!(!f.dir.join("answer").exists());
+}
+
+/// CI 52948727756: openconnect was gone before the engine took the stop, and
+/// the exit was read as a refused password (§181). `keep_session` is how a
+/// change of account, server or settings ends the session it replaces.
+#[test]
+fn a_stop_while_the_code_is_asked_for_is_never_a_refused_login() {
+    for keep_session in [false, true] {
+        let f = Fixture::new("signalled", None);
+        f.engine.start();
+        assert!(wait_until(|| f.question().is_some()));
+        let before = f.details.lock().unwrap().len();
+        f.engine.hold_stops_until_the_exit_is_handled();
+        f.engine.stop(keep_session, true);
+        assert!(f.stopped.recv_timeout(Duration::from_secs(5)).is_ok());
+        assert_eq!(f.terminal.try_iter().collect::<Vec<_>>(), [Terminal::StoppedManual as i32], "one end, and it is the user's");
+        assert_eq!(f.details.lock().unwrap()[before..], [String::new()], "nothing about a password or a code");
+        assert!(f.stopped.try_recv().is_err(), "whoever waited for the stop hears of it once");
+        let core = f.engine.shared.core.lock().unwrap();
+        assert_eq!(core.last_error, None);
+        assert_eq!(core.attempts, 1);
+        assert!(!f.dir.join("manual-disconnect").exists());
+    }
 }
 
 /// Every reply ends the wait for input: one that cannot be read must not

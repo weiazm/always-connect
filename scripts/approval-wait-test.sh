@@ -186,7 +186,12 @@ stops no-group '网关有多个登录组'
 grep -qE "246810|$WRONG|777001" "$W"/*.out && check "codes never in the output" no || check "codes never in the output" yes
 
 grep -q testpass "$W"/*.out && check "password never in the output" no || check "password never in the output" yes
-[ $FAILS -eq 0 ] || exit 1
-DONE=1 || for f in "$W"/*.out; do echo "== $f"; grep -E '^(STATE|QUESTION|TERMINAL)' "$f"; done
+# What the engine reported and openconnect's own last words, codes and password
+# already masked (checked above): a rare failure on CI cannot be asked again.
+[ $FAILS -eq 0 ] || for f in "$W"/*.out; do
+    echo "== $(basename "$f" .out) ($(cat "${f%.out}.seconds" 2>/dev/null) s)"
+    grep -E '^(STATE|QUESTION|TERMINAL|CHILD err|run-once:)|\[engine\]' "$f" | tail -40
+done
+DONE=1
 echo "approval-wait FAILS=$FAILS"
 [ $FAILS -eq 0 ]
