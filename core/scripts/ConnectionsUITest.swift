@@ -1197,9 +1197,15 @@ struct ConnectionsUITest {
             }
             NSApp.postEvent(event(.leftMouseUp), atStart: false)
             window.sendEvent(event(.leftMouseDown))
-            while let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.05), inMode: .default, dequeue: true) {
-                NSApp.sendEvent(event)
+            // A busy machine may run the action after the 50 ms without events (§174.4).
+            let limit = Date().addingTimeInterval(3)
+            func deliver() {
+                while let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.05), inMode: .default, dequeue: true) {
+                    NSApp.sendEvent(event)
+                }
             }
+            repeat { deliver() } while opened.isEmpty && Date() < limit
+            deliver()
         }
         let before = row()
         check(before.height >= 35, "the exit protection row is laid out (\(before))")
