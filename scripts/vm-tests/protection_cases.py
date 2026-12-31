@@ -2,9 +2,12 @@
 
 from contextlib import ExitStack, contextmanager, suppress
 import json
+from pathlib import Path
+import re
 import subprocess
 import sys
 import time
+import tomllib
 import uuid
 
 from lifecycle_cases import (
@@ -18,6 +21,21 @@ from lifecycle_cases import (
 # administrator connection. It never executes code from the guest output share.
 # Only the vmtest child opens output paths. The root process reads fixed markers.
 OWN_VAULT_CASES = frozenset(("DROP-11", "OWN-03", "OFF-01"))
+
+
+def _registered_connected_own_tun_pattern():
+    """Read registered OWN-TUN-* VM cases (other than 01/02) from cases.toml so new cases never slip out."""
+    catalog = Path(__file__).resolve().parents[2] / "spec" / "vm-tests" / "cases.toml"
+    cases = tomllib.loads(catalog.read_text(encoding="utf-8")).get("case", [])
+    ids = sorted(
+        case["id"] for case in cases
+        if case.get("method") == "vm"
+        and case.get("id", "").startswith("OWN-TUN-")
+        and case["id"] not in {"OWN-TUN-01", "OWN-TUN-02"}
+    )
+    if not ids:
+        raise RuntimeError(f"No connected OWN-TUN-* VM cases found in {catalog}")
+    return "|".join(re.escape(case_id) for case_id in ids)
 
 
 _OBSERVER = r'''
@@ -45,7 +63,7 @@ APP = '/Applications/AlwaysConnect.app'
 APP_ASIDE = '/private/var/root/alwaysconnect-vm-app-aside'
 # Cases that start from a live tunnel (cases_connected.rb, cases_dns_tunnel.rb, cases_ui_flow.rb,
 # cases_chaos.rb, cases_env.rb, cases_time.rb, cases_soak.rb).
-CONNECTED = /\A(?:OWN-TUN-(?:0[3-9]|1[0-9]|2[0-9]|3[0-6])|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|1[01])|TIME-0[1-5]|SOAK-0[12]|EGR-(?:19|32)|SPD-03|LAN-03|SLP-03|ADD-02|MIG-0[5-7])\z/
+CONNECTED = /\A(?:__CONNECTED_OWN_TUN__|DNS-0[7-9]|UI-0[2457]|CHAOS-01|ENV-(?:0[1-8]|1[01])|TIME-0[1-5]|SOAK-0[12]|EGR-(?:19|32)|SPD-03|LAN-03|SLP-03|ADD-02|MIG-0[5-7])\z/
 
 def now
   Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -1180,7 +1198,7 @@ if worker && !worker.join(7)
   raise 'The guest capture worker did not stop'
 end
 answer(directory, 'observer-finished', account, { closed: true })
-'''
+'''.replace("__CONNECTED_OWN_TUN__", _registered_connected_own_tun_pattern())
 
 
 def _panel_caption(rows, holding):
