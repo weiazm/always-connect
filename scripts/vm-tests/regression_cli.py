@@ -169,13 +169,15 @@ def _print_plan(data, args, rows, details):
         print(f"  {name}: cases={sum(len(unit['case_ids']) for unit in units)}, units={len(units)}")
 
 
-def _resolve_repo_file(repo, relative, allowed_prefix, *, filename_prefix="", suffix="", direct_child=False):
+def _resolve_repo_file(repo, relative, allowed_prefix, *, filename_prefix="", filename_suffix="", suffix="", direct_child=False):
     path = Path(relative)
     if path.is_absolute() or ".." in path.parts or not relative.startswith(allowed_prefix):
         return None
     if direct_child and path.parent != Path(allowed_prefix.rstrip("/")):
         return None
     if filename_prefix and not path.name.startswith(filename_prefix):
+        return None
+    if filename_suffix and not path.name.endswith(filename_suffix):
         return None
     if suffix and path.suffix != suffix:
         return None
@@ -205,6 +207,10 @@ def _mock_arguments(repo, entry):
             _resolve_repo_file(repo, args[1], "core/scripts/", suffix=".py")
             or _resolve_repo_file(repo, args[1], "scripts/vm-tests/",
                                   filename_prefix="test_", suffix=".py", direct_child=True)
+            or _resolve_repo_file(repo, args[1], "scripts/",
+                                  filename_suffix="-test.py", direct_child=True)
+            or _resolve_repo_file(repo, args[1], "scripts/",
+                                  filename_suffix="-guard.py", direct_child=True)
         )
         if script is not None:
             return repo, ["python3", str(script)]
