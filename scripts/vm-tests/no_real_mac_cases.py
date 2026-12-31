@@ -164,7 +164,7 @@ def case_own_tun_35(guest, output):
                     screen.click(*pass_pt)
                     time.sleep(0.07)
                 time.sleep(0.3)
-                screen.macro("vm-cstp-pass-2<return>")
+                screen.macro("vm-cstp-pass-2<enter>")
                 time.sleep(0.8)
             (output / "account-saved").touch()
         except Exception as err:
@@ -186,7 +186,19 @@ def case_own_tun_36(guest, output):
             ui = FlowUI(guest, output)
             ui.panel()
             ui.click_in("menu-panel", "强制恢复网络")
-            _cancel_admin_prompt(guest, output, delay_before_cancel=0.5)
+            # Wait for the admin password prompt to open (so prepareForForcedRestore has fired),
+            # thaw Helper while the dialog is up so the stale queued disconnect flushes harmlessly,
+            # then cancel the dialog so forcedRestoreAbandoned runs against a live Helper.
+            host.await_condition(
+                25, "Forced restore admin password prompt did not appear",
+                lambda: guest.approve_password_prompt(
+                    lambda text: host.admin_access_prompt(text) or ("alwaysconnect" in text and "恢复" in "".join(text.split())),
+                    submit=False,
+                ),
+            )
+            guest.root("/bin/launchctl", "kill", "SIGCONT", HELPER, timeout=8)
+            time.sleep(0.8)
+            _cancel_admin_prompt(guest, output, delay_before_cancel=0.0)
         finally:
             with suppress(subprocess.SubprocessError):
                 guest.root("/bin/launchctl", "kill", "SIGCONT", HELPER, timeout=8)

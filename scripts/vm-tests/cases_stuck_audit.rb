@@ -134,26 +134,25 @@ end
 
 # OWN-TUN-36 (stuck-audit #5): Clicking forced restore (强制恢复网络) and cancelling its password prompt.
 # On unfixed code, prepareForForcedRestore cancels protectedLoginRetry & invalidates sessions, while
-# forcedRestoreAbandoned only clears resettingNetwork, leaving the App stuck blocked forever.
+# forcedRestoreAbandoned only clears resettingNetwork, leaving the App stuck without resuming login.
 def case_own_tun_36(scratch)
   connected_case(scratch, 'OWN-TUN-36') do |session|
     begin
       cli('drop-protection', 'on')
-      # Drop the tunnel first so no stale utun triggers the 30 s no-internet self-check while Helper is frozen.
-      protection_request(session.id, 'kill-openconnect-1')
-      wait_until(8, 'OWN-TUN-36: did not enter reconnecting+holding after tunnel drop') do
-        st = cli_json('status')
-        st.dig('connection', 'state') == 'reconnecting' && st.dig('drop_protection', 'holding') == true
+      cli('disconnect')
+      wait_until(12, 'OWN-TUN-36: initial disconnect did not settle') do
+        connected_state == 'disconnected' && !own_tun_interface
       end
       protection_request(session.id, 'freeze-helper', seconds: 10)
 
-      # Trigger servicePatience timeout (~5 s) so helperUnresponsive becomes true while networkHeld.
+      # Trigger servicePatience timeout (5 s) while cleanly disconnected -> helperUnresponsive=true
+      # with switchIsOn=false so the following connect actually enters protectedLoginRetryPending.
       disc_thread = Thread.new { Open3.capture3(CLI, '--json', 'disconnect') }
       sleep 6.0
       disc_thread.join(2)
 
-      # Start protected login while Helper is still frozen -> arms protectedLoginRetryPending while
-      # helperUnresponsive remains true, so panel offers 「强制恢复网络（需电脑密码）」.
+      # Start protected login while Helper is frozen -> loginIntentActive=true + protectedLoginRetryPending=true
+      # while helperUnresponsive remains true, so panel offers 「强制恢复网络（需电脑密码）」.
       conn_thread = Thread.new { Open3.capture3(CLI, '--json', 'connect') }
       sleep 4.0
       conn_thread.join(2)
