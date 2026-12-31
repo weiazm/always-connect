@@ -176,6 +176,8 @@ impl Facts {
             // The running session takes a saved account over by itself (F-09).
             "account_saved" if self.engine_runs() || self.restarting => Wait,
             "account_saved" if waiting || self.preparing || self.watched => Connect(self.again()),
+            // Still on screen as 正在重连, stopped for what was just put right.
+            "account_saved" if self.engine == Engine::CutOff => Connect(How::Start),
             "protection_on" if self.engine == Engine::Connected => Wait,
             "protection_on" if self.settled => Stop(Reason::Settled),
             // No login goes on over a path nobody has checked.
@@ -373,6 +375,9 @@ mod tests {
         assert_eq!(cut.decide("late"), Connect(How::Start));
         assert_eq!(cut.decide("server_switched"), Connect(How::Restart));
         assert_eq!(Facts { settled: true, ..cut.clone() }.decide("protection_off"), Connect(How::Release));
+        assert_eq!(Facts { settled: true, ..cut.clone() }.decide("account_saved"), Connect(How::Start));
+        assert_eq!(Facts { settled: true, auth_refused: true, ..cut.clone() }.decide("account_saved"), Stop(Reason::AuthRefused));
+        assert_eq!(Facts { settled: true, wanted: false, ..cut.clone() }.decide("account_saved"), Stop(Reason::NotWanted));
         assert_eq!(Facts { preparing: true, ..cut.clone() }.decide("late"), Wait);
         assert_eq!(Facts { retrying: true, ..cut }.decide("late"), Wait);
     }

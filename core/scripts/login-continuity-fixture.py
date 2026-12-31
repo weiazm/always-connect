@@ -93,6 +93,9 @@ BROKEN = {
     't2': [],
     # The older of two connects put the engine back on an older relay.
     't3': [('HelperClient+Connection.swift', 'if accepted == false, let self, self.engineRelay === used { self.engineRelay = before }', 'if accepted == false { self?.engineRelay = before }')],
+    # What the fourth one found (§175.8); the other half, u2, is Rust and has its own unit test.
+    # Each request to a missing service started the count of tries over.
+    'u1': [('HelperClient+OnDemand.swift', 'if self.restartRecoveryPending {', 'if false {')],
     # A late refusal cleared the login started since.
     'refusal': [('HelperClient.swift', ', self.loginSession == ended else', ' else')],
 }
