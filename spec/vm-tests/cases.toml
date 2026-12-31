@@ -933,9 +933,9 @@ steps = [
 expect = [
   "每步动作正常完成（step_completes）且 alwaysconnect --json status 1 秒内返回",
   "预期已连接且 DNS 正常时 45 秒内收敛回 connected 且隧道域名可解析、隧道站点可打开（converges），不会停在 reconnecting 或 holding；该通的能通、该拦的拦着，后台服务无高频 [route] change 循环改写",
-  "每次断开与收尾断开均在 5 秒内恢复直连并清掉断线保护规则",
+  "每次断开与收尾断开均在 5 秒内恢复直连并清掉断线保护规则；超时写明慢在哪一段，虚拟机本身被拖慢 5 倍以上时重跑一次并在报告里单独列出",
 ]
-refs = ["DESIGN §141"]
+refs = ["DESIGN §141", "DESIGN §一百七十九"]
 notes = "随机组合演练（spec/foresight.md）：用固定种子发现单条用例想不到的状态组合问题，单次控制在 8 分钟内，可通过参数指定不同种子批量排队"
 
 [[case]]

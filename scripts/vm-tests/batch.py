@@ -232,6 +232,15 @@ def preflight(host, report, case_id=None, *, min_free_gib=None):
         baseline["diagnostic_clone_budget_gib"] = minimum
     if baseline["available_gib"] < minimum:
         raise RuntimeError(f"Preflight needs {minimum} GiB free; found {baseline['available_gib']} GiB")
+    probe = getattr(host, "host_load_probe", host_load.default_probe)
+    if probe is None:
+        return
+    memory = report["host_memory"] = host_load.HostLoadMonitor(probe=probe).wait_for_memory()
+    if memory["timed_out"]:
+        last = memory["last"]
+        raise RuntimeError(f"宿主机内存吃紧，等了 {memory['waited_seconds']:.0f} 秒没有缓解，没有开跑"
+                           f"（内存压力 {last['vm_pressure_level']} 级，换入 {last['swapin_mb_s']} MB/s，"
+                           f"交换区已用 {last['swap_used_mb'] / 1024:.1f} GiB）")
 
 
 def _median(values):

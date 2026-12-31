@@ -367,20 +367,101 @@ def chaos_direct_dns_unavailable?(expected)
     (expected[:second_net] == true && expected[:second_mode] == 'other-router' && expected[:second_rank] == 'primary')
 end
 
+# How long the guest itself takes to run the smallest command (DESIGN §179).
+# A guest whose memory the host has swapped out runs everything many times
+# slower, and no limit measured in it says anything about the App.
+class GuestLag
+  SLOW_FACTOR = 5
+  SLOW_SECONDS = 0.1
+
+  def initialize(interval: 0.5, clock: -> { lifecycle_now }, work: -> { system('/usr/bin/true') })
+    @clock = clock
+    @work = work
+    @lock = Mutex.new
+    @samples = []
+    @baseline = median(Array.new(5) { sample })
+    @thread = Thread.new do
+      loop do
+        sample
+        sleep interval
+      end
+    end
+  end
+
+  def stop
+    @thread.kill
+  end
+
+  # The samples that ran at any time after `started`, the one still running included.
+  def since(started)
+    now = @clock.call
+    taken = @lock.synchronize { @samples.dup << (@running && [@running, now]) }.compact
+    spent = taken.select { |_, ended| ended >= started }.map { |from, ended| ended - from }
+    typical = median(spent)
+    { samples: spent.size, baseline_ms: ms(@baseline), median_ms: ms(typical), max_ms: ms(spent.max || 0),
+      slow: spent.size >= 3 && typical >= SLOW_SECONDS && typical >= @baseline * SLOW_FACTOR }
+  end
+
+  private
+
+  def sample
+    from = @clock.call
+    @lock.synchronize { @running = from }
+    @work.call
+    ended = @clock.call
+    @lock.synchronize do
+      @running = nil
+      @samples << [from, ended]
+      @samples.shift if @samples.size > 2000
+    end
+    ended - from
+  end
+
+  def median(values)
+    values.empty? ? 0.0 : values.sort[values.size / 2]
+  end
+
+  def ms(seconds)
+    (seconds * 1000).round(1)
+  end
+end
+
+# The guest was slow for a reason outside the App: its own processes were not
+# the ones using the processors. The host then runs the case again, once, and
+# keeps this attempt (host_load.guest_slow); the limit itself never moves.
+def chaos_guest_slow(lag, started)
+  seen = lag.since(started)
+  return nil unless seen[:slow]
+
+  rows = command('/bin/ps', '-Aro', '%cpu=,comm=').lines.first(8).map(&:strip)
+  ours = rows.grep(/AlwaysConnect/).sum { |row| row.to_f }
+  return nil if ours >= 100
+
+  seen.merge(app_cpu_percent: ours, busiest: rows.map { |row| "#{row.split.first} #{File.basename(row)}" })
+end
+
 def chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
   started = lifecycle_now
+  # When each part was first seen done, so that a slow one names itself.
+  phases = {}
+  done = ->(name) { phases[name] ||= (lifecycle_now - started).round(3) }
   cmd = connected_timed_capture(CLI, 'disconnect', limit: 12)
+  done.call(:command)
   restored = false
   if cmd[:ok]
     wait_until_t = started + 12.0
     while lifecycle_now < wait_until_t
       st = connected_timed_capture(CLI, '--json', 'status', limit: 3)
       state = st[:ok] ? (JSON.parse(st[:out]).dig('connection', 'state') rescue nil) : nil
+      done.call(:disconnected) if state == 'disconnected'
       if state == 'disconnected' && !own_tun_interface
+        done.call(:tunnel_gone)
         direct_ok = dns_down ? protection_https(session.address, seconds: 3).zero? : online?
         if direct_ok
+          done.call(:direct_works)
           anchor = protection_anchor(id, "sample-#{sample_seq.call}")
           if anchor.fetch('block_rules').zero?
+            done.call(:rules_cleared)
             restored = true
             break
           end
@@ -391,7 +472,7 @@ def chaos_disconnect_within_limit(session, id, sample_seq, dns_down: false)
   end
   elapsed = (lifecycle_now - started).round(3)
   { ok: cmd[:ok] && restored && elapsed <= CHAOS_DISCONNECT_LIMIT_SECONDS,
-    command_ok: cmd[:ok], restored: restored, seconds: elapsed }
+    command_ok: cmd[:ok], restored: restored, seconds: elapsed, phases: phases }
 end
 
 def chaos_verify_proxy_site(scratch, conn_state, state_label, limit: CHAOS_PROXY_TOGGLE_LIMIT_SECONDS)
@@ -796,10 +877,12 @@ def case_chaos_01(scratch)
       total_route_changes = 0
       executed = []
       failure = nil
+      guest_slow = nil
       last_expected = nil
       stopped_for_budget = false
       overlapped_steps = 0
       link_down_dirty = false
+      lag = GuestLag.new
       restore_dhcp_if_dirty = lambda do
         next unless link_down_dirty
         protection_request(id, 'restore-dhcp-service', seconds: 28)
@@ -992,10 +1075,13 @@ def case_chaos_01(scratch)
             params: params,
             overlap_next: false,
             duration_s: (lifecycle_now - step_started).round(2),
-            invariants: verdict
-          }
+            invariants: verdict,
+            disconnect: disconnect_result,
+            guest_lag: lag.since(step_started)
+          }.compact
           next if verdict[:ok]
 
+          guest_slow = chaos_guest_slow(lag, step_started) if verdict[:invariant] == 'disconnect_restores_direct'
           failure = chaos_build_failure(
             seed: seed, max_steps: max_steps, skip_steps: skip_steps, failed_step: step_num,
             invariant_name: verdict.fetch(:invariant), reason: verdict.fetch(:reason),
@@ -1009,9 +1095,11 @@ def case_chaos_01(scratch)
         if failure.nil? && connected_state != 'disconnected'
           FileUtils.rm_f(dns_mute)
           final_dns_down = (last_expected ? chaos_direct_dns_unavailable?(last_expected) : false) || link_down_dirty
+          final_started = lifecycle_now
           final_disc = chaos_disconnect_within_limit(session, id, sample_seq, dns_down: final_dns_down)
           restore_dhcp_if_dirty.call if final_disc[:ok]
           unless final_disc[:ok]
+            guest_slow = chaos_guest_slow(lag, final_started)
             failure = chaos_build_failure(
               seed: seed, max_steps: max_steps, skip_steps: skip_steps,
               failed_step: (executed.last&.fetch(:step) || 0) + 1,
@@ -1024,6 +1112,7 @@ def case_chaos_01(scratch)
           end
         end
       ensure
+        lag.stop
         FileUtils.rm_f(drop_flag)
         FileUtils.rm_f(dns_mute)
         begin
@@ -1065,6 +1154,7 @@ def case_chaos_01(scratch)
         sequence: executed
       }
       if failure
+        failure[:guest_slow] = guest_slow if guest_slow
         File.write(File.join(lifecycle_case_dir(id), 'chaos-failure.json'), JSON.pretty_generate(failure) + "\n")
         mode_tag = overlap ? ", overlap=#{overlap_rate}" : ''
         raise VMFaults::Error.new(

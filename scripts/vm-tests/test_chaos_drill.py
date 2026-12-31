@@ -969,6 +969,74 @@ puts JSON.generate({{
         self.assertEqual(out["ip_https_calls"], 1)
         self.assertEqual(out["online_calls"], 2)
 
+    def test_guest_lag_tells_a_held_up_guest_from_a_slow_disconnect(self):
+        """DESIGN §179: a limit missed in a guest that runs everything many times
+        slower is the host's doing; one missed in a normal guest is the App's."""
+        code = f"""
+require 'json'
+def lifecycle_now; Process.clock_gettime(Process::CLOCK_MONOTONIC); end
+load {(RUNNER / 'cases_chaos.rb').as_posix()!r}
+$rows = "40.0 /System/kernel_task\n 3.0 /Applications/AlwaysConnect.app/Contents/MacOS/AlwaysConnect\n"
+def command(*) $rows end
+pace = 0.002
+lag = GuestLag.new(interval: 0.01, work: -> {{ sleep pace }})
+sleep 0.1
+quick = lifecycle_now
+sleep 0.2
+out = {{ normal: chaos_guest_slow(lag, quick) }}
+pace = 0.15
+sleep 0.2
+held = lifecycle_now
+sleep 0.7
+out[:held] = chaos_guest_slow(lag, held)
+$rows = "180.0 /Library/PrivilegedHelperTools/com.example.AlwaysConnect.Helper\n"
+out[:app_busy] = chaos_guest_slow(lag, held)
+pace = 0.002
+sleep 0.3
+after = lifecycle_now
+sleep 0.2
+out[:recovered] = chaos_guest_slow(lag, after)
+pace = 5
+sleep 0.05
+stuck = lifecycle_now
+sleep 0.3
+out[:in_flight] = lag.since(stuck)
+lag.stop
+puts JSON.generate(out)
+"""
+        got = json.loads(subprocess.run(["/usr/bin/ruby", "-e", code], check=True, capture_output=True, text=True).stdout)
+        self.assertIsNone(got["normal"])
+        self.assertTrue(got["held"]["slow"])
+        self.assertGreater(got["held"]["median_ms"], 100)
+        self.assertEqual(got["held"]["app_cpu_percent"], 3.0)
+        self.assertIsNone(got["app_busy"], "an App that keeps the processors busy is a product failure")
+        self.assertIsNone(got["recovered"])
+        self.assertGreater(got["in_flight"]["max_ms"], 250, "a command still running counts")
+
+    def test_disconnect_names_the_part_that_was_slow(self):
+        code = f"""
+require 'json'
+def lifecycle_now; Process.clock_gettime(Process::CLOCK_MONOTONIC); end
+load {(RUNNER / 'cases_chaos.rb').as_posix()!r}
+CLI = 'cli'
+$t0 = lifecycle_now
+def at(seconds) lifecycle_now - $t0 >= seconds end
+def connected_timed_capture(*args, limit:)
+  {{ ok: true, out: JSON.generate(connection: {{ state: 'disconnected' }}) }}
+end
+def own_tun_interface; at(0.4) ? nil : 'utun4'; end
+def online?; at(1.0); end
+def protection_anchor(*) {{ 'block_rules' => 0 }} end
+puts JSON.generate(chaos_disconnect_within_limit(nil, 'CHAOS-01', -> {{ 1 }}))
+"""
+        got = json.loads(subprocess.run(["/usr/bin/ruby", "-e", code], check=True, capture_output=True, text=True).stdout)
+        self.assertTrue(got["ok"])
+        phases = got["phases"]
+        self.assertEqual(list(phases), ["command", "disconnected", "tunnel_gone", "direct_works", "rules_cleared"])
+        self.assertLess(phases["disconnected"], 0.3)
+        self.assertGreaterEqual(phases["tunnel_gone"], 0.4)
+        self.assertGreaterEqual(phases["direct_works"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

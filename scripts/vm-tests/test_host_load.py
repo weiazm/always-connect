@@ -135,6 +135,31 @@ class HostLoadTests(unittest.TestCase):
             "notes": "Guest state not clean after pass: Guest DNS state changed",
         }))
 
+    def test_a_guest_that_measured_its_own_delay_is_rerun_once(self):
+        """DESIGN §179: the host looked calm (load 25, no pressure alarm) while its
+        swap was full and one guest ran everything many times slower."""
+        t0 = datetime(2026, 12, 31, 8, 57, tzinfo=timezone.utc)
+        calm = {"load1": 25.0, "vm_pressure_level": 2, "swap_used_pct": 99.0}
+        monitor = host_load.HostLoadMonitor(probe=lambda: calm, now_fn=lambda: t0)
+        monitor.sample_now()
+        slow = {"slow": True, "baseline_ms": 6.0, "median_ms": 420.0, "max_ms": 1900.0}
+        attempt = {"clone": "c1", "status": "fail", "started_at": t0.isoformat(), "ended_at": t0.isoformat(),
+                   "notes": "CHAOS-01 broke disconnect_restores_direct at step 3: Disconnect took 13.424s (limit 5.0s)",
+                   "observed": {"guest_slow": slow}}
+        classify = lambda item: monitor.classify_timeout_failure(item, item["started_at"], item["ended_at"])
+        spike = classify(attempt)
+        self.assertEqual(spike["guest_slow"], slow)
+        first = host_load.annotate_host_busy(attempt, spike)
+        self.assertIn("6.0 → 420.0 ms", first["notes"])
+        self.assertIn("Disconnect took 13.424s", first["notes"])
+        self.assertEqual(host_connectivity.decide_outcome([first])[0], "defer_host_busy")
+        # Slow again on the rerun: still a failure, never a pass.
+        self.assertEqual(host_connectivity.decide_outcome([first, first])[:2], ("final", "fail"))
+        # The same miss in a guest at normal speed stays the App's.
+        for observed in ({}, {"guest_slow": None}, {"guest_slow": {"slow": False}}):
+            self.assertIsNone(classify({**attempt, "observed": observed}))
+        self.assertIsNone(classify({**attempt, "dirty_cleanup": True}))
+
     def test_classify_timeout_failure_and_decide_outcome_defers_and_preserves_first(self):
         t0 = datetime(2026, 12, 30, 11, 45, 0, tzinfo=timezone.utc)
         now = [t0]
@@ -218,6 +243,72 @@ class HostLoadTests(unittest.TestCase):
         self.assertEqual(action2, "final")
         self.assertEqual(final_status2, "pass")
         self.assertIsNone(env_reason2)
+
+
+    def _memory_monitor(self, rows, logs=None):
+        """Samples in order: (pressure level, MiB read back since boot); 10 s apart."""
+        mono, feed = [0.0], iter(rows)
+        last = [None]
+
+        def probe():
+            last[0] = next(feed, None) or (last[0][0], last[0][1] + (last[0][1] - last[1] if len(last) > 1 else 0))
+            return {"load1": 25.0, "vm_pressure_level": last[0][0], "swapins_mb": last[0][1],
+                    "swap_used_mb": 14124.0, "swap_used_pct": 92.0}
+
+        return host_load.HostLoadMonitor(
+            probe=probe, mono_fn=lambda: mono[0], poll_interval=10.0,
+            sleep_fn=lambda seconds: mono.__setitem__(0, mono[0] + seconds), log_fn=(logs if logs is not None else []).append)
+
+    def test_a_run_waits_for_host_memory_and_does_not_begin_without_it(self):
+        # Full swap, or pressure without reading back, is an ordinary day: no wait.
+        for rows in ([(1, 0.0), (1, 500.0)], [(2, 0.0), (2, 11.0)], [(2, None), (2, None)]):
+            seen = self._memory_monitor(rows).wait_for_memory()
+            self.assertEqual((seen["waited_seconds"], seen["timed_out"]), (0.0, False), rows)
+        # Short of memory for a while: the run begins once it is over.
+        logs = []
+        eased = self._memory_monitor([(2, 0.0), (2, 300.0), (2, 1300.0), (2, 1310.0)], logs).wait_for_memory()
+        self.assertFalse(eased["timed_out"])
+        self.assertEqual(eased["waited_seconds"], 23.0)
+        self.assertEqual(eased["first"]["swapin_mb_s"], 100.0)
+        self.assertEqual(len(logs), 1)
+        # Never over: it says so within the limit.
+        stuck = self._memory_monitor([(2, 1000.0 * n) for n in range(100)]).wait_for_memory(max_wait_seconds=60)
+        self.assertTrue(stuck["timed_out"])
+        self.assertLessEqual(stuck["waited_seconds"], 75)
+
+    def test_a_case_waits_for_host_memory_like_for_load(self):
+        monitor = self._memory_monitor([(2, 0.0), (2, 1000.0), (2, 1001.0)])
+        monitor.sample_now()
+        monitor._sleep(10)
+        self.assertEqual(monitor.wait_until_calm(case_id="CHAOS-01"), 10.0)
+        self.assertTrue(monitor.snapshot()["waits"][0]["memory_tight"])
+        self.assertEqual(monitor.snapshot()["peak_swapin_mb_s"], 100.0)
+
+    def test_parse_swapins(self):
+        text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPageins: 9.\nSwapins:      128.\nSwapouts: 7.\n"
+        self.assertEqual(host_load.parse_swapins_mb(text), 2.0)
+        self.assertIsNone(host_load.parse_swapins_mb("nothing"))
+
+    def test_preflight_refuses_to_begin_while_memory_is_short(self):
+        import batch
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        host = SimpleNamespace(BASE="base", host_load_probe=lambda: {})
+        store = {"vm_interfaces": [], "running_vms": [], "gvproxy": [], "store": [{"name": "base", "running": False}]}
+        cleaned = {"test_clones": [], "candidate_images": [], "removed": [], "available_bytes": 100 << 30}
+        last = {"load1": 25.0, "vm_pressure_level": 2, "swap_used_mb": 14124.0, "swapin_mb_s": 80.0}
+        for timed_out in (False, True):
+            report = {}
+            with patch.object(batch, "host_snapshot", return_value=dict(store)), \
+                    patch.object(batch, "reclaim_stopped_clones", return_value=cleaned), \
+                    patch.object(host_load.HostLoadMonitor, "wait_for_memory",
+                                 return_value={"waited_seconds": 600.0, "timed_out": timed_out, "first": last, "last": last}):
+                if timed_out:
+                    with self.assertRaisesRegex(RuntimeError, "没有开跑.*2 级.*80.0 MB/s.*13.8 GiB"):
+                        batch.preflight(host, report)
+                else:
+                    batch.preflight(host, report)
+            self.assertEqual(report["host_memory"]["timed_out"], timed_out)
 
 
 if __name__ == "__main__":
