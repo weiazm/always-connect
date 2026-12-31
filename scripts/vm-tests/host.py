@@ -2909,6 +2909,33 @@ def provision_fault_worker(guest):
 FIXTURE_SECRETS = (CSTP_KEYCHAIN_PASSWORD, CSTP_FIXTURE_PASSWORD, "synthetic-vm-password")
 
 
+def first_failure(error):
+    """What stopped the case, when undoing its fixtures failed as well (DESIGN §180).
+
+    The error of a cleanup step replaces the one that ended the case, which stays
+    behind it as its context."""
+    def from_cleanup(item):
+        return any(Path(frame.filename).name == "contextlib.py" and frame.name in ("__exit__", "_exit_wrapper")
+                   for frame in traceback.extract_tb(item.__traceback__))
+
+    while error.__context__ is not None and from_cleanup(error):
+        error = error.__context__
+    return error
+
+
+def observe_host_case(host_case, guest, case_dir):
+    cleanup = None
+    try:
+        return host_case(guest, case_dir)
+    except Exception as error:
+        first = first_failure(error)
+        if first is error:
+            raise
+        cleanup = failure_report(error)
+    first.cleanup_failure = cleanup
+    raise first
+
+
 def failure_report(error):
     """What stopped a case: where, which command, its exit and last output.
 
@@ -2934,6 +2961,8 @@ def failure_report(error):
         report["stderr"] = shown(error.stderr, 600)
     else:
         report["message"] = shown(error, 600)
+    if getattr(error, "cleanup_failure", None):
+        report["cleanup_failure"] = error.cleanup_failure
     return report
 
 
@@ -2981,13 +3010,15 @@ def run_case(guest, output, case_id, dns_control=None):
 
         try:
             with (test_env_marker(guest) if case_id in GRAPHICAL_UPDATE_CASES else nullcontext()):
-                observed = host_case(guest, case_dir)
+                observed = observe_host_case(host_case, guest, case_dir)
         except RuntimeError as error:
             capture_quality_failure()
+            leftover = getattr(error, "cleanup_failure", None)
+            extra = {"cleanup_failure": leftover} if leftover else {}
             unsettled = (case_dir / "heartbeat").is_file() and not (case_dir / "exit-code").is_file()
             # A failed fallback test may leave a stopped App, altered settings,
             # or an armed deadline. Preserve the evidence and retire the clone.
-            stop_clone = (unsettled or case_id in service_cases.ISOLATED or
+            stop_clone = (unsettled or bool(leftover) or case_id in service_cases.ISOLATED or
                           case_id in ("FB-01", "FB-03", "FB-06", "RUN-08", "DROP-13"))
             evidence = evidence_paths("result.json", "panel-not-open.png", "panel-observation.json", "fallback-observation.json",
                                       "uninstall-observation.json", "snapshot-permissions.json",
@@ -2996,8 +3027,8 @@ def run_case(guest, output, case_id, dns_control=None):
                                       "link-restored-approved", "run-returned-approved")
             if isinstance(error, lifecycle_cases.GuestCaseFailure):
                 return {"status": error.status, "notes": str(error)[:250], "observed": error.observed,
-                        "stop_clone": stop_clone or error.stop_clone, "evidence": evidence}
-            return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence}
+                        "stop_clone": stop_clone or error.stop_clone, "evidence": evidence, **extra}
+            return {"status": "fail", "notes": str(error)[:250], "stop_clone": stop_clone, "evidence": evidence, **extra}
         except (subprocess.SubprocessError, OSError, ValueError) as error:
             if case_id not in service_cases.ISOLATED and not case_id.startswith("CSTART-") and not quality_case:
                 raise

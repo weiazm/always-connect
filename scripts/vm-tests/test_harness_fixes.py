@@ -605,5 +605,74 @@ puts JSON.generate(cases)
         self.assertEqual(clicks, [{"text": "设置", "x": 0.64, "y": 0.73}])
 
 
+class FirstFailureTest(unittest.TestCase):
+    """DESIGN §180: OWN-TUN-22 failed on the panel, and its report named the
+    settings the cleanup could not restore."""
+
+    def _case(self, failure, cleanups):
+        import host
+        from contextlib import ExitStack, contextmanager
+
+        @contextmanager
+        def fixture():
+            with ExitStack() as cleanup:
+                for step in cleanups:
+                    cleanup.callback(step)
+                yield
+
+        def case(_guest, _output):
+            with fixture():
+                if failure is not None:
+                    raise failure
+                return {"ok": True}
+
+        return host, lambda: host.observe_host_case(case, None, None)
+
+    @staticmethod
+    def _broken():
+        raise subprocess.CalledProcessError(1, ["restore-settings"], stderr="the App did not quit")
+
+    def test_the_case_failure_is_reported_with_the_cleanup_beside_it(self):
+        host, run = self._case(RuntimeError("A click on the icon did not close the panel"), [self._broken, self._broken])
+        with self.assertRaisesRegex(RuntimeError, "did not close the panel") as caught:
+            run()
+        report = host.failure_report(caught.exception)
+        self.assertEqual(report["error"], "RuntimeError")
+        self.assertEqual(report["cleanup_failure"]["error"], "CalledProcessError")
+        self.assertIn("did not quit", report["cleanup_failure"]["stderr"])
+
+    def test_a_cleanup_that_fails_alone_is_the_failure(self):
+        _, run = self._case(None, [self._broken])
+        with self.assertRaises(subprocess.CalledProcessError):
+            run()
+
+    def test_a_failure_keeps_its_own_words_over_what_led_to_it(self):
+        try:
+            try:
+                raise TimeoutError("no answer")
+            except TimeoutError:
+                raise RuntimeError("The panel did not open")
+        except RuntimeError as error:
+            failure = error
+        for cleanups in ([], [self._broken]):
+            _, run = self._case(failure, cleanups)
+            with self.assertRaisesRegex(RuntimeError, "did not open"):
+                run()
+
+    def test_run_case_fails_the_case_and_retires_the_clone(self):
+        import host
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import tempfile
+        _, run = self._case(RuntimeError("A click on the icon did not close the panel"), [self._broken])
+        with tempfile.TemporaryDirectory() as work, patch.object(host, "WORK", Path(work)), \
+                patch.object(host.connected_cases, "case_own_tun_22", lambda _guest, _output: run()):
+            got = host.run_case(SimpleNamespace(), Path(work), "OWN-TUN-22")
+        self.assertEqual(got["status"], "fail")
+        self.assertIn("did not close the panel", got["notes"])
+        self.assertTrue(got["stop_clone"])
+        self.assertEqual(got["cleanup_failure"]["error"], "CalledProcessError")
+
+
 if __name__ == "__main__":
     unittest.main()
