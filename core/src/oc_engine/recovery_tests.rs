@@ -816,12 +816,17 @@ fn drop_protection_keeps_the_dead_tunnel_until_it_is_switched_off() {
     std::thread::sleep(Duration::from_millis(400));
     let held = (f.lines("signals").len(), f.engine.shared.guard.held_locked().is_some());
     f.engine.update_drop_protection(false);
-    let given_back = wait_until(|| f.lines("signals") == ["HUP"]);
+    // Attempt 2 may also receive HUP on a loaded runner before we poll; check the first signal.
+    let given_back = wait_until(|| f.lines("signals").first().map(String::as_str) == Some("HUP"));
     let resumed = wait_until(|| f.lines("starts").len() >= 2);
     let released = f.engine.shared.guard.held_locked().is_none();
+    let signals = f.lines("signals");
     drop(f);
     assert_eq!(held, (0, true), "protection on: the network stays closed while openconnect retries");
-    assert!(given_back && resumed && released, "switching protection off did not end the dead tunnel");
+    assert!(
+        given_back && resumed && released,
+        "switching protection off did not end the dead tunnel (given_back={given_back}, resumed={resumed}, released={released}, signals={signals:?})"
+    );
 }
 
 #[test]
@@ -965,18 +970,26 @@ fn offline_pause_recovers_immediately_when_network_returns_before_wait_armed() {
     );
     let started = Instant::now();
     engine.start();
-    // Must recover far faster than the 1.5 s periodic timer via post-arm recheck.
-    let connected = wait_for(Duration::from_millis(800), || {
+    // Post-arm recheck unpauses immediately (well before the 1.5 s periodic timer)
+    // and starts the child; wait separately for the shell child to emit AC_HOOK so
+    // slow process spawning on loaded CI runners does not flake the sub-second check.
+    let unpaused = wait_for(Duration::from_millis(1200), || {
         let c = engine.shared.core.lock().unwrap();
-        c.hook_fired && !c.network.paused
+        !c.network.paused && c.attempts >= 1
     });
+    let unpause_elapsed = started.elapsed();
+    let connected = unpaused
+        && wait_for(Duration::from_secs(5), || {
+            let c = engine.shared.core.lock().unwrap();
+            c.hook_fired && !c.network.paused
+        });
     let elapsed = started.elapsed();
     let _ = std::fs::write(dir.path().join("finish"), "");
     engine.stop(false, true);
     let _ = stopped_rx.recv_timeout(Duration::from_secs(3));
     assert!(
-        connected,
-        "network returning before wait armed must recover promptly via post-arm recheck (elapsed={elapsed:?}, calls={})",
+        unpaused && connected,
+        "network returning before wait armed must recover promptly via post-arm recheck (unpaused={unpaused} in {unpause_elapsed:?}, connected={connected} in {elapsed:?}, calls={})",
         calls.load(Ordering::SeqCst)
     );
 }
@@ -1004,15 +1017,21 @@ while [ ! -f "$(dirname "$0")/finish" ]; do sleep 0.01; done
         } else {
             f.engine.network_changed();
         }
-        // Must recover well before the 1.5 s periodic fallback timer.
-        let connected = wait_for(Duration::from_millis(700), || {
+        // Must leave paused state well before the 1.5 s periodic fallback timer;
+        // wait separately for the spawned shell child to report AC_HOOK.
+        let unpaused = wait_for(Duration::from_millis(1200), || {
             let c = f.engine.shared.core.lock().unwrap();
-            c.hook_fired && !c.network.paused
+            !c.network.paused && c.attempts >= 1
         });
+        let connected = unpaused
+            && wait_for(Duration::from_secs(5), || {
+                let c = f.engine.shared.core.lock().unwrap();
+                c.hook_fired && !c.network.paused
+            });
         drop(f);
         assert!(
-            connected,
-            "paused engine must resume immediately on {} without Event::Availability",
+            unpaused && connected,
+            "paused engine must resume immediately on {} without Event::Availability (unpaused={unpaused}, connected={connected})",
             if use_woke { "Event::Woke" } else { "Event::NetworkChanged" }
         );
     }

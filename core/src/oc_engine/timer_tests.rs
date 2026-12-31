@@ -199,6 +199,13 @@ fn reconnect_still_fires_via_engine_loop_when_timer_thread_spawn_fails() {
     // proving the fallback path delivers Event::Respawn and spawns attempt 2.
     let wait_respawn = Instant::now() + Duration::from_secs(3);
     while Instant::now() < wait_respawn {
+        let already_two = std::fs::read_to_string(&runs_file)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+            >= 2;
+        if already_two {
+            break;
+        }
         let ready = {
             let mut c = engine.shared.core.lock().unwrap();
             if c.respawn_waiting && c.child.is_none() {

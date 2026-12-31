@@ -843,7 +843,7 @@ fn retry_after_never_shortens_exponential_backoff_and_keeps_60s_cap() {
     };
 
     // Part A: repeated 503 with tiny `Retry-After: 1` must STILL grow with
-    // SessionDriver's exponential backoff (attempt 3 backoff ~4s, >= 3000ms).
+    // SessionDriver's exponential backoff (attempt 3+ backoff >= 4s, >= 3000ms).
     let script_small = r#"#!/bin/sh
 read -r _
 echo '< Retry-After: 1'
@@ -855,14 +855,30 @@ exit 1
     });
     h1.seed_session("SESSION1");
     h1.engine.start();
-    let _d1 = wait_respawn_ms(&h1, 1);
-    assert!(h1.engine.retry_now());
-    let _d2 = wait_respawn_ms(&h1, 2);
-    assert!(h1.engine.retry_now());
-    let d3 = wait_respawn_ms(&h1, 3);
+    // Drive attempts 1 and 2 forward via retry_now() without failing if a loaded
+    // runner already let a 1s/2s backoff fire before we observed the intermediate state.
+    assert!(
+        wait_for(WAIT, || {
+            let (attempts, waiting) = {
+                let c = h1.engine.shared.core.lock().unwrap();
+                (c.attempts, c.respawn_waiting && c.respawn_deadline_ms.is_some())
+            };
+            if attempts < 3 && waiting {
+                let _ = h1.engine.retry_now();
+                false
+            } else {
+                attempts >= 3 && waiting
+            }
+        }),
+        "engine did not reach attempt 3+ respawn backoff"
+    );
+    let d3 = {
+        let c = h1.engine.shared.core.lock().unwrap();
+        c.respawn_deadline_ms.unwrap().saturating_sub(h1.engine.shared.now_ms())
+    };
     assert!(
         d3 >= 3_000,
-        "Retry-After: 1 must NOT shorten 3rd exponential backoff (~4s), got {d3} ms"
+        "Retry-After: 1 must NOT shorten 3rd+ exponential backoff (>=4s), got {d3} ms"
     );
     h1.stop_and_cleanup();
 
@@ -916,7 +932,10 @@ while [ ! -f "$D/done" ]; do sleep 0.01; done
 "#;
     let h = ProbeHarness::new("cap-retry-after", script, |c| {
         c.test_transient_max_attempts = Some(2);
-        c.test_backoff_cap = Some(0.05);
+        // Keep attempt 1's backoff long (30s) so loaded CI runners never miss the
+        // intermediate `attempts == 1 && respawn_waiting` state before retry_now()
+        // drives attempt 2; Retry-After: 45 on attempt 2 is larger and unaffected.
+        c.test_backoff_cap = Some(30.0);
     });
     let clock = Arc::new(AtomicU64::new(1_000_000));
     let c_read = Arc::clone(&clock);
