@@ -26,7 +26,7 @@ SCENARIOS=("$@")
     own-protection-off own-protection-toggle own-reconnect-cause own-login-challenge egress-drop-dependency egress-on-while-connected direct-login-split-and-egress egress-after-late-protection proxy-only-egress-lifecycle
     proxy-only-warning-lifecycle own-disconnect-proxy-handover
     grace-expiry grace-cancelled quit-no-relaunch restart-same-boot restart-other-boot legacy-pf-state
-    own-lan-direct own-replace own-replace-mid-load update-after-disconnect sigterm-releases-network sigterm-update-keeps-hold orphan-sweep journal-at-start direct-routes-journal
+    own-lan-direct own-replace own-replace-mid-load update-after-disconnect sigterm-releases-network sigterm-update-keeps-hold sigterm-update-leftover-active sigterm-update-leftover-handover sigterm-update-leftover-disconnect orphan-sweep journal-at-start direct-routes-journal
     takeover-adopted takeover-replace old-cisco-hold-takeover protection-off-adopted held-allow-update
     status-reads-never-wait-for-slow-pfctl drop-protection-off-flushes-before-egress-restart
     drop-protection-off-mid-load proxy-only-mid-load resolve-gateway-mid-load update-allow-networks-mid-load owner-gone-mid-load

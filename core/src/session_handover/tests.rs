@@ -1262,6 +1262,7 @@ fn shutdown_during_disconnecting_cancels_stopping_tx_and_ignores_late_callbacks(
     assert!(sm.is_idle());
     assert!(shut.contains(&Action::ShutdownFinish {
         release_network: true,
+        keep_session: false,
         active: None,
         stopping: Some(e1),
     }));
@@ -1269,6 +1270,32 @@ fn shutdown_during_disconnecting_cancels_stopping_tx_and_ignores_late_callbacks(
     assert!(sm.handle(Event::WaitTimeout { tx }).is_empty());
     assert!(sm.handle(Event::EngineStopped { tx, engine: e1, engine_was_abandoned: false }).is_empty());
     assert!(sm.handle(Event::ForceKillDone { tx, engine: e1 }).is_empty());
+}
+
+/// R4-B4 (DESIGN §156.4): a service update keeps the session of whatever is
+/// still running, unless that session was already given up.
+#[test]
+fn update_shutdown_keeps_the_session_unless_it_was_given_up() {
+    fn keeps(release_network: bool, events: Vec<Event>) -> bool {
+        let mut sm = SessionHandover::new(true, false);
+        sm.handle(Event::Connect { req: ConnectReqId(1), params: params("vpn-a") });
+        for event in events { sm.handle(event); }
+        let actions = sm.handle(Event::Shutdown { release_network });
+        actions.iter().find_map(|a| match a {
+            Action::ShutdownFinish { keep_session, .. } => Some(*keep_session),
+            _ => None,
+        }).expect("shutdown finishes")
+    }
+    let connect = |server: &str| Event::Connect { req: ConnectReqId(2), params: params(server) };
+    let user_stop = || Event::Disconnect { reason: DisconnectReason::User };
+    assert!(keeps(false, vec![]), "connected");
+    assert!(keeps(false, vec![Event::SetEgressActive { active: true }]), "same-login handover");
+    assert!(keeps(false, vec![Event::StartLoginHolder]), "login prepared again");
+    assert!(!keeps(false, vec![user_stop()]), "user disconnect still logs off");
+    assert!(!keeps(false, vec![Event::SetEgressActive { active: true }, user_stop()]), "disconnect during a handover");
+    assert!(!keeps(false, vec![user_stop(), connect("vpn-a")]), "reconnect after a disconnect starts afresh");
+    assert!(!keeps(false, vec![connect("vpn-b")]), "another server");
+    assert!(!keeps(true, vec![]), "a real stop logs off");
 }
 
 #[test]

@@ -225,8 +225,11 @@ pub enum Action {
     RestoreWithoutEngineIfHeld,
     /// Daemon SIGTERM shutdown handover: Swift winds down `active`/`stopping`
     /// according to `release_network` while the state machine is now cleared.
+    /// `keep_session`: whatever openconnect is left ends with SIGHUP (the
+    /// replacement service reuses the session); false = it logs off (§156.4).
     ShutdownFinish {
         release_network: bool,
+        keep_session: bool,
         active: Option<EngineId>,
         stopping: Option<EngineId>,
     },
@@ -629,8 +632,19 @@ impl SessionHandover {
         if release_network {
             self.user_released = true;
         }
+        // A disconnect, or a switch to another login, has already given the
+        // old session up; `handover_login` is None once the user disconnected.
+        let keep_session = !release_network
+            && stopping.as_ref().is_none_or(|s| match &s.intent {
+                StopIntent::Disconnect { .. } => false,
+                StopIntent::IdleKeepingGuard => s.handover_login.is_some(),
+                StopIntent::Connect { params, .. } => {
+                    s.handover_login.as_ref() == Some(&params.login_key())
+                }
+            });
         actions.push(Action::ShutdownFinish {
             release_network,
+            keep_session,
             active,
             stopping: stopping.map(|s| s.engine),
         });

@@ -32,14 +32,15 @@ enum ProcessSweep {
         return Array(pids.prefix(Int(filled))).filter { $0 > 0 }
     }
 
-    /// SIGTERM to every pid, up to `grace` seconds for them to go, then
+    /// `signal` (SIGTERM by default) to every pid, up to `grace` seconds for them to go, then
     /// SIGKILL to whatever is left. Returns the pids that needed
     /// SIGKILL (for the log). Blocks the calling thread.
     @discardableResult
-    static func terminate(_ pids: [pid_t], grace: TimeInterval = 2, signal: Int32 = SIGTERM) -> [pid_t] {
+    static func terminate(_ pids: [pid_t], grace: TimeInterval = 2,
+                          signal: (pid_t) -> Int32 = { _ in SIGTERM }) -> [pid_t] {
         let targets = pids.filter { $0 > 1 && $0 != getpid() }
         guard !targets.isEmpty else { return [] }
-        targets.forEach { kill($0, signal) }
+        targets.forEach { kill($0, signal($0)) }
         let deadline = Date().addingTimeInterval(grace)
         var alive = targets
         while !alive.isEmpty, Date() < deadline {

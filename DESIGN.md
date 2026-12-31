@@ -8463,6 +8463,17 @@ App 自己的探测、登录、证书转接和出口检测都不走系统设置�
   - 另含 15 条定向单测覆盖 R3-1a/b、R3-2/2b、R2-8a/b、R2-9a/c、R2-6a、SH-1～SH-4、`Shutdown` 与 `ConnectParams` 脱敏 `Debug`。
 - **模拟整环与四端一致验证**：`scripts/display-consistency-test.sh`（21 行状态含 `01e-disconnecting`，0 失败）与 `scripts/session-test.sh` 全量整环（含新增 `disconnect-pushes-disconnecting-immediately`、`double-disconnect-during-kill-restores-and-notifies`、`replace-timeout-kill-then-disconnect-completes`、`r2-6a-approval-toggle`、`sigterm-during-disconnecting-releases-cleanly`、`sh1-handover-disconnect`、`sh3-start-fail-proxy`、`disconnect-reconnect-stuck-engine-restores-routes-keeping-guard`、`replace-stuck-engine-kills-child-before-new-start`）。
 
+### 156.4 后台服务更新时，剩下的 `openconnect` 按会话还要不要来结束（R4-B4，2026-12-31）
+
+- **现象**：后台服务更新自己时，先等正在停的连接收尾，最后再清一遍自己的子进程。这最后一遍对谁都发 `SIGTERM`，而 `openconnect` 收到 `SIGTERM` 会登出。要是那时还有一个该保留会话的 `openconnect` 没退出，网关上的会话就作废了，更新完要多做一次手机确认。0.7.33 也有。
+- **什么时候会剩下**：旧引擎卡住、10 秒内没停完；或者正在用的连接被 `SIGHUP` 结束后，引擎在服务退出前又用旧会话起了一个。
+- **做法**：
+  - 由 Rust 状态机判断（`ShutdownFinish.keep_session`），Swift 只照做。正连着、同一账号的交接、重新准备同一次登录，都保留会话；用户已经点了断开、换了服务器或账号，以及不是更新而是真的停止服务，都登出。
+  - 保留会话时，最后一遍只对带着我们连接脚本的 `openconnect` 发 `SIGHUP`，其他子进程仍是 `SIGTERM`；2 秒不退的照旧 `SIGKILL`。
+  - 更新时补发给正在停的引擎的停止请求也用同一个判断，不再一律当成保留会话。
+- **没有变的**：更新期间断线保护照样保持拦截；等待上限 10 秒不变，没有新增等待。
+- **验证级别**：Rust 单测 `update_shutdown_keeps_the_session_unless_it_was_given_up`；Swift 整环 `SVC-24`（`scripts/session-test.sh` 的三个 `sigterm-update-leftover-*` 场景，真的走 `HelperDaemon.shutdown`，用替身 `openconnect` 记录收到的信号）。去掉修复后，正连着和交接两个场景都收到 `SIGTERM` 而失败。来宾里的完整更新流程没有重跑。
+
 ## 一百五十八、引擎单定时线程调度与休眠线程收口（SOAK-01 线程泄漏与起线程失败防丢重连，2026-12-30）
 
 ### 158.1 现象、根因核实与原有时间语义

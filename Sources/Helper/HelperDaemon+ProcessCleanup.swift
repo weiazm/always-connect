@@ -6,7 +6,9 @@ extension HelperDaemon {
     /// or route call), and any openconnect an earlier run left behind —
     /// found by our installed vpnc-script on its command line
     /// (`--script`) (§23.7, §23.11, F6).
-    static func endOwnProcesses(includeChildren: Bool = true) {
+    /// `keepSession`: our openconnect gets SIGHUP, which does not log the
+    /// session off; the service taking over reuses it (§156.4).
+    static func endOwnProcesses(includeChildren: Bool = true, keepSession: Bool = false) {
         var targets = includeChildren ? ProcessSweep.descendants() : []
         for (program, marker) in leftoverMarkers {
             for pid in ProcessSweep.pids(commandContaining: marker) where !targets.contains(pid) {
@@ -20,10 +22,14 @@ extension HelperDaemon {
         // without logging the session off, so the App's reconnect can
         // reuse the cookie (§30.3; SIGTERM cost a phone approval).
         let names = Dictionary(uniqueKeysWithValues: targets.map { ($0, ProcessSweep.name(of: $0)) })
-        let killed = ProcessSweep.terminate(targets, grace: 2, signal: includeChildren ? SIGTERM : SIGHUP)
+        let ownScripts = leftoverMarkers.filter { $0.0 == "openconnect" }.map(\.1)
+        let detached = !includeChildren ? Set(targets) : !keepSession ? [] : Set(targets.filter { pid in
+            ProcessSweep.commandLine(of: pid).map { line in ownScripts.contains(where: line.contains) } ?? false
+        })
+        let killed = ProcessSweep.terminate(targets, grace: 2) { detached.contains($0) ? SIGHUP : SIGTERM }
         let forced = Set(killed)
         for pid in targets {
-            let initial = includeChildren ? "SIGTERM" : "SIGHUP"
+            let initial = detached.contains(pid) ? "SIGHUP" : "SIGTERM"
             let signal = forced.contains(pid) ? "SIGKILL" : initial
             HelperSession.log("[service] retired name=\(names[pid] ?? "unknown") signal=\(signal)")
             if forced.contains(pid) {

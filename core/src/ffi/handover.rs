@@ -147,6 +147,8 @@ enum WireAction {
     ShutdownFinish {
         #[serde(rename = "releaseNetwork")]
         release_network: bool,
+        #[serde(rename = "keepSession")]
+        keep_session: bool,
         active: Option<u64>,
         stopping: Option<u64>,
     },
@@ -244,9 +246,10 @@ fn to_wire_action(action: Action) -> WireAction {
         }
         Action::RerouteDropProtectionChanged => WireAction::RerouteDropProtectionChanged,
         Action::RestoreWithoutEngineIfHeld => WireAction::RestoreWithoutEngineIfHeld,
-        Action::ShutdownFinish { release_network, active, stopping } => {
+        Action::ShutdownFinish { release_network, keep_session, active, stopping } => {
             WireAction::ShutdownFinish {
                 release_network,
+                keep_session,
                 active: active.map(|e| e.0),
                 stopping: stopping.map(|e| e.0),
             }
