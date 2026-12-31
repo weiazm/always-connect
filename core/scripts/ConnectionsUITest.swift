@@ -1097,19 +1097,17 @@ struct ConnectionsUITest {
         }
         let button = NSStatusBarButton(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
         var now: TimeInterval = 100
-        var pressed: TimeInterval = 0
         let controller = NoWindow(manager: client)
         controller.uptime = { now }
-        controller.lastPress = { pressed }
-        /// A press seen by the outside monitor, stamped a little earlier than the system's own record.
-        func pressOutside() {
-            pressed = now
-            controller.closeFromOutside(press: now - 0.004)
-            check(!controller.isShown, "a click outside closes the panel")
+        /// The outside monitor hears a press; on the icon, the icon's own event has the same stamp.
+        func press(onIcon: Bool = false) {
+            controller.closeFromOutside(press: now)
+            if onIcon { controller.iconPress = now + 0.004 }
+            check(!controller.isShown, "a press outside closes the panel")
         }
-        /// The icon's action, on release.
+        /// A click on the icon with the panel closed: pressed, held, released.
         func clickIcon(held: TimeInterval = 0.08) {
-            pressed = now
+            controller.iconPress = now
             now += held
             controller.toggle(relativeTo: button)
         }
@@ -1117,14 +1115,14 @@ struct ConnectionsUITest {
         check(controller.isShown, "the first click opens the panel")
         for gap in [0.1, 0.15, 0.272] {
             now += 5
-            pressOutside()
+            press()
             now += gap
             clickIcon(held: 0.01)
             check(controller.isShown, "a click on the icon \(gap) s after one outside opens the panel")
         }
-        for held in [0.01, 0.08, 0.6] {
+        for held in [0.01, 0.08, 0.6, 3] {
             now += 5
-            pressOutside()  // the same press on the icon: the monitor hears it first
+            press(onIcon: true)
             now += held
             controller.toggle(relativeTo: button)
             check(!controller.isShown, "the click on the icon that closed the panel (held \(held) s) does not open it again")
@@ -1134,28 +1132,33 @@ struct ConnectionsUITest {
         }
         // A right click on the icon, then a left one.
         now += 5
-        controller.closeFromOutside(press: -.infinity)
+        controller.closeFromOutside(press: now)
         now += 0.1
         clickIcon(held: 0.01)
         check(controller.isShown, "a left click right after a right click opens the panel")
         // A system dialog takes the focus with no click; the pointer still rests on the icon.
         now += 0.1
-        controller.closeFromOutside(press: controller.lastPress())
+        controller.closeFromOutside(press: now)
         now += 0.1
         clickIcon(held: 0.01)
         check(controller.isShown, "the first click after a dialog took the focus opens the panel")
         // No mouse at all (VoiceOver, keyboard) some time after a click outside.
         now += 5
-        pressOutside()
+        press()
         now += 2
         controller.toggle(relativeTo: button)
         check(controller.isShown, "opening it without the mouse works after a click outside")
+        // The panel closed late (the App was busy): the press outside counts from when it happened.
+        now += 5
+        let outside = now
+        controller.iconPress = now + 0.15
+        now += 0.4
+        controller.closeFromOutside(press: outside)
+        controller.toggle(relativeTo: button)
+        check(controller.isShown, "a click on the icon queued behind one outside opens the panel")
         controller.toggle(relativeTo: button)
         check(!controller.isShown, "the icon closes an open panel")
 
-        // The real clock behind the seam: same base as an event's timestamp.
-        let real = PanelController(manager: client)
-        check(real.lastPress() <= real.uptime() + 0.01, "the last press is never in the future")
         print("PASS the panel opens on the first click after one outside, and one click never closes and reopens it (§164)")
     }
 
