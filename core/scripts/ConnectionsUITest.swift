@@ -234,6 +234,7 @@ struct ConnectionsUITest {
         checkPanelWords(HelperClient.shared)
         checkPanelReopen(HelperClient.shared)
         checkSettingsFocus()
+        checkPanelRows(HelperClient.shared)
         checkPanelLayout()
         NetworkCardTest.run()
         UpdatePreviewRender.runChecks()
@@ -1162,6 +1163,69 @@ struct ConnectionsUITest {
         print("PASS the panel opens on the first click after one outside, and one click never closes and reopens it (§164)")
     }
 
+    /// EGR-16: a second line in the state above pushed the rows 14 pt down
+    /// between aiming and clicking, and the click fell between two rows (§174).
+    @MainActor private static func checkPanelRows(_ client: HelperClient) {
+        var rects: [String: CGRect] = [:], actions: [String: () -> Void] = [:], opened: [String?] = []
+        let short = #"{"state":0,"detail":"","helperAvailable":true}"#
+        let long = #"{"state":0,"detail":"Cisco 网关证书校验失败","helperAvailable":true,"gatewayTrustFailed":true}"#
+        client.applyRemoteSnapshot(short)
+        let host = PanelHostingView(rootView: PanelView(
+            manager: client, profile: Profile(), onStart: {}, onStop: {}, onOpenSettings: { opened.append($0) },
+            preview: PanelPreview(speed: .init(ready: true, total: [1, 1], vpn: [1, 1], direct: [0, 0], proxy: [0, 0]), quality: nil,
+                                  onLayout: { id, rect in rects[id] = rect }, onActions: { actions = $0 })))
+        host.sizingOptions = .intrinsicContentSize
+        let size = NSSize(width: 340, height: 640)
+        let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: size),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.close(); client.applyRemoteSnapshot(short) }
+        func settle() {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
+            host.layoutSubtreeIfNeeded()
+        }
+        func row() -> CGRect { settle(); return rects["row.出口保护"] ?? .zero }
+        func click(_ y: CGFloat) {
+            let at = NSPoint(x: 90, y: size.height - y)
+            func event(_ type: NSEvent.EventType) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            }
+            NSApp.postEvent(event(.leftMouseUp), atStart: false)
+            window.sendEvent(event(.leftMouseDown))
+            while let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.05), inMode: .default, dequeue: true) {
+                NSApp.sendEvent(event)
+            }
+        }
+        let before = row()
+        check(before.height >= 35, "the exit protection row is laid out (\(before))")
+        for y in [before.minY + 2, before.midY, before.maxY - 2] {
+            opened = []
+            click(y)
+            check(opened == ["egress"], "a click \(Int(y - before.minY)) pt into the row opens its page (\(opened))")
+        }
+        client.applyRemoteSnapshot(long)
+        let pushed = row()
+        client.applyRemoteSnapshot(short)
+        check(pushed.minY > before.minY + 10 && row() == before, "without the pointer the state above takes the lines it needs (\(pushed.minY) from \(before.minY))")
+        actions["鼠标移到行上"]?()
+        settle()
+        client.applyRemoteSnapshot(long)
+        check(row() == before, "under the pointer the rows stay where they are when the state above gets longer (\(row().minY) from \(before.minY))")
+        actions["鼠标离开行"]?()
+        check(row() == pushed, "the whole state shows once the pointer leaves")
+        actions["鼠标移到行上"]?()
+        settle()
+        client.applyRemoteSnapshot(short)
+        check(abs(row().minY - pushed.minY) < 1, "and when it gets shorter (\(row().minY) from \(pushed.minY))")
+        actions["鼠标离开行"]?()
+        print("PASS a click anywhere in a panel row counts, and rows stay under the pointer (§174)")
+    }
+
     /// Brought forward again, Settings keeps an open sheet in focus (§165).
     @MainActor private static func checkSettingsFocus() {
         final class Spy: NSWindow {
@@ -1197,8 +1261,11 @@ struct ConnectionsUITest {
         try! open.run()
         defer { link.process = nil; open.terminate() }
         link.process = open
-        var activated = 0
+        var activated = 0, panelsClosed = 0
+        link.beforeShow = { panelsClosed += 1 }
+        defer { link.beforeShow = {} }
         link.reopen { activated += 1 }
+        check(panelsClosed == 1, "opening the App again closes the panel, which floats above Settings (§174)")
         check(activated == 0, "with Settings open, opening the App again leaves the focus to the settings process")
         print("PASS opening the App again keeps the focus on the sheet in Settings (§165)")
     }

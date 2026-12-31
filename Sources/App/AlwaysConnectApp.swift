@@ -151,6 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.systemPoweringOff = true
         }
         SettingsLink.shared.startAppSide()
+        SettingsLink.shared.beforeShow = { [weak self] in self?.panelController?.closePanel() }
         ApprovalPrompt.shared.anchor = { [weak self] in self?.statusItem?.button }
         ApprovalPrompt.shared.openPanel = { [weak self] in self?.togglePanel(nil) }
         ApprovalPrompt.shared.isPanelOpen = { [weak self] in self?.panelController?.isShown ?? false }

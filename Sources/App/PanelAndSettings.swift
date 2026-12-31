@@ -59,6 +59,7 @@ struct PanelView: View {
     @StateObject private var quality = NetworkQuality()
     @ObservedObject private var proxyHealth = ProxyHealth.shared
     @State private var settings = ProfileStore.loadAppSettings()
+    @State private var pointerOnRows = false
     /// The 出口保护 switch asked for a reconnect: the change waits here.
     @State private var egressSwitch: (change: EgressRuleChange, on: Bool)?
 
@@ -120,6 +121,7 @@ struct PanelView: View {
                 speed.showPreview(preview.speed)
                 if let sample = preview.quality { quality.showPreview(sample) }
                 preview.onActions?(["恢复网络": tapReset, "退出": tapQuit,
+                                    "鼠标移到行上": { pointerOnRows = true }, "鼠标离开行": { pointerOnRows = false },
                                     "断开": { beginConfirm { showConfirmDisconnect = true } },
                                     "出口确认": { beginConfirm { egressStopConfirmation = 1 } },
                                     "取消退出": { showConfirmQuit = false },
@@ -589,12 +591,13 @@ struct PanelView: View {
         let ciscoOn = manager.switchIsOn
         return VStack(alignment: .leading, spacing: 5) {
             VStack(spacing: 0) {
-                egressRow
+                egressRow.background(track("row.出口保护"))
                 Divider().padding(.leading, 41)
                 directRow(resting: !ciscoOn)
                 Divider().padding(.leading, 41)
                 dropRow(resting: !ciscoOn)
             }
+            .onHover { pointerOnRows = $0 }
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.045)))
             if !ciscoOn {
                 Text("分流直连和断线保护跟着 Cisco，连上后生效")
@@ -762,11 +765,7 @@ struct PanelView: View {
         let neutral = tint == .secondary
         return HStack(alignment: .firstTextBaseline, spacing: 5) {
             Circle().fill(neutral ? Color.secondary.opacity(0.6) : tint).frame(width: 6, height: 6)
-            Text(caption)
-                .font(.system(size: 11.5))
-                .foregroundStyle(neutral ? Color.secondary : tint)
-                .lineLimit(lines)
-                .fixedSize(horizontal: false, vertical: true)
+            StateText(caption: caption, color: neutral ? Color.secondary : tint, most: lines, held: pointerOnRows)
         }
     }
 
@@ -1046,6 +1045,31 @@ struct PanelView: View {
 }
 
 /// What the README picture shows (offscreen render, sample data only).
+/// A state line above the rows. While the pointer rests on them it keeps the
+/// lines it has, longer or shorter: a second line pushed every row 14 pt down
+/// under the click (§174).
+private struct StateText: View {
+    var caption: String
+    var color: Color
+    var most: Int
+    var held: Bool
+    @State private var height: CGFloat = 14
+
+    var body: some View {
+        Text(caption)
+            .font(.system(size: 11.5))
+            .foregroundStyle(color)
+            .lineLimit(held ? max(1, Int((height / 14).rounded())) : most)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(GeometryReader { box in
+                Color.clear.onChange(of: box.size.height, initial: true) { _, now in
+                    if !held { height = now }
+                }
+            })
+            .frame(height: held ? height : nil, alignment: .top)
+    }
+}
+
 struct PanelPreview {
     var speed: PanelSpeed.Totals
     var quality: NetVerdict?
@@ -1077,7 +1101,7 @@ struct PanelOptionRow: View {
 
     var body: some View {
         let lit = isOn && !resting
-        HStack(spacing: 9) {
+        HStack(spacing: 0) {
             Button(action: open) {
                 HStack(spacing: 9) {
                     ZStack {
@@ -1102,6 +1126,12 @@ struct PanelOptionRow: View {
                         }
                     }
                 }
+                // The whole row counts, up to its edges: a click above or below
+                // the words did nothing (§174).
+                .padding(.leading, 10)
+                .padding(.trailing, resting ? 10 : 9)
+                .padding(.vertical, 7)
+                .frame(minHeight: 35)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1111,11 +1141,9 @@ struct PanelOptionRow: View {
                 AlwaysSwitchTrack(isOn: Binding(get: { isOn }, set: toggle), width: 32, height: 19)
                     .disabled(!enabled)
                     .accessibilityLabel(title)
+                    .padding(.trailing, 10)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .frame(minHeight: 35)
         .help(help)
     }
 }

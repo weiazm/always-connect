@@ -26,6 +26,9 @@ final class SettingsLink {
     private var transport: SettingsTransport?
     /// Set outside this file only by the tests.
     var process: Process?
+    /// Closes the panel: it floats above every window and stayed over Settings
+    /// when `open -a` or a notification brought them forward (§174).
+    var beforeShow: () -> Void = {}
     private var healthSubscription: AnyCancellable?
     private var cancellables = Set<AnyCancellable>()
     private var pendingReplies: [String: (String?) -> Void] = [:]
@@ -45,11 +48,8 @@ final class SettingsLink {
     /// Opens Settings on `tab`: starts the settings process, or brings the
     /// running one forward.
     func show(tab: String?, egressRule: UInt32? = nil) {
+        beforeShow()
         if let process, process.isRunning {
-            // It activates itself; the App in front lets it.
-            if let settings = NSRunningApplication(processIdentifier: process.processIdentifier) {
-                NSApp.yieldActivation(to: settings)
-            }
             transport?.send(["type": "show", "tab": tab ?? "", "egressRule": egressRule.map(String.init) ?? ""])
             return
         }
