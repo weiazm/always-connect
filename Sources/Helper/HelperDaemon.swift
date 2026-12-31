@@ -33,9 +33,9 @@ final class HelperDaemon: NSObject, NSXPCListenerDelegate {
     }
 
     func shutdown(releaseNetwork: Bool = false) {
-        session.shutdown(releaseNetwork: releaseNetwork)
+        let keepSession = session.shutdown(releaseNetwork: releaseNetwork)
         ac_managed_proxy_stop_all()
-        Self.endOwnProcesses()
+        Self.endOwnProcesses(keepSession: keepSession)
     }
 
     func start() {
@@ -212,7 +212,7 @@ final class HelperSession: NSObject, AlwaysConnectHelperProtocol {
     var lastHandoverPassword: String?
     var pendingStateReport: PendingStateReport?
     var pendingTerminalReport: PendingTerminalReport?
-    var lastShutdownFinish: (releaseNetwork: Bool, active: UInt64?, stopping: UInt64?)?
+    var lastShutdownFinish: (keepSession: Bool, active: UInt64?, stopping: UInt64?)?
     var stopTimeout: TimeInterval = 5
     var engine: CLIOrchestrator? { handoverState.activeEngine.flatMap { enginesById[$0] } }
     var activeServer: String? { handoverState.activeServer }

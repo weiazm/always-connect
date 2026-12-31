@@ -59,9 +59,11 @@ extension HelperSession {
 
     /// Shutdown on launchd SIGTERM: atomically drains active/stopping engines
     /// through the Rust handover state machine so late timeout/stop callbacks
-    /// cannot race with daemon exit (DESIGN §140.1, §156).
-    func shutdown(releaseNetwork: Bool = false) {
-        let (current, stopping, allEngines): (CLIOrchestrator?, CLIOrchestrator?, [CLIOrchestrator]) = queue.sync {
+    /// cannot race with daemon exit (DESIGN §140.1, §156). Returns whether the
+    /// session stays valid, so the final sweep must not log it off (§156.4).
+    @discardableResult
+    func shutdown(releaseNetwork: Bool = false) -> Bool {
+        let (current, stopping, allEngines, keepSession): (CLIOrchestrator?, CLIOrchestrator?, [CLIOrchestrator], Bool) = queue.sync {
             if releaseNetwork {
                 proxyOnlyOrphan?.cancel()
                 proxyOnlyOrphan = nil
@@ -76,6 +78,7 @@ extension HelperSession {
             stepHandover(["type": "shutdown", "releaseNetwork": releaseNetwork])
             let activeObj = lastShutdownFinish?.active.flatMap { enginesById[$0] }
             let stoppingObj = lastShutdownFinish?.stopping.flatMap { enginesById[$0] }
+            let keepSession = lastShutdownFinish?.keepSession ?? false
             lastShutdownFinish = nil
             enginesById.removeAll()
             enginePasswords.removeAll()
@@ -85,7 +88,7 @@ extension HelperSession {
             if let activeObj { list.append(activeObj) }
             if let stoppingObj, stoppingObj !== activeObj { list.append(stoppingObj) }
             publishReadSnapshot()
-            return (activeObj, stoppingObj, list)
+            return (activeObj, stoppingObj, list, keepSession)
         }
 
         if !releaseNetwork {
@@ -94,7 +97,7 @@ extension HelperSession {
                 let group = DispatchGroup()
                 for engine in winding {
                     group.enter()
-                    engine.stop(keepSession: true, completion: { group.leave() })
+                    engine.stop(keepSession: keepSession, completion: { group.leave() })
                 }
                 if group.wait(timeout: .now() + 10) == .timedOut {
                     Self.log("shutdown: the stopping connection did not finish within 10 s")
@@ -102,7 +105,7 @@ extension HelperSession {
             }
             current?.killChild()
             queue.sync { stopProxyOnly() }
-            return
+            return keepSession
         }
 
         if !allEngines.isEmpty {
@@ -127,5 +130,6 @@ extension HelperSession {
             CLIOrchestrator.restoreLocalNetworkWithoutEngine(
                 reason: NetworkGuard.Reason.serviceStopped, proxyOnlyActive: false)
         }
+        return keepSession
     }
 }

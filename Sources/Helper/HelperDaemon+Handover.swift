@@ -321,7 +321,7 @@ extension HelperSession {
             lastHandoverPassword = nil
             enginePasswords.removeAll()
             pendingConnectPasswords.removeAll()
-            lastShutdownFinish = (action.releaseNetwork ?? false, action.active, action.stopping)
+            lastShutdownFinish = (action.keepSession ?? false, action.active, action.stopping)
 
         default:
             break

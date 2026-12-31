@@ -2124,6 +2124,60 @@ struct SessionHarness {
             session.shutdown(releaseNetwork: true)
             check(session.isIdle, "idle immediately after SIGTERM shutdown")
             assertReleased(scenario)
+        case "sigterm-update-leftover-active", "sigterm-update-leftover-handover", "sigterm-update-leftover-disconnect":
+            // R4-B4 (DESIGN §156.4): an openconnect still alive when the updating
+            // service sweeps its children must keep its session (SIGHUP) unless
+            // the user had asked to disconnect (SIGTERM logs off).
+            setenv("FAKE_HUP_DELAY", "0.5", 1)
+            setenv("FAKE_STOP_DELAY", "0.5", 1)
+            setenv("FAKE_UP_SECONDS", "30", 1)
+            defer { unsetenv("FAKE_HUP_DELAY"); unsetenv("FAKE_STOP_DELAY"); unsetenv("FAKE_UP_SECONDS") }
+            let daemon = HelperDaemon()
+            let own = daemon.session
+            let handover = scenario.hasSuffix("handover")
+            let group = EgressProtection.Group(id: 1, name: "Fixture", enabled: true, sites: ["site.example"], expect: ["ZZ"])
+            func egress(_ on: Bool) -> String {
+                String(decoding: try! JSONEncoder().encode(EgressProtection(enabled: on, groups: [group])), as: UTF8.self)
+            }
+            check(sync { own.setDropProtection(true, withReply: $0) } == true, "drop on")
+            if handover {
+                let stubGate = root.appendingPathComponent("gate")
+                try! "#!/bin/sh\n[ \"${reason:-}\" = connect ] && echo \"AC_HOOK connect tun=utun99 gw=198.51.100.7\"\nexit 0\n".write(to: stubGate, atomically: true, encoding: .utf8)
+                chmod(stubGate.path, 0o755)
+                check(sync { own.setEgressProtection(egress(true), withReply: $0) } == true, "egress on")
+            }
+            check(connect(own) == true, "connect accepted")
+            check(waitFor(10) { status(own) == SessionDriverClient.State.connected.rawValue }, "connected")
+            // The survivor: a second child of this service with openconnect's own arguments.
+            let dir = root.appendingPathComponent("survivor")
+            try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let program = dir.appendingPathComponent("openconnect"), signals = dir.appendingPathComponent("signals")
+            try! """
+            #!/bin/sh
+            trap 'echo HUP >> "\(signals.path)"; exit 129' HUP
+            trap 'echo TERM >> "\(signals.path)"; exit 143' TERM
+            : > "\(signals.path)"
+            while :; do sleep 0.05; done
+            """.write(to: program, atomically: true, encoding: .utf8)
+            chmod(program.path, 0o755)
+            let survivor = Process()
+            survivor.executableURL = program
+            survivor.arguments = [HelperDaemon.leftoverMarkers[0].1]
+            survivor.standardOutput = FileHandle.nullDevice
+            survivor.standardError = FileHandle.nullDevice
+            try! survivor.run()
+            check(waitFor(5) { FileManager.default.fileExists(atPath: signals.path) }, "survivor running")
+            if handover {
+                check(sync { own.setEgressProtection(egress(false), withReply: $0) } == true, "egress off starts a same-login handover")
+            } else if scenario.hasSuffix("disconnect") {
+                check(disconnect(own), "disconnect replied")
+            }
+            daemon.shutdown(releaseNetwork: false)
+            let got = ((try? String(contentsOf: signals, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+            let expected = scenario.hasSuffix("disconnect") ? "TERM" : "HUP"
+            check(got == [expected], "survivor got \(expected) only (\(got))")
+            check(!ProcessSweep.isAlive(survivor.processIdentifier), "survivor ended before the service exits")
+            NetworkGuard.shared.release(holder: nil, reason: NetworkGuard.Reason.user)
         case "sh1-handover-disconnect":
             // SH-1 (DESIGN §156): turning egress off starts a same-login handover
             // (SIGHUP, keep_session=true). If user clicks Disconnect before the old

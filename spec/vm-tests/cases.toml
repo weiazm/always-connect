@@ -9083,6 +9083,32 @@ refs = ["DESIGN §146.7"]
 notes = "C-04 状态矩阵审计发现：installHelper 此前仅等待 connecting/authenticating/awaitingApproval，未覆盖登录准备与重连等验证码，且缺少并发互斥"
 
 [[case]]
+id = "SVC-24"
+feature = "background-service"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/session-test.sh sigterm-update-leftover-active"
+timeout_sec = 180
+title = "后台服务更新时剩下的 openconnect 不被登出，用户已断开的仍登出"
+run = [
+  "scripts/session-test.sh sigterm-update-leftover-active",
+  "scripts/session-test.sh sigterm-update-leftover-handover",
+  "scripts/session-test.sh sigterm-update-leftover-disconnect",
+]
+expect = [
+  "正连着或同一账号交接时更新后台服务，剩下的 openconnect 只收到 SIGHUP，会话保留",
+  "用户已点断开时更新后台服务，剩下的 openconnect 只收到 SIGTERM，照常登出",
+  "后台服务退出前剩下的 openconnect 都已结束",
+]
+refs = ["DESIGN §156.4"]
+notes = "2026-12-31 review4-b R4-B4：更新收尾的最后一遍清理对所有子进程发 SIGTERM，剩下的 openconnect 会登出，更新后多要一次手机确认（0.7.33 也有）。"
+
+[[case]]
 id = "EDGE-06"
 feature = "split-direct"
 type = "regression"
