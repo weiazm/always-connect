@@ -46,6 +46,10 @@ typealias AlwaysConnectHelperProtocol = Proxy
 final class Client {
     let proxy = Proxy()
     var held: Bool? = nil
+    var serviceMissed = false
+    var resettingNetwork = false
+    func refreshStatus() {}
+    func refreshHeld() {}
     func fetchNetworkHeld(completion: @escaping (Bool?) -> Void) { completion(held) }
     func ensureConnection(onError: (() -> Void)? = nil, _ body: (Proxy) -> Void) { body(proxy) }
 '''+resolve+'\n'+ask_outcome+'\n'+ask+'\n'+ask_detailed+'''
