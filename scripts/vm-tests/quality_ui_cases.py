@@ -127,7 +127,7 @@ class GuestUI:
         self.point(row["x"], row["y"])
 
     def click_steady(self, label, *, region):
-        """Click a panel row once two reads in a row find it in the same place."""
+        """Click a panel button once two reads in a row find it in the same place."""
         last = None
 
         def settled(rows):
@@ -141,6 +141,52 @@ class GuestUI:
         row = self.expect(f"The panel row {label} did not settle", settled, read=lambda: self.labels(label, region))
         self.point(row["x"], row["y"])
 
+    PANEL_ROWS = (0.58, 0.06, 0.37, 0.70)
+
+    def _row(self, rows, label):
+        return min((row for row in rows if _normalize(row["text"]) == _normalize(label)),
+                   key=lambda row: row["y"], default=None)
+
+    def _frame(self, label):
+        """One screenshot, and where it shows a panel row."""
+        with self.screen() as screen:
+            image = screen.screenshot()
+            return image, self._row(screen.text(str(_host().OCR), label, region=self.PANEL_ROWS, image=image), label)
+
+    def click_panel_row(self, label):
+        """Click a panel row once two reads in a row find it in the same place, and
+        require that the panel closes for it. Settings may be open already, so its
+        window proves nothing. Never clicks again: a click that did nothing is the
+        finding, and row-click-*.png with row-click.json show why."""
+        frames = {}
+
+        def settled(_):
+            image, row = self._frame(label)
+            last = frames.get("before")
+            frames["before"] = (image, row)
+            return row if row and last and last[1] and abs(row["y"] - last[1]["y"]) < 0.003 else None
+
+        row = self.expect(f"The panel row {label} did not settle", settled, read=list)
+        aimed = time.monotonic()
+        self.point(row["x"], row["y"])
+        clicked = time.monotonic()
+        for name in ("after", "later"):
+            frames[name] = self._frame(label)
+        try:
+            _host().await_condition(3, "The panel stayed open", lambda: self.window("menu-panel") is None)
+            return
+        except RuntimeError:
+            pass
+        frames["end"] = self._frame(label)
+        seen = {name: found and round(found["y"], 4) for name, (_, found) in frames.items()}
+        if directory := getattr(self.guest, "evidence_dir", None):
+            for name, (image, _) in frames.items():
+                (directory / f"row-click-{name}.png").write_bytes(image)
+            (directory / "row-click.json").write_text(json.dumps(
+                {"label": label, "aimed": [row["x"], row["y"]], "click_took_s": round(clicked - aimed, 3), "row_y": seen},
+                ensure_ascii=False, indent=2) + "\n")
+        raise RuntimeError(f"The click on the panel row {label} did nothing: aimed at y={row['y']:.4f}, the row was at {seen}")
+
     def keys(self, macro):
         with self.screen() as screen:
             screen.macro(macro)
@@ -149,8 +195,7 @@ class GuestUI:
         if reopen:
             self.panel()
             if via_panel_row:
-                label = via_panel_row if isinstance(via_panel_row, str) else page
-                self.click_steady(label, region=(0.58, 0.06, 0.37, 0.70))
+                self.click_panel_row(via_panel_row if isinstance(via_panel_row, str) else page)
             else:
                 footer = self.expect("The menu panel toolbar was not visible",
                                      lambda rows: max(rows, key=lambda row: row["y"], default=None),
@@ -160,16 +205,6 @@ class GuestUI:
                 label = self.labels("设置", region) or self.labels("没置", region)
                 self.point(label[0]["x"] if label else x - 0.15, y)
 
-        def panel_row():
-            # The speed card grows once it has measured, which moves the rows
-            # between reading and clicking them. Look again if nothing opened.
-            for _ in range(2):
-                with suppress(RuntimeError):
-                    return _host().await_condition(4, "The panel row did not open Settings", settings_window)
-                with suppress(RuntimeError):
-                    self.click_steady(label, region=(0.58, 0.06, 0.37, 0.70))
-            return settings_window()
-
         def settings_window():
             try:
                 x, y, width, height = self.bounds("settings-window")
@@ -177,8 +212,7 @@ class GuestUI:
             except (ValueError, subprocess.SubprocessError):
                 return None
 
-        opened = panel_row() if reopen and via_panel_row else None
-        self.settings_bounds = opened or _host().await_condition(
+        self.settings_bounds = _host().await_condition(
             12, "The App did not show its Settings window", settings_window)
         x, y, width, height = self.settings_bounds
         if not via_panel_row:

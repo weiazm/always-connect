@@ -7925,6 +7925,55 @@ refs = ["DESIGN §一百六十五"]
 notes = "CFG-12 在导入预览开着时 open -a，焦点被拉回父窗口，点「替换」开关没有反应。"
 
 [[case]]
+id = "UI-10"
+feature = "own-connection"
+type = "regression"
+priority = "P1"
+tier = "release"
+method = "vm"
+group = "ui"
+isolation = "relaunch"
+cuts_network = false
+requires = ["console"]
+entry = "py:ui_front_cases:case_ui_10"
+timeout_sec = 420
+harness = "batch"
+title = "设置开着时，面板、再次打开 App 和菜单栏图标谁在最前"
+steps = [
+  "设置窗口开着：在最前、被别的程序挡住、后台服务刚重启后，分别点面板里的「出口保护」",
+  "设置里开着「添加出口保护」弹窗时 open -a，再点一次「取消」；设置被挡住时、面板开着时 open -a",
+  "点图标关面板，按住 1 秒再松手；点桌面或设置窗口关掉面板后 150 毫秒点图标",
+]
+expect = [
+  "点行后面板收起，设置进程在前台，窗口在最上面",
+  "弹窗上的第一次点击有效；open -a 后设置进程在前台，面板已收起",
+  "点图标或按住再松手，面板都不闪回；点面板外之后马上点图标，面板打开",
+]
+refs = ["DESIGN §一百七十四", "DESIGN §一百六十五", "DESIGN §一百六十四"]
+notes = "点图标的两步在 7c0b8605 上失败：系统给的最近一次按下时刻落后几秒。面板开着时 open -a 失败：面板的层级高于普通窗口，没人收起它。每一步都有 front-trace.json，可以看出点击有没有送到、当时谁在前台。"
+
+[[case]]
+id = "UI-11"
+feature = "own-connection"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/connections-ui-test.sh"
+timeout_sec = 180
+title = "面板里的行整行都能点，鼠标停在行上时行不移动（模拟）"
+run = ["scripts/connections-ui-test.sh"]
+expect = [
+  "在「出口保护」这一行的上沿、中间和下沿点击，都打开对应的设置页",
+  "鼠标在行上时，上面的状态变长或变短，行的位置不变；鼠标移开后显示完整状态",
+]
+refs = ["DESIGN §一百七十四"]
+notes = "EGR-16 瞄准时行在 0.3017，点下去时在 0.3200：状态行从一行变两行，把行往下推了 14 点，点击落在行的留白里，没有反应。"
+
+[[case]]
 id = "WIZ-01"
 feature = "setup-wizard"
 type = "regression"

@@ -58,6 +58,7 @@ import proxy_input_cases
 import quality_system_cases
 import quality_ui_cases
 import ui_flow_cases
+import ui_front_cases
 import ui_settings_cases
 import no_real_mac_cases
 import skywalk_cases
@@ -865,6 +866,7 @@ def stage_inputs(reuse_app=False, *, output=None, app_zip=None):
     (inputs / "AlwaysConnect.sha256").write_text(f"{digest}  AlwaysConnect.zip\n")
     command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/guest-display.swift", "-o", inputs / "guest-display")
     command("/usr/bin/xcrun", "swiftc", "-O", REPO / "scripts/vm-tests/quic-reminder-probe.swift", "-o", inputs / "quic-reminder-probe")
+    command("/usr/bin/xcrun", "swiftc", "-O", "-parse-as-library", REPO / "scripts/vm-tests/front-trace.swift", "-o", inputs / "front-trace")
     system_check = inputs / "system-check"
     command("/usr/bin/xcrun", "swiftc", "-O", REPO / "Sources/Shared/RootBootstrap.swift",
             REPO / "scripts/vm-tests/system-check.swift", "-o", system_check)
@@ -2944,7 +2946,7 @@ def run_case(guest, output, case_id, dns_control=None):
                       (protection_cases, lifecycle_cases, startup_cases, cli_extra_cases, service_cases,
                        release_recovery_cases, sharing_cases, connected_cases, chaos_cases, env_time_soak_cases,
                        cisco_import_cases, dns_picker_cases, security_cases, proxy_input_cases,
-                       quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases,
+                       quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases, ui_front_cases,
                        no_real_mac_cases, skywalk_cases)
                       if hasattr(module, method)), globals().get(method))
     if host_case is not None:
@@ -2959,10 +2961,11 @@ def run_case(guest, output, case_id, dns_control=None):
             attachments = ("skywalk-experiment.json",)
         if case_id == "DIAG-11":
             attachments = (*UI_DIAGNOSTIC_REPORTS, "panel-discovery.png", "save-name.png", "ui-failure.png")
-        quality_case = any(hasattr(module, method) for module in (quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases))
+        quality_case = any(hasattr(module, method) for module in (quality_system_cases, quality_ui_cases, ui_flow_cases, ui_settings_cases, ui_front_cases))
         if quality_case:
             attachments = ("quality-observation.json", "quality-ui.png", "result.json",
-                           "previous/result.json", "candidate/result.json")
+                           "previous/result.json", "candidate/result.json", "front-trace.json", "row-click.json",
+                           *(f"row-click-{name}.png" for name in ("before", "after", "later", "end")))
 
         def evidence_paths(*names):
             steps = sorted(path.name for path in case_dir.glob("step-*.png"))
@@ -2970,7 +2973,7 @@ def run_case(guest, output, case_id, dns_control=None):
                     if (case_dir / name).is_file()]
 
         def capture_quality_failure():
-            if (any(hasattr(module, method) for module in (quality_ui_cases, ui_flow_cases, ui_settings_cases))
+            if (any(hasattr(module, method) for module in (quality_ui_cases, ui_flow_cases, ui_settings_cases, ui_front_cases))
                     and not (case_dir / "quality-ui.png").is_file()):
                 with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     with quality_ui_cases.GuestUI(guest).screen() as screen:

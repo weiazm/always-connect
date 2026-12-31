@@ -117,6 +117,12 @@ class Console:
         for buttons in (0, 1, 0):
             self.connection.sendall(struct.pack("!BBHH", 5, buttons, x, y))
 
+    def hold(self, x, y, seconds):
+        self.connection.sendall(struct.pack("!BBHH", 5, 0, x, y))
+        self.connection.sendall(struct.pack("!BBHH", 5, 1, x, y))
+        time.sleep(seconds)
+        self.connection.sendall(struct.pack("!BBHH", 5, 0, x, y))
+
     def move(self, x, y):
         self.connection.sendall(struct.pack("!BBHH", 5, 0, x, y))
 
