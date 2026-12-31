@@ -16,6 +16,9 @@ use std::sync::mpsc::Receiver;
 ///             ids and names of their own
 ///   unknown   a prompt that no form explains
 ///   slow      the gateway takes its time to check the code
+///   group     a menu of login groups, asked for before the form is read
+///   half      the same menu, answered from the account; half a line stands
+///             on stderr while the form is read
 ///   signalled the question waits; a signal ends the prompt as openconnect's
 const SCRIPT: &str = r#"#!/bin/sh
 root=$(dirname "$0")
@@ -32,6 +35,17 @@ ask() {
 }
 form='<input type="text" name="username" label="Username:"/><input type="password" name="password" label="Password:"/>'
 case "$mode" in
+group|half)
+    if [ "$mode" = group ]; then printf 'GROUP: [Staff|Ops]:' >&2; else printf 'Please enter your' >&2; fi
+    sleep 0.2
+    printf 'Got HTTP response: HTTP/1.1 200 OK\n'
+    printf '< <config-auth client="vpn" type="auth-request"><auth id="main"><form>%s<select name="group_list" label="GROUP:"><option>Staff</option><option>Ops</option></select></form></auth></config-auth>\n' "$form"
+    if [ "$mode" = group ]; then ask ''; exit 1; fi
+    sleep 0.2
+    printf ' user name.\n' >&2
+    printf 'AC_HOOK connect tun=utun99 gateway=198.51.100.7\n'
+    while [ ! -f "$root/finish" ]; do sleep 0.01; done
+    exit 0 ;;
 unknown)
     printf 'Got HTTP response: HTTP/1.1 200 OK\n'
     printf '< <config-auth client="vpn" type="auth-request"><auth id="main"><form>%s</form></auth></config-auth>\n' "$form"
@@ -411,6 +425,19 @@ fn a_prompt_no_form_explains_still_stops_at_once() {
     assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::AuthFailure as i32));
     assert!(f.dir.join("eof").exists() && !f.saw(challenge::CHALLENGE_DETAIL));
     assert_eq!(f.engine.shared.core.lock().unwrap().last_error.as_deref(), Some(LOGIN_EXTRA_INPUT));
+}
+
+/// The prompt and its form come through different pipes. With the prompt read
+/// first the login waited 30 s, then blamed an unsupported question (§181.1).
+#[test]
+fn a_login_group_is_asked_for_at_once_whichever_is_read_first() {
+    let f = Fixture::new("group", None);
+    f.engine.start();
+    assert_eq!(f.terminal.recv_timeout(Duration::from_secs(5)).ok(), Some(Terminal::AuthFailure as i32));
+    assert_eq!(f.engine.shared.core.lock().unwrap().last_error.as_deref(), Some(LOGIN_NEED_GROUP));
+    let f = Fixture::new("half", None);
+    f.engine.start();
+    assert!(wait_until(|| f.engine.shared.core.lock().unwrap().hook_fired), "half a line is no question");
 }
 
 #[test]
