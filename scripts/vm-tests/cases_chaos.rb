@@ -424,6 +424,12 @@ def chaos_verify_proxy_site(scratch, conn_state, state_label, limit: CHAOS_PROXY
     sleep 0.2
   end
   waited = (lifecycle_now - started).round(3)
+  # One connection stuck on the wrong road, or the proxy not working at all?
+  retried = begin
+    last_ip && vm_proxy_https(scratch, PROXY_HOST, last_ip.to_s) ? 'ok' : 'no address'
+  rescue StandardError => err
+    safe_error(err.message)
+  end
   [
     {
       ok: false,
@@ -433,6 +439,7 @@ def chaos_verify_proxy_site(scratch, conn_state, state_label, limit: CHAOS_PROXY
         state: conn_state,
         proxy_ip: last_ip&.to_s,
         last_error: last_err,
+        fresh_connection: retried,
         waited_s: waited,
         limit_s: limit
       }.compact
