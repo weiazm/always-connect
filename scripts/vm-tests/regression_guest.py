@@ -308,7 +308,10 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None, defer
                     else:
                         evidence = host.run_case(guest, output, case_id, dns_dir)
                 except CASE_ERRORS as error:
-                    evidence = {"status": "blocked", "notes": f"Guest case did not finish ({type(error).__name__})"}
+                    failure = host.failure_report(error)
+                    print(f"{case_id} did not finish: {json.dumps(failure, ensure_ascii=False)}", flush=True)
+                    evidence = {"status": "blocked", "failure": failure,
+                                "notes": f"Guest case did not finish ({host._format_error_detail(error)})"[:250]}
                 except Exception as error:
                     traceback.print_exc()
                     detail = f"{type(error).__name__}: {error}"[:180]
@@ -327,6 +330,8 @@ def run(host, unit, *, candidate, record_boot, checkpoint, cancelled=None, defer
         except Exception as error:
             if not isinstance(error, CASE_ERRORS):
                 traceback.print_exc()
+            else:
+                print(f"Guest unit stopped: {json.dumps(host.failure_report(error), ensure_ascii=False)}", flush=True)
             # Setup failures with no observable case result block this unit
             # rather than launching a new VM for every unresolved case.
             if len(queue) == count:
