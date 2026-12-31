@@ -570,8 +570,28 @@ puts JSON.generate(cases)
         end = src.index("self.click(self.wait(\"通用\"", start)
         body = src[start:end]
         self.assertIn("_open_panel(self.guest)", body)
+        self.assertIn('self.rows("恢复网络")', body)
         self.assertNotIn("menu_button", body)
         self.assertNotIn("approve_local_network_prompt", body)
+
+        # Verify open_preview clicks the word-level "设置" location even when whole-line
+        # OCR merges the toolbar into one string.
+        clicks = []
+        fake_host = Mock()
+        fake_host.await_condition.side_effect = lambda _s, _m, fn: fn()
+        with patch("lifecycle_cases._host", return_value=fake_host):
+            console = sharing_cases._ShareImportConsole(Mock())
+        console.click = clicks.append
+        console.wait = lambda label, _s=10: (_ for _ in ()).throw(RuntimeError(f"stop-before-{label}"))
+        console.rows = lambda label: (
+            [{"text": "恢复网络", "x": 0.78, "y": 0.73}] if label == "恢复网络"
+            else [{"text": "设置", "x": 0.64, "y": 0.73}] if label == "设置"
+            else []
+        )
+        with patch("lifecycle_cases._open_panel", return_value=lambda: [{"text": "※ 设置 山 诊断包⑤ 恢复网络", "x": 0.706, "y": 0.73}]):
+            with self.assertRaisesRegex(RuntimeError, "stop-before-通用"):
+                console.open_preview("share.toml")
+        self.assertEqual(clicks, [{"text": "设置", "x": 0.64, "y": 0.73}])
 
 
 if __name__ == "__main__":
