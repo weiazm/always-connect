@@ -92,13 +92,17 @@ def case_own_tun_33(guest, output):
     host = _host()
 
     def watch(guest, output):
-        ready = output / "recover-prompt-ready"
-        host.wait_for_guest_case(guest, "OWN-TUN-33", output / "exit-code", ready=ready, timeout=120)
-        _require(ready.is_file(), "Guest exited before recover-prompt-ready")
-        # Wait 2.5 s while prompt is open so the 3 s frozen Helper unfreezes and sends
-        # the late beginProtectedLogin reply while current() is invalidated.
-        _cancel_admin_prompt(guest, output, delay_before_cancel=2.5)
-        (output / "recover-cancelled").touch()
+        try:
+            ready = output / "recover-prompt-ready"
+            host.wait_for_guest_case(guest, "OWN-TUN-33", output / "exit-code", ready=ready, timeout=120)
+            _require(ready.is_file(), "Guest exited before recover-prompt-ready")
+            # Wait 2.5 s while prompt is open so the 3 s frozen Helper unfreezes and sends
+            # the late beginProtectedLogin reply while resettingNetwork is true.
+            _cancel_admin_prompt(guest, output, delay_before_cancel=2.5)
+            (output / "recover-cancelled").touch()
+        except Exception as err:
+            (output / "orchestration-failed").write_text(str(err), encoding="utf-8")
+            raise
 
     return connected_cases._run(guest, output, "OWN-TUN-33", during=watch, timeout=240)
 
@@ -113,39 +117,43 @@ def case_own_tun_35(guest, output):
     host = _host()
 
     def watch(guest, output):
-        # Step 1 (SSH up): open Settings -> 账号 and cache VNC coordinates before link-down cuts SSH.
-        open_ready = output / "settings-open-ready"
-        host.wait_for_guest_case(guest, "OWN-TUN-35", output / "exit-code", ready=open_ready, timeout=120)
-        _require(open_ready.is_file(), "Guest exited before settings-open-ready")
-        ui = SettingsUI(guest, output)
-        ui.settings("账号")
-        rows = ui.rows_in("settings-window")
-        from quality_ui_cases import _normalize
-        user_row = next((r for r in rows if _normalize(r["text"]) == "用户名"), None)
-        save_row = next((r for r in rows if _normalize(r["text"]) == "保存"), None)
-        _require(user_row is not None and save_row is not None, f"Settings 账号 page missing 用户名/保存: {rows}")
-        wx, _, ww, _ = ui.window("settings-window")
-        wpx, hpx = ui.size()
-        user_pt = (round((wx + ww * 0.82) * wpx), round(user_row["y"] * hpx))
-        save_pt = (round(save_row["x"] * wpx), round(save_row["y"] * hpx))
-        (output / "settings-ready").touch()
+        try:
+            # Step 1 (SSH up): open Settings -> 账号 and cache VNC coordinates before link-down cuts SSH.
+            open_ready = output / "settings-open-ready"
+            host.wait_for_guest_case(guest, "OWN-TUN-35", output / "exit-code", ready=open_ready, timeout=120)
+            _require(open_ready.is_file(), "Guest exited before settings-open-ready")
+            ui = SettingsUI(guest, output)
+            ui.settings("账号")
+            rows = ui.rows_in("settings-window")
+            from quality_ui_cases import _normalize
+            user_row = next((r for r in rows if _normalize(r["text"]) == "用户名"), None)
+            save_row = next((r for r in rows if _normalize(r["text"]) == "保存"), None)
+            _require(user_row is not None and save_row is not None, f"Settings 账号 page missing 用户名/保存: {rows}")
+            wx, _, ww, _ = ui.window("settings-window")
+            wpx, hpx = ui.size()
+            user_pt = (round((wx + ww * 0.82) * wpx), round(user_row["y"] * hpx))
+            save_pt = (round(save_row["x"] * wpx), round(save_row["y"] * hpx))
+            (output / "settings-ready").touch()
 
-        # Step 2 (during link-down, SSH down): drive Settings strictly over VNC (no SSH).
-        wait_ready = output / "waiting-for-network"
-        host.wait_for_guest_case(guest, "OWN-TUN-35", output / "exit-code", ready=wait_ready, timeout=60)
-        _require(wait_ready.is_file(), "Guest exited before waiting-for-network")
-        connection, secret = guest.console()
-        with connection:
-            screen = Console(connection, secret)
-            for _ in range(3):
-                screen.click(*user_pt)
-                time.sleep(0.07)
-            time.sleep(0.3)
-            screen.macro("vm-cstp-fixture-2")
-            time.sleep(0.3)
-            screen.click(*save_pt)
-            time.sleep(0.8)
-        (output / "account-saved").touch()
+            # Step 2 (during link-down, SSH down): drive Settings strictly over VNC (no SSH).
+            wait_ready = output / "waiting-for-network"
+            host.wait_for_guest_case(guest, "OWN-TUN-35", output / "exit-code", ready=wait_ready, timeout=60)
+            _require(wait_ready.is_file(), "Guest exited before waiting-for-network")
+            connection, secret = guest.console()
+            with connection:
+                screen = Console(connection, secret)
+                for _ in range(3):
+                    screen.click(*user_pt)
+                    time.sleep(0.07)
+                time.sleep(0.3)
+                screen.macro("vm-cstp-fixture-2")
+                time.sleep(0.3)
+                screen.click(*save_pt)
+                time.sleep(0.8)
+            (output / "account-saved").touch()
+        except Exception as err:
+            (output / "orchestration-failed").write_text(str(err), encoding="utf-8")
+            raise
 
     return connected_cases._run(guest, output, "OWN-TUN-35", link_fault=True, during=watch, timeout=260)
 

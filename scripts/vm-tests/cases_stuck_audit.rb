@@ -29,9 +29,9 @@ def case_own_tun_33(scratch)
       end
       sleep 0.3
 
-      # Trigger recover while pendingProtectedStart is awaiting Helper reply -> invalidates session.
+      # Trigger recover while pendingProtectedStart is awaiting Helper reply -> sets resettingNetwork.
       recover_thread = Thread.new do
-        Open3.capture3(CLI, '--json', 'recover', '--timeout', '20')
+        Open3.capture3(CLI, '--json', 'recover')
       end
       lifecycle_mark(session.id, 'recover-prompt-ready')
       lifecycle_wait(session.id, 'recover-cancelled', 40)
@@ -122,6 +122,7 @@ def case_own_tun_35(scratch)
       own_tun_dns(session.directory, session.options)
       { reconnected_after_account_save_seconds: elapsed, state: connected_state }
     ensure
+      cli('disconnect') rescue nil
       cli('drop-protection', 'on') rescue nil
     end
   end
@@ -164,6 +165,7 @@ def case_own_tun_36(scratch)
       own_tun_dns(session.directory, session.options)
       { recovered_after_forced_cancel_seconds: elapsed, state: connected_state }
     ensure
+      cli('disconnect') rescue nil
       cli('drop-protection', 'on') rescue nil
     end
   end
