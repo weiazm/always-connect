@@ -961,6 +961,79 @@ PY
     run_pf_case current "66666\nboot=${CUR_BOOT}\n" "66666"
     run_pf_case legacy "77777\n" "77777"
 )
+# §168: proxy-pf-token gets the same check as pf-release-token. A FIFO there would
+# otherwise block the recovery for good; a symlink or directory is not our token.
+python3 - "$ROOT/scripts/reset-network.sh" "$WORK/pf-token-section.sh" "$WORK" <<'PY'
+from pathlib import Path
+import os, subprocess, sys
+section, work = sys.argv[2], Path(sys.argv[3])
+driver = ('set -u\nSUPPORT=$1 DRY=0 CMD_TIMEOUT=4 CAP_OUT="" PROXY_ANCHOR=proxy\n'
+          'say() { :; }\nnote_failed() { echo "FAILED $1"; }\nclear_our_anchor() { return 0; }\n'
+          'capture_bounded() { return 1; }\nrun() { echo "$*"; }\nsource "$2"\necho END\n')
+for kind in ("file", "symlink", "dir", "fifo", "absent"):
+    d = work / f"proxy-token-{kind}"
+    d.mkdir()
+    token = d / "proxy-pf-token"
+    if kind == "file": token.write_text("4242\n")
+    if kind == "symlink": (d / "other").write_text("4242\n"); token.symlink_to(d / "other")
+    if kind == "dir": token.mkdir()
+    if kind == "fifo": os.mkfifo(token)
+    try:
+        out = subprocess.run(["/bin/bash", "-c", driver, "t", str(d), section], capture_output=True, text=True, timeout=5).stdout
+    except subprocess.TimeoutExpired:
+        sys.exit(f"FAIL proxy-pf-token as {kind} blocks the recovery")
+    assert out.rstrip().endswith("END"), f"{kind}: section did not finish: {out!r}"
+    assert ("pfctl -X 4242" in out) == (kind == "file"), f"{kind}: {out!r}"
+PY
+# §168: on timeout both scripts end the command's whole process tree, with and without a
+# scratch directory; without a usable process table they still return in time and end the
+# direct child.
+python3 - "$ROOT" "$WORK" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import os, signal, subprocess, sys, time
+root, work = Path(sys.argv[1]), Path(sys.argv[2])
+broken = work / "ps-broken"; broken.write_text("#!/bin/bash\nexit 1\n"); broken.chmod(0o755)
+hung = work / "ps-hung"; hung.write_text("#!/bin/bash\nexec sleep 20\n"); hung.chmod(0o755)
+def alive(pid):
+    try: os.kill(pid, 0)
+    except ProcessLookupError: return False
+    return True
+def case(job):
+    script, tmpvar, fn, disk, ps = job
+    label = f"{script} {fn} {'file' if disk else 'diskless'} ps={ps}"
+    s = (root / "scripts" / script).read_text()
+    helpers = s[s.index("CMD_TIMEOUT=4"):s.index("run() {" if script.startswith("reset") else "# A command that changes the Mac")]
+    if ps != "ok":
+        assert "/bin/ps" in helpers
+        helpers = helpers.replace("/bin/ps", str(broken if ps == "fails" else hung))
+    d = work / ("tree-" + label.replace(" ", "-")); d.mkdir()
+    child = d / "child.sh"
+    child.write_text(f"trap '' TERM\necho $$ > '{d}/child'\n(trap '' TERM; sleep 60) & echo $! > '{d}/grand'\nsleep 60\n")
+    call = {"run_bounded": "run_bounded 1", "capture_bounded": "capture_bounded 1 t ''", "capture_err_bounded": "capture_err_bounded 1 t"}[fn]
+    t0 = time.monotonic()
+    # DRY=1 keeps the helpers from creating their own scratch directory.
+    subprocess.run(["/bin/bash", "-c", f"set -u; DRY=1\n{helpers}\n{tmpvar}='{d if disk else ''}'\n{call} /bin/bash '{child}'; echo rc=$? > '{d}/rc'"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+    took = time.monotonic() - t0
+    time.sleep(5 if ps == "hangs" else 1.5)   # the diskless watcher may still be ending the tree
+    pids = {k: int((d / k).read_text()) for k in ("child", "grand")}
+    left = [k for k, p in pids.items() if alive(p)]
+    for p in pids.values():
+        try: os.kill(p, signal.SIGKILL)
+        except ProcessLookupError: pass
+    want = [] if ps == "ok" else ["grand"]
+    limit = 4.5 if ps != "hangs" else 7.0
+    if (d / "rc").read_text() != "rc=124\n" or left != want or took > limit:
+        return f"FAIL {label}: {(d / 'rc').read_text().strip()} alive={left} took={took:.1f}s"
+jobs = [(s, v, f, disk, ps) for s, v in (("reset-network.sh", "RESET_TMP"), ("uninstall.sh", "UNINST_TMP"))
+        for f in ("run_bounded", "capture_bounded", "capture_err_bounded") for disk in (True, False)
+        for ps in ("ok", "fails", "hangs") if disk or f != "run_bounded"]
+with ThreadPoolExecutor(6) as pool:
+    bad = [r for r in pool.map(case, jobs) if r]
+if bad: sys.exit("\n".join(bad))
+print(f"PASS process trees end on timeout, also without a process table ({len(jobs)} cases)")
+PY
 bash -n "$ROOT/scripts/reset-network.sh"
 echo 'PASS emergency recovery: process order, journal ownership, failure handling, root-private tmp, diskless bounded timeouts and shared PF preservation (stubbed)'
 DONE=1
