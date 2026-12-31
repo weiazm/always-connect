@@ -724,7 +724,7 @@ end
 
 # The App asks, a script that waits is told a person is needed, and nobody is
 # sent to the phone.
-def connected_question(session, number, asked:)
+def connected_question(session, number, asked:, before_mark: nil)
   wait_until(40, "The gateway never asked its question #{number}") do
     own_tun_events(session.directory, 'second-step').size >= asked
   end
@@ -733,6 +733,7 @@ def connected_question(session, number, asked:)
     check(status.dig('connection', 'state') != 'awaiting_approval', 'A question for a code was reported as a request on the phone')
     status['waiting'] == 'code'
   end
+  before_mark&.call
   lifecycle_mark(session.id, "question-#{number}")
   lifecycle_wait(session.id, "answered-#{number}", 60)
 end
@@ -872,8 +873,8 @@ def case_own_tun_23(scratch)
     connected_login_paused('The network opened after a refused code')
     lifecycle_mark(id, 'refused')
     lifecycle_wait(id, 'login-again', 60)
-    connected_question(session, 2, asked: 2)
-    connected_login_paused('The second login opened the network')
+    connected_question(session, 2, asked: 2,
+                       before_mark: -> { connected_login_paused('The second login opened the network') })
   end
   connected_case(scratch, id, protect_first: true, before_connect: ->(session) { connected_second_step(session, 'code') },
                  during_login: answer) do |session|

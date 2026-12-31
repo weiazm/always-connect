@@ -68,10 +68,19 @@ def _discover_root_observer_cases():
             arg = node.args[2]
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                 found.add(arg.value)
-            elif is_direct:
+            elif is_direct or is_wrapper:
                 indirect_modules.add(path.stem)
 
-    expected_indirect = {"connected_cases", "env_time_soak_cases", "protection_cases"}
+    # Also discover every guest Ruby `connected_case(..., 'CASE-ID')` so helper wrappers
+    # (like no_real_mac_cases._run_account_save_while_waiting) never hide new cases.
+    for path in sorted(VM_TESTS_DIR.glob("cases_*.rb")):
+        text = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"\bconnected_case\([^,\n]+,\s*'([A-Z0-9-]+)'", text):
+            found.add(match.group(1))
+        for match in re.finditer(r"\bprotection_case\([^,\n]+,\s*'([A-Z0-9-]+)'", text):
+            found.add(match.group(1))
+
+    expected_indirect = {"connected_cases", "env_time_soak_cases", "no_real_mac_cases", "protection_cases"}
     unexpected = indirect_modules - expected_indirect
     assert not unexpected, (
         f"New module(s) pass a dynamic case_id to root_observer(): {sorted(unexpected)}. "
@@ -85,7 +94,7 @@ def _discover_root_observer_cases():
 class RootObserverRegistryTests(unittest.TestCase):
     def test_every_root_observer_case_is_registered(self):
         cases = _discover_root_observer_cases()
-        for expected in ("MIG-05", "MIG-06", "MIG-07", "UI-07", "DROP-01", "DROP-02", "OWN-TUN-03", "EGR-19", "SLP-03", "ADD-02", "ENV-11"):
+        for expected in ("MIG-05", "MIG-06", "MIG-07", "UI-07", "DROP-01", "DROP-02", "OWN-TUN-03", "OWN-TUN-35", "OWN-TUN-36", "OWN-TUN-37", "EGR-19", "SLP-03", "ADD-02", "ENV-11"):
             self.assertIn(expected, cases)
         check_all = _extract_observer_checker()
         missing = check_all(cases)
