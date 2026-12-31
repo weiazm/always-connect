@@ -1768,6 +1768,9 @@ struct ConnectionsUITest {
         ProfileStore.saveAppSettings(settings)
         UserDefaults(suiteName: AppGroups.suiteName)?.synchronize()
         defer { UserDefaults.standard.removePersistentDomain(forName: AppGroups.suiteName) }
+        // Else HelperClient's own first save puts stale settings back over these.
+        check(ProfileStore.loadAppSettings().activeProxyRoutes.map(\.id) == [route.id],
+              "the settings just saved read back before the settings process starts")
         HelperClient.shared.applyRemoteSnapshot(#"{"state":4}"#)
         health.configure([route])
         link.startAppSide()

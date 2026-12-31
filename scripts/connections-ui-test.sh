@@ -23,13 +23,10 @@ swiftc -D ALWAYSCONNECT_TEST_ENV -target "$(uname -m)-apple-macos15.0" -parse-as
 ALWAYSCONNECT_GEODATA="$ROOT/core/scripts/fixtures/geodata" ALWAYSCONNECT_GEO_DIR="$WORK/geo" \
     "$WORK/ConnectionsUITest" --settings -AppleShowScrollBars Always
 
-# Evict the path-based scratch plist left by the --settings run so cfprefsd does
-# not serve stale empty proxyRoutes back to the cross-process health test below.
-defaults delete "$WORK/settings" >/dev/null 2>&1 || true
-rm -f "$WORK/settings.plist"
-
 codesign --force --sign - --identifier com.example.proxy-health-test "$WORK/ConnectionsUITest"
-# The two processes below must agree on one saved proxy: start without the settings of the checks above.
+# A settings domain given as a file path keeps returning the values the file had
+# when this process first opened it (DESIGN §168.1): every process that writes
+# settings starts without the file the previous one left.
 rm -f "$WORK/settings.plist"
 AC_PROXY_HEALTH_MARKER="$WORK/health-result" "$WORK/ConnectionsUITest"
 DONE=1
