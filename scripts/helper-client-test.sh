@@ -11,7 +11,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 # shellcheck source=scripts/lib-test-identity.sh
 . "$ROOT/scripts/lib-test-identity.sh"
-trap 'test_identity_cleanup; rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; test_identity_cleanup; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 FAILS=0
 ok() { echo "PASS $1"; }
 no() { echo "FAIL $1"; FAILS=$((FAILS+1)); }
@@ -91,3 +92,4 @@ check_component 1 "OpenConnect modified after verification refused" "$WORK/openc
 check_component 1 "library modified after verification refused" "$WORK/libopenconnect.dylib"
 
 [ $FAILS -eq 0 ] && echo "ALL PASS" || { echo "FAILS=$FAILS"; exit 1; }
+DONE=1

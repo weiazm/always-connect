@@ -18,14 +18,15 @@ HELPER=$REPO/.local-build/AlwaysConnectHelper
 TMP_ROOT=/tmp
 if [ "${1:-}" = "--one" ]; then TMP_ROOT=${3:-/tmp}; fi
 WORK=$(mktemp -d "$TMP_ROOT/ac-local-checks.XXXXXX") || exit 1
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 pass(){ echo "PASS $1"; }; fail(){ echo "FAIL $1"; }
 
 # Side by side: own mktemp directory, no fixed port, no timing assertion.
-PARALLEL="ffi-abi arch-guard feature-coverage test-cases test-matrix state-matrix-check signal-notify-matrix vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
+PARALLEL="ffi-abi arch-guard ci-shell-guard feature-coverage test-cases test-matrix state-matrix-check signal-notify-matrix vm-regression mock-cstp-gateway egress-notification on-demand reset-network recovery-shortcut gateway-resolution
 login-gateway system-roots egress-peer-probe egress-proxy-bridge connectivity-sample private-descriptors helper-client helper-installer admin-parent diagnostics-redaction boot-session drop-history approval-prompt
 list-rules config-share secret-vault geo-update neighbors connections connections-ui display-consistency uninstall
 privileged-bundle service-swap network-fallback sleep-wake connection-check quit settings-transport settings-recovery persisted-files upgrade-migration update-check env-isolation install-script
@@ -51,6 +52,10 @@ check_ffi-abi() { python3 -I "$REPO/scripts/ffi-abi-check.py" && pass ffi-abi ||
 check_arch-guard() {
     python3 -I "$REPO/scripts/arch-guard-check.py" &&
         python3 -I "$REPO/scripts/arch-guard-check-test.py" && pass arch-guard || fail arch-guard
+}
+check_ci-shell-guard() {
+    python3 -I "$REPO/scripts/ci-shell-guard.py" &&
+        python3 -I "$REPO/scripts/ci-shell-guard-test.py" && pass ci-shell-guard || fail ci-shell-guard
 }
 check_test-cases() { python3 -I "$REPO/scripts/test-cases-check-test.py" && pass test-cases || fail test-cases; }
 check_test-matrix() {
@@ -255,6 +260,7 @@ fi
 # One check by name (the parallel workers call the script this way).
 if [ "${1:-}" = "--one" ]; then
   "check_$2"
+  DONE=1
   exit 0
 fi
 
@@ -276,11 +282,28 @@ else
   for name in $PARALLEL $SERIAL; do "check_$name" > "$LOGS/$name.log" 2>&1; done
 fi
 # Results in a fixed order, whatever finished first.
+EXPECTED_CHECKS=0
+PASSED_CHECKS=0
 for name in $PARALLEL $SERIAL; do
-  if [ -f "$LOGS/$name.log" ]; then cat "$LOGS/$name.log"; else echo "FAIL $name (did not run)"; fi
+  EXPECTED_CHECKS=$((EXPECTED_CHECKS + 1))
+  if [ ! -f "$LOGS/$name.log" ]; then
+    echo "FAIL $name (did not run)"
+  else
+    cat "$LOGS/$name.log"
+    if grep -q "^PASS " "$LOGS/$name.log" && ! grep -q "^FAIL " "$LOGS/$name.log"; then
+      PASSED_CHECKS=$((PASSED_CHECKS + 1))
+    elif ! grep -q "^FAIL " "$LOGS/$name.log"; then
+      echo "FAIL $name (exited without PASS marker)"
+    fi
+  fi
 done > "$LOGS/all.txt"
 cat "$LOGS/all.txt"
 FAILS=$(grep -c "^FAIL " "$LOGS/all.txt" || true)
 echo "checks ran with $JOBS worker(s) in $(( $(date +%s) - STARTED ))s"
 echo "FAILS=$FAILS"
-[ "$FAILS" -eq 0 ]
+if [ "$FAILS" -ne 0 ] || [ "$PASSED_CHECKS" -ne "$EXPECTED_CHECKS" ]; then
+  echo "FAIL local-checks count mismatch: passed=$PASSED_CHECKS expected=$EXPECTED_CHECKS fails=$FAILS" >&2
+  exit 1
+fi
+echo "LOCAL_CHECKS_COMPLETE expected=$EXPECTED_CHECKS passed=$PASSED_CHECKS failed=0"
+DONE=1

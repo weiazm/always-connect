@@ -36,7 +36,7 @@ RUNTIME=$(brew deps --topological openconnect | tr '\n' ' ')
 echo "openconnect runtime formulas: $RUNTIME"
 
 # shellcheck disable=SC2086
-brew install "${INSTALL_OPTIONS[@]}" $RUNTIME openconnect
+brew install ${INSTALL_OPTIONS[@]+"${INSTALL_OPTIONS[@]}"} $RUNTIME openconnect
 
 # Every shipped formula must have been poured from a bottle and be the
 # version this Homebrew considers current.

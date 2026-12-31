@@ -3,7 +3,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 (cd "$ROOT/core" && cargo build --release --quiet)
 swiftc -O -parse-as-library "$ROOT/Sources/Shared/PrivatePipe.swift" "$ROOT/core/target/release/libalwaysconnect_core.a" "$ROOT/Sources/App/AppIdentity.swift" "$ROOT/Sources/App/AdminScript.swift" \
     "$ROOT/Sources/Shared/RootBootstrap.swift" "$ROOT/Sources/App/PrivilegedBundle.swift" "$ROOT/core/scripts/PrivilegedBundleTest.swift" -o "$WORK/test"
@@ -252,3 +253,4 @@ swiftc -O -parse-as-library \
     "$ROOT/core/target/release/libalwaysconnect_core.a" \
     "$WORK/DiskFullErrorTest.swift" -o "$WORK/disk-full-test"
 "$WORK/disk-full-test"
+DONE=1

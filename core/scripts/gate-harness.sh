@@ -28,13 +28,18 @@ RANGE=10.250.0.2
 W=$(mktemp -d /tmp/acgate.XXXXXX)
 FAILS=0
 PIDS=()
+DONE=0
 
 cleanup() {
+  local rc=$?
+  set +e
   for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
   pkill -f "openconnect.*--script-tun" 2>/dev/null || true
   sleep 1
   ip netns del "$NS" 2>/dev/null || true
   ip link del acgdummy 2>/dev/null || true
+  [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1
+  exit "$rc"
 }
 trap cleanup EXIT
 
@@ -110,13 +115,13 @@ nsx ip route
 CURL=(curl -sS --max-time 8 --cacert "$W/ca.pem")
 
 # 1. Unprotected site: passes, no check.
-out=$(nsx "${CURL[@]}" --resolve free.test:443:$SITE https://free.test/ 2>&1 || true)
+out=$(nsx ${CURL[@]+"${CURL[@]}"} --resolve free.test:443:$SITE https://free.test/ 2>&1 || true)
 if [ "$out" = "ok free.test" ] && [ "$(count '"host": "free.test"' "$W/controller.log")" = 0 ]; then
   pass "unprotected site passes without a check"
 else fail "unprotected site: '$out'"; fi
 
 # 2. Protected site: one check (probe with the marker), then the request.
-out=$(nsx "${CURL[@]}" --resolve protected.test:443:$SITE https://protected.test/ 2>&1 || true)
+out=$(nsx ${CURL[@]+"${CURL[@]}"} --resolve protected.test:443:$SITE https://protected.test/ 2>&1 || true)
 probe_t=$(python3 -c "import json,sys;print(min([json.loads(l)['t'] for l in open('$W/site.log') if '\"probe\": true' in l and 'protected.test' in l] or [0]))")
 req_t=$(python3 -c "import json,sys;print(min([json.loads(l)['t'] for l in open('$W/site.log') if '\"probe\": false' in l and 'protected.test' in l] or [0]))")
 if [ "$out" = "ok protected.test" ] && python3 -c "import sys; sys.exit(0 if 0 < $probe_t < $req_t else 1)"; then
@@ -126,7 +131,7 @@ else fail "protected site: '$out' probe=$probe_t request=$req_t"; fi
 # 3. Wrong exit country: refused fast, nothing reaches the site.
 for name in blocked.test www.blocked.test; do
   start=$(date +%s.%N)
-  if nsx "${CURL[@]}" --resolve $name:443:$SITE https://$name/ >/dev/null 2>&1; then
+  if nsx ${CURL[@]+"${CURL[@]}"} --resolve $name:443:$SITE https://$name/ >/dev/null 2>&1; then
     fail "$name was let through"
   else
     took=$(python3 -c "print(round($(date +%s.%N) - $start, 2))")
@@ -160,7 +165,7 @@ if nsx python3 -I -c "import socket;s=socket.create_connection(('$RANGE',7000),5
 elif [ "$(count '"group": 4, "host": ""' "$W/controller.log")" = 1 ]     && [ "$(count 'protected ping' "$W/site.log")" = 0 ]; then
   pass "nameless TCP in the protected range is checked with an empty host and blocked before payload"
 else fail "the protected range did not send an empty-host check, or the payload reached the server"; fi
-out=$(nsx "${CURL[@]}" --resolve untraced.test:443:$SITE https://untraced.test/ 2>&1 || true)
+out=$(nsx ${CURL[@]+"${CURL[@]}"} --resolve untraced.test:443:$SITE https://untraced.test/ 2>&1 || true)
 if [ "$out" = "ok untraced.test" ] && [ "$(count '"result": "unverified"' "$W/controller.log")" -ge 1 ]; then
   pass "a protected site whose exit cannot be read passes"
 else fail "untraced: '$out'"; fi
@@ -178,20 +183,21 @@ q=$(count '"port": 443' "$W/site.log"); o=$(count '"port": 9999' "$W/site.log")
 sleep 1.5
 before=$(count '"group": 1,' "$W/controller.log")
 CPIDS=()
-for i in 1 2 3 4 5; do nsx "${CURL[@]}" -o /dev/null --resolve protected.test:443:$SITE https://protected.test/ & CPIDS+=($!); done
-wait "${CPIDS[@]}" || true   # only the curls: a bare wait would wait for the servers too
+for i in 1 2 3 4 5; do nsx ${CURL[@]+"${CURL[@]}"} -o /dev/null --resolve protected.test:443:$SITE https://protected.test/ & CPIDS+=($!); done
+wait ${CPIDS[@]+"${CPIDS[@]}"} || true   # only the curls: a bare wait would wait for the servers too
 after=$(count '"group": 1,' "$W/controller.log")
 [ $((after - before)) = 1 ] && pass "5 concurrent connections, 1 check" || fail "concurrent checks: $((after - before))"
 
 # 7. Controller gone: protected connections are refused (fail closed).
 kill "$CTL" 2>/dev/null || true
 sleep 1.5
-if nsx "${CURL[@]}" --resolve protected.test:443:$SITE https://protected.test/ >/dev/null 2>&1; then
+if nsx ${CURL[@]+"${CURL[@]}"} --resolve protected.test:443:$SITE https://protected.test/ >/dev/null 2>&1; then
   fail "protected site passed without a controller"
 else pass "without a controller protected connections are refused"; fi
-out=$(nsx "${CURL[@]}" --resolve free.test:443:$SITE https://free.test/ 2>&1 || true)
+out=$(nsx ${CURL[@]+"${CURL[@]}"} --resolve free.test:443:$SITE https://free.test/ 2>&1 || true)
 [ "$out" = "ok free.test" ] && pass "unprotected sites keep working without a controller" || fail "free after controller: '$out'"
 
 echo "---- gate log"; grep 'alwaysconnect-gate' "$W/oc.log" | tail -30 || true
 if [ "$FAILS" != 0 ]; then dump; echo "gate harness: $FAILS failure(s)"; exit 1; fi
 echo "gate harness: all passed"
+DONE=1

@@ -73,7 +73,8 @@ rm -f "$DISABLED_LOG"
 # §69.15: started by the service, the install leaves the swap to a job
 # of its own (launchd ends everything a service started when it exits).
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 LABEL=com.alwaysconnect.app.helper PLIST=/tmp/none.plist
 BIN=/Library/PrivilegedHelperTools/com.alwaysconnect.app.helper
 SUPPORT=$WORK LOGDIR=$WORK/logs
@@ -81,7 +82,7 @@ CHAIN=""
 ps() {  # ps -o ppid=|command= -p PID, from CHAIN "pid:ppid:command;..."
     local field=$2 pid=$4 entry
     IFS=';' read -ra entries <<< "$CHAIN"
-    for entry in "${entries[@]}"; do
+    for entry in ${entries[@]+"${entries[@]}"}; do
         IFS=':' read -r p pp cmd <<< "$entry"
         [ "$p" = "$pid" ] || continue
         [ "$field" = "ppid=" ] && echo "$pp" || echo "$cmd"
@@ -488,4 +489,5 @@ check "README-GPL.txt in bundle-proxy-engine.sh never instructs sudo on user-wri
     '! grep -q "sudo /bin/bash.*dev-helper.sh" "$ROOT/scripts/bundle-proxy-engine.sh"'
 
 echo "FAILS=$FAILS"
-[ "$FAILS" -eq 0 ]
+[ "$FAILS" -eq 0 ] || exit 1
+DONE=1

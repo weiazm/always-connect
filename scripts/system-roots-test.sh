@@ -8,9 +8,14 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HELPER=${1:-$ROOT/.local-build/AlwaysConnectHelper}
 WORK=$(mktemp -d)
 PIDS=()
+DONE=0
 cleanup() {
+    local rc=$?
+    set +e
     for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; done
     rm -rf "$WORK"
+    [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1
+    exit "$rc"
 }
 trap cleanup EXIT
 
@@ -72,3 +77,4 @@ if [ -x "$HELPER" ]; then
     }
     echo "PASS merged Apple + admin-trusted CA bundle authenticates private CA gateway"
 fi
+DONE=1

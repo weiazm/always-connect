@@ -31,8 +31,10 @@ WATCHDOG_PID=""
 MOCK_PID=""
 OC_PID=""
 PF_TOKEN=""
+E2E_COMPLETE=0
 
 cleanup() {
+    local rc=$?
     set +e
     [ -n "$OC_PID" ] && sudo kill "$OC_PID" 2>/dev/null || true
     [ -n "$MOCK_PID" ] && kill "$MOCK_PID" 2>/dev/null || true
@@ -52,6 +54,11 @@ cleanup() {
     # shellcheck disable=SC2086
     security list-keychains -d user -s $ORIG_KEYCHAINS >/dev/null 2>&1 || true
     rm -rf "$W"
+    if [ "$rc" -eq 0 ] && [ "${E2E_COMPLETE:-0}" -ne 1 ]; then
+        echo "FAIL: ci-macos-e2e-runner.sh exited before PASS [7/7]" >&2
+        rc=1
+    fi
+    exit "$rc"
 }
 trap cleanup EXIT
 
@@ -89,7 +96,7 @@ if [ "${OS_MAJOR:-15}" -gt 15 ] 2>/dev/null; then
     # release packages still build on macOS 15 and check every Mach-O against 15.0.
     BUNDLE_CHECK_EXTRA=(--allow-host-openconnect-minos)
 fi
-"$ROOT/scripts/check-app-bundle.sh" "$ROOT/.local-build/AlwaysConnect.app" "$ARCH" "${BUNDLE_CHECK_EXTRA[@]}"
+"$ROOT/scripts/check-app-bundle.sh" "$ROOT/.local-build/AlwaysConnect.app" "$ARCH" ${BUNDLE_CHECK_EXTRA[@]+"${BUNDLE_CHECK_EXTRA[@]}"}
 lipo -archs "$ROOT/.local-build/AlwaysConnect.app/Contents/MacOS/AlwaysConnect" | grep -qw "$ARCH"
 lipo -archs "$ROOT/.local-build/AlwaysConnect.app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy" | grep -qw "$ARCH"
 echo "PASS [1/7] signed bundle built and verified for $ARCH on macOS $OS_VER"
@@ -342,3 +349,4 @@ if sudo launchctl print system/com.alwaysconnect.app.network-fallback >/dev/null
 fi
 [ -z "$(sudo /sbin/pfctl -a com.apple/300.AlwaysConnect -sr 2>/dev/null)" ]
 echo "PASS [7/7] clean uninstall verified with zero residue on macOS $OS_VER ($ARCH)"
+E2E_COMPLETE=1

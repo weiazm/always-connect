@@ -7,14 +7,15 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d /tmp/ac-sess.XXXXXX)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 LIB="$ROOT/core/target/release/libalwaysconnect_core.a"
 (cd "$ROOT/core" && cargo build --release --quiet)
 SOURCES=()
 for f in "$ROOT"/Sources/Helper/*.swift; do
     [ "$(basename "$f")" = HelperMain.swift ] || SOURCES+=("$f")
 done
-swiftc -O -parse-as-library -module-name SessionHarness "${SOURCES[@]}" \
+swiftc -O -parse-as-library -module-name SessionHarness ${SOURCES[@]+"${SOURCES[@]}"} \
     "$ROOT"/Sources/Shared/*.swift "$ROOT/core/scripts/SessionHarness.swift" "$LIB" \
     -o "$WORK/harness" 2>&1 | grep -v "was built for newer 'macOS' version" || true
 [ -x "$WORK/harness" ] || { echo "FAIL build"; exit 1; }
@@ -54,15 +55,16 @@ scenario() {
 NCPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 2)
 DEFAULT_JOBS=$(( NCPU > 6 ? 6 : NCPU ))
 JOBS=${SESSION_JOBS:-$DEFAULT_JOBS}
-for s in "${SCENARIOS[@]}"; do
+for s in ${SCENARIOS[@]+"${SCENARIOS[@]}"}; do
     while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 0.1; done
     scenario "$s" &
 done
 wait
 FAILED=0
-for s in "${SCENARIOS[@]}"; do
+for s in ${SCENARIOS[@]+"${SCENARIOS[@]}"}; do
     cat "$WORK/$s.report"
     [ ! -e "$WORK/$s/failed" ] || FAILED=$((FAILED+1))
 done
 echo "session-test failures: $FAILED"
 [ $FAILED -eq 0 ]
+DONE=1

@@ -4,7 +4,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 mkdir -p "$WORK/bin"
 cat >"$WORK/bin/codesign" <<'STUB'
 #!/bin/bash
@@ -89,3 +90,4 @@ AC_VERSION_DEST="$DEST" expect fail 复制后校验不通过 --expected-version 
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$DEST/Contents/Info.plist")" = 1.2.3 ]
 echo 'PASS final version mismatch restores installed App'
 echo 'install-policy-test: all passed (codesign stubbed)'
+DONE=1

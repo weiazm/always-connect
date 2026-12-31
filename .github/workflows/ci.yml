@@ -90,18 +90,26 @@ jobs:
             echo "Resolve the conflict markers above" >&2
             exit 1
           fi
+          echo no-merge-conflict-markers-left-in-tr >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: CI scope cases
-        run: python3 -I scripts/ci-scope-test.py
+        run: |
+          python3 -I scripts/ci-scope-test.py
+          echo ci-scope-cases >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Virtual machine test case registry (spec/vm-tests)
         env:
           VM_TEST_CASES_BASE: ${{ github.event.pull_request.base.sha }}
-        run: python3 -I scripts/test-cases-check-test.py
+        run: |
+          python3 -I scripts/test-cases-check-test.py
+          echo virtual-machine-test-case-registry-s >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Test coverage matrix registry (spec/test-matrix.toml)
         run: |
           python3 -I scripts/test-matrix-check.py --summary
           python3 -I scripts/test-matrix-check-test.py
+          echo test-coverage-matrix-registry-spec-t >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: State x event coverage matrix check (C-04)
-        run: python3 -I scripts/state-matrix-check.py --stats
+        run: |
+          python3 -I scripts/state-matrix-check.py --stats
+          echo state-x-event-coverage-matrix-check >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Regression selection, scheduled patrol, supervisor and guest worker (offline)
         run: |
           python3 -B -m unittest discover -s scripts/vm-tests -p 'test_*.py'
@@ -109,22 +117,39 @@ jobs:
           ruby scripts/tun-crash-measurement-test.rb
           ruby scripts/tun-checkup-id-test.rb
           ruby scripts/proxy-perf-samples-test.rb
+          echo regression-selection-scheduled-patro >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Release gate and publication failure cases (no secrets or network)
-        run: python3 scripts/release-ci-test.py
+        run: |
+          python3 scripts/release-ci-test.py
+          echo release-gate-and-publication-failure >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Swift -> Rust parameters are 32-bit or wider (DESIGN §79.5)
-        run: python3 scripts/ffi-abi-check.py
+        run: |
+          python3 scripts/ffi-abi-check.py
+          echo swift-rust-parameters-are-32-bit-or >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Feature coverage and action bypass checks
         env:
           ACTION_BYPASS_BASE: ${{ github.event.pull_request.base.sha }}
-        run: scripts/feature-coverage-check-test.sh
+        run: |
+          scripts/feature-coverage-check-test.sh
+          echo feature-coverage-and-action-bypass-c >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Architecture guard and offline cases
         env:
           ARCH_GUARD_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           python3 -I scripts/arch-guard-check.py
           python3 -I scripts/arch-guard-check-test.py
+          echo architecture-guard-and-offline-cases >> "$RUNNER_TEMP/ci-job-markers.txt"
+      - name: Bash 3.2 shell safety and CI completion marker guard
+        run: |
+          python3 -I scripts/ci-shell-guard.py
+          python3 -I scripts/ci-shell-guard-test.py
+          echo bash-3-2-shell-safety-and-ci-complet >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Unified fault-injection stubs and fake route table
-        run: python3 -I core/scripts/fault-stubs/test_fault_stubs.py
+        run: |
+          python3 -I core/scripts/fault-stubs/test_fault_stubs.py
+          echo unified-fault-injection-stubs-and-fa >> "$RUNNER_TEMP/ci-job-markers.txt"
+      - name: Verify job completion markers and counts
+        run: python3 -I scripts/ci-job-verify.py --job checks --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected no-merge-conflict-markers-left-in-tr,ci-scope-cases,virtual-machine-test-case-registry-s,test-coverage-matrix-registry-spec-t,state-x-event-coverage-matrix-check,regression-selection-scheduled-patro,release-gate-and-publication-failure,swift-rust-parameters-are-32-bit-or,feature-coverage-and-action-bypass-c,architecture-guard-and-offline-cases,bash-3-2-shell-safety-and-ci-complet,unified-fault-injection-stubs-and-fa
 
   rust-linux:
     needs: [reuse, changes]
@@ -166,10 +191,14 @@ jobs:
           AC_TEST_CA: /tmp/ocserv-test/ca-cert.pem
           AC_TEST_USER: testuser
           AC_TEST_PASS: testpass
-        run: cargo test --features openconnect
+        run: |
+          cargo test --features openconnect
+          echo rust-tests-incl-libopenconnect-auth >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Timing and concurrency tests x10 (C-13, DESIGN §147.3)
         timeout-minutes: 4
-        run: scripts/timing-stress-test.sh --mode rust --runs 10
+        run: |
+          scripts/timing-stress-test.sh --mode rust --runs 10
+          echo timing-and-concurrency-tests-x10-c-1 >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: CLI behavior contract (wrong password / bogus cookie)
         # Tun-independent only: the correct-password case needs a tun
         # device, which this sandbox may deny (see DESIGN.md §16.3.1).
@@ -178,7 +207,9 @@ jobs:
           AC_TEST_URL: https://127.0.0.1:4443
           AC_TEST_CA: /tmp/ocserv-test/ca-cert.pem
           AC_TEST_USER: testuser
-        run: sudo -E core/scripts/cli-behavior-test.sh
+        run: |
+          sudo -E core/scripts/cli-behavior-test.sh
+          echo cli-behavior-contract-wrong-password >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Real ocserv vs mock CSTP gateway protocol parity (DESIGN §149, SIM-01)
         timeout-minutes: 5
         env:
@@ -186,7 +217,9 @@ jobs:
           AC_TEST_CA: /tmp/ocserv-test/ca-cert.pem
           AC_TEST_USER: testuser
           AC_TEST_PASS: testpass
-        run: sudo --preserve-env=AC_TEST_URL,AC_TEST_CA,AC_TEST_USER,AC_TEST_PASS python3 -I scripts/ocserv-parity-test.py --mode parity
+        run: |
+          sudo --preserve-env=AC_TEST_URL,AC_TEST_CA,AC_TEST_USER,AC_TEST_PASS python3 -I scripts/ocserv-parity-test.py --mode parity
+          echo real-ocserv-vs-mock-cstp-gateway-pro >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Egress gate harness (openconnect --script-tun through the gate, DESIGN §66.13)
         timeout-minutes: 6
         env:
@@ -195,6 +228,7 @@ jobs:
         run: |
           (cd core && cargo build --release --bin alwaysconnect-gate)
           sudo --preserve-env=AC_TEST_URL,AC_TEST_CA core/scripts/gate-harness.sh core/target/release/alwaysconnect-gate
+          echo egress-gate-harness-openconnect-scri >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Proxied TCP and UDP through real Linux TUN (DESIGN §95)
         timeout-minutes: 3
         run: |
@@ -204,18 +238,24 @@ jobs:
           trap 'sudo ip netns del "$ns"' EXIT
           sudo ip -n "$ns" link set lo up
           sudo ip netns exec "$ns" env GITHUB_ACTIONS=true core/target/debug/examples/proxy-tun-check
+          echo proxied-tcp-and-udp-through-real-lin >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: SOCKS5 interop with a reference server (Dante; password, UDP; DESIGN §69)
         timeout-minutes: 5
         run: |
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends dante-server
           sudo systemctl stop danted 2>/dev/null || true
           scripts/socks5-interop-test.sh
+          echo socks5-interop-with-a-reference-serv >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Managed proxy engine 7-protocol interop and patch tests (spec/sing-box-proxy.md)
         timeout-minutes: 8
         env:
           PROXY_ENGINE_STRICT_GO: '1'
           PROXY_ENGINE_RUN_TESTS: '1'
-        run: scripts/proxy-engine-interop-test.sh
+        run: |
+          scripts/proxy-engine-interop-test.sh
+          echo managed-proxy-engine-7-protocol-inte >> "$RUNNER_TEMP/ci-job-markers.txt"
+      - name: Verify job completion markers and counts
+        run: python3 -I scripts/ci-job-verify.py --job rust-linux --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected rust-tests-incl-libopenconnect-auth,timing-and-concurrency-tests-x10-c-1,cli-behavior-contract-wrong-password,real-ocserv-vs-mock-cstp-gateway-pro,egress-gate-harness-openconnect-scri,proxied-tcp-and-udp-through-real-lin,socks5-interop-with-a-reference-serv,managed-proxy-engine-7-protocol-inte
       - name: Stop test gateway
         if: always()
         run: sudo core/scripts/ocserv-test.sh stop
@@ -259,10 +299,9 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
       - name: Build (signing off — compile + link check only)
-        run: >-
-          xcodebuild -project AlwaysConnect.xcodeproj
-          -scheme AlwaysConnect -destination 'platform=macOS'
-          build CODE_SIGNING_ALLOWED=NO
+        run: |
+          xcodebuild -project AlwaysConnect.xcodeproj -scheme AlwaysConnect -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
+          echo build-signing-off-compile-link-check >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Save the Cargo cache (macos-release)
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v6
@@ -274,23 +313,38 @@ jobs:
             core/target
           key: cargo-macos-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-${{ github.sha }}
       - name: Gateway resolution XPC wiring (substitutes only)
-        run: scripts/gateway-resolution-test.sh
+        run: |
+          scripts/gateway-resolution-test.sh
+          echo gateway-resolution-xpc-wiring-substi >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Helper compatibility cache and read-only XPC cleanup
-        run: scripts/helper-installer-test.sh
+        run: |
+          scripts/helper-installer-test.sh
+          echo helper-compatibility-cache-and-read >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Protected login gateway preparation (loopback TLS)
-        run: scripts/login-gateway-test.sh
+        run: |
+          scripts/login-gateway-test.sh
+          echo protected-login-gateway-preparation >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: System roots CA bundle (Apple roots + admin-trusted System keychain CAs)
-        run: scripts/system-roots-test.sh
+        run: |
+          scripts/system-roots-test.sh
+          echo system-roots-ca-bundle-apple-roots-a >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Egress probe over a numeric peer with a DNS-name certificate
-        run: scripts/egress-peer-probe-test.sh
+        run: |
+          scripts/egress-peer-probe-test.sh
+          echo egress-probe-over-a-numeric-peer-wit >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Egress probe across Swift EgressProbe and Rust OneShotBridge (SOCKS5 + TLS)
-        run: scripts/egress-proxy-bridge-test.sh
+        run: |
+          scripts/egress-proxy-bridge-test.sh
+          echo egress-probe-across-swift-egressprob >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: DNS and fixed-address connectivity sampler (fixtures)
-        run: python3 core/scripts/connectivity-sample-test.py
+        run: |
+          python3 core/scripts/connectivity-sample-test.py
+          echo dns-and-fixed-address-connectivity-s >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Emergency recovery process stop and route plan (stubbed)
         run: |
           scripts/reset-network-test.sh
           scripts/recovery-shortcut-test.sh
+          echo emergency-recovery-process-stop-and >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Initialise default PF only on an empty CI runner
         run: |
           RULES=$(sudo -n /sbin/pfctl -s rules)
@@ -303,6 +357,7 @@ jobs:
           HELPER=$(find ~/Library/Developer/Xcode/DerivedData/AlwaysConnect-*/Build/Products/Debug -maxdepth 1 -name AlwaysConnectHelper -type f | head -1)
           test -n "$HELPER"
           scripts/pf-dns-uid-test.sh --ci "$HELPER"
+          echo kernel-dns-uid-barrier-isolated-loca >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Run Helper engine smoke test (no server)
         # Exercises spawn + stdin feed + Transient classification +
         # backoff + max-attempts, with no gateway and no tun device.
@@ -324,6 +379,7 @@ jobs:
           test "$RUN_EXIT" -eq 3
           echo "$OUT" | grep -q "STATE authenticating"
           echo "$OUT" | grep -q "TERMINAL attempts-exhausted"
+          echo run-helper-engine-smoke-test-no-serv >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Run Helper engine test (mock gateway auth + cookie reuse)
         # Full loop short of a real tunnel: the mock AnyConnect server
         # replays ocserv's real auth-form XML, issues a fixed test
@@ -385,6 +441,7 @@ jobs:
           ls -la /tmp/ac-engine-test/
           cat /tmp/ac-engine-test/session.json || echo "session.json missing"
           grep -q mockcookie123 /tmp/ac-engine-test/session.json
+          echo run-helper-engine-test-mock-gateway >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Run Helper engine test (established tunnel, drop, reconnect)
         # core/scripts/fake-openconnect.sh stands in for the CLI: it
         # runs the engine's own vpnc-script connect (test mode), stays
@@ -414,6 +471,7 @@ jobs:
           # Status notices may appear between reconnecting and tunnel-up.
           # Require that order without requiring adjacent output lines.
           echo "$OUT" | awk '/^STATE reconnecting 隧道断了，正在重连/ { seen = 1 } seen && /^STATE connected tunnel up/ { restored = 1 } END { exit !restored }'
+          echo run-helper-engine-test-established-t >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Run Helper (pf anchor smoke check)
         # The scheme also builds AlwaysConnectHelper (a plain tool, no
         # entitlements needed to run). Verify generation output, and
@@ -433,6 +491,7 @@ jobs:
             "$HELPER" generate-pf --phys en0 --tun utun5 --gateway 203.0.113.10 --allow 192.168.0.0/16 $C > /tmp/ac-pf.conf
             pfctl -n -a com.apple/300.AlwaysConnect -f /tmp/ac-pf.conf
           done
+          echo run-helper-pf-anchor-smoke-check >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Real pf keeps pre-existing loopback connections (split set)
         # DESIGN.md §26.8: the split set ends in a block; a stateful
         # lo0 pass cut openconnect's link to the relay on a real Mac.
@@ -441,6 +500,7 @@ jobs:
         run: |
           HELPER=$(find ~/Library/Developer/Xcode/DerivedData/AlwaysConnect-*/Build/Products/Debug -maxdepth 1 -name AlwaysConnectHelper -type f | head -1)
           sudo scripts/pf-loopback-test.sh "$HELPER"
+          echo real-pf-keeps-pre-existing-loopback >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Test vpnc-script branches (manual flag path)
         # The flag-path contract (DESIGN.md §16.4): disconnect
         # restores the local network ONLY when the engine's flag file
@@ -475,6 +535,7 @@ jobs:
           "$SCRIPT" pre-init
           "$SCRIPT" attempt-reconnect
           "$SCRIPT" bogus-reason
+          echo test-vpnc-script-branches-manual-fla >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Test vpnc-script route plan (stubbed system commands)
         # Stub the installed service, ifconfig and scutil. Check the hook
         # delegates before publishing DNS or reporting the tunnel as ready.
@@ -484,65 +545,110 @@ jobs:
           "$HELPER" dump-script > /tmp/ac-vpnc-plan.sh
           chmod +x /tmp/ac-vpnc-plan.sh
           core/scripts/vpnc-route-plan-test.sh /tmp/ac-vpnc-plan.sh
+          echo test-vpnc-script-route-plan-stubbed >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Quit cleanup (descendant processes, SIGTERM then SIGKILL)
         # Sources/Shared/ProcessSweep.swift against real local child
         # processes (DESIGN.md §23.11). The App's and the background
         # service's actual quit is Mac proof.
-        run: scripts/process-sweep-test.sh
+        run: |
+          scripts/process-sweep-test.sh
+          echo quit-cleanup-descendant-processes-si >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Background-service client check (same certificate only, DESIGN.md §36.3)
-        run: scripts/helper-client-test.sh
+        run: |
+          scripts/helper-client-test.sh
+          echo background-service-client-check-same >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Signed control channel and guarded recovery with simulated App state
-        run: scripts/control-test.sh
+        run: |
+          scripts/control-test.sh
+          echo signed-control-channel-and-guarded-r >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Administrator child authenticates its parent
-        run: scripts/admin-parent-test.sh
+        run: |
+          scripts/admin-parent-test.sh
+          echo administrator-child-authenticates-it >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Release signing keychain script (throwaway identity, no secrets; DESIGN §79.3)
-        run: scripts/release-keychain-test.sh
+        run: |
+          scripts/release-keychain-test.sh
+          echo release-signing-keychain-script-thro >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Boot staleness (no blocking set from an earlier boot)
         # Sources/Helper/BootSession.swift (DESIGN.md §23.12). The
         # real reboot is Mac proof.
-        run: scripts/boot-session-test.sh
+        run: |
+          scripts/boot-session-test.sh
+          echo boot-staleness-no-blocking-set-from >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Background-service uid ownership
-        run: scripts/helper-uid-test.sh
+        run: |
+          scripts/helper-uid-test.sh
+          echo background-service-uid-ownership >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Drop history (episodes, outcomes, retries, old records)
         # Sources/App/DropHistory.swift (DESIGN.md §21.22). What a real
         # drop records in the running App is Mac proof.
-        run: scripts/drop-history-test.sh
+        run: |
+          scripts/drop-history-test.sh
+          echo drop-history-episodes-outcomes-retri >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Approval card (when it shows, updates, finishes, hides)
         # Sources/App/ApprovalPromptTracker.swift (DESIGN.md §29). The
         # window on a real screen is Mac proof.
-        run: scripts/approval-prompt-test.sh
+        run: |
+          scripts/approval-prompt-test.sh
+          echo approval-card-when-it-shows-updates >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Other VPN / proxy notices (classification only)
         # Sources/App/NetworkNeighbors.swift (DESIGN.md §27.2).
-        run: scripts/neighbors-test.sh
+        run: |
+          scripts/neighbors-test.sh
+          echo other-vpn-proxy-notices-classificati >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Connections page classification and route lookup
         # Sources/Helper/Connections.swift (DESIGN.md §28.7).
-        run: scripts/connections-test.sh
+        run: |
+          scripts/connections-test.sh
+          echo connections-page-classification-and >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Privileged bundle verification and quoting (no administrator operation)
-        run: scripts/privileged-bundle-test.sh
+        run: |
+          scripts/privileged-bundle-test.sh
+          echo privileged-bundle-verification-and-q >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Third-party notices match Cargo.lock
         # THIRD_PARTY_NOTICES.md, third_party/rust-crates.txt (DESIGN.md §三十四).
-        run: scripts/make-rust-notices.sh --check
+        run: |
+          scripts/make-rust-notices.sh --check
+          echo third-party-notices-match-cargo-lock >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Own-connection self-check rule (give up after 30 s of silence)
         # Sources/App/ConnectionCheck.swift (DESIGN.md §26.11). The probes
         # and the automatic disconnect in the running App are Mac proof.
-        run: scripts/connection-check-test.sh
+        run: |
+          scripts/connection-check-test.sh
+          echo own-connection-self-check-rule-give >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Private settings IPC and process lifetime
-        run: scripts/settings-transport-test.sh
+        run: |
+          scripts/settings-transport-test.sh
+          echo private-settings-ipc-and-process-lif >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Installer version and final-copy policy (signature stub)
-        run: scripts/install-policy-test.sh
+        run: |
+          scripts/install-policy-test.sh
+          echo installer-version-and-final-copy-pol >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: DNS forwarder harness (domain split, loopback fake upstreams)
         # DESIGN.md §26.4: direct names asked of the local DNS and routed
         # before the answer, IPv4 only; other names to the tunnel's DNS
         # with server switching and TCP fallback. Real DNS is Mac proof.
-        run: scripts/dns-forwarder-test.sh
+        run: |
+          scripts/dns-forwarder-test.sh
+          echo dns-forwarder-harness-domain-split-l >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: DNS picker roles and measurements
-        run: scripts/dns-picker-test.sh
+        run: |
+          scripts/dns-picker-test.sh
+          echo dns-picker-roles-and-measurements >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Credential input line-break sanitization
-        run: scripts/credential-input-test.sh
+        run: |
+          scripts/credential-input-test.sh
+          echo credential-input-line-break-sanitiza >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Helper update single-flight deferral and auto-resume
-        run: scripts/helper-update-race-test.sh
+        run: |
+          scripts/helper-update-race-test.sh
+          echo helper-update-single-flight-deferral >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Unified background-service restart state re-read
-        run: scripts/service-restart-sync-test.sh
+        run: |
+          scripts/service-restart-sync-test.sh
+          echo unified-background-service-restart-s >> "$RUNNER_TEMP/ci-job-markers.txt"
+      - name: Verify job completion markers and counts
+        run: python3 -I scripts/ci-job-verify.py --job macos --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected build-signing-off-compile-link-check,gateway-resolution-xpc-wiring-substi,helper-compatibility-cache-and-read,protected-login-gateway-preparation,system-roots-ca-bundle-apple-roots-a,egress-probe-over-a-numeric-peer-wit,egress-probe-across-swift-egressprob,dns-and-fixed-address-connectivity-s,emergency-recovery-process-stop-and,kernel-dns-uid-barrier-isolated-loca,run-helper-engine-smoke-test-no-serv,run-helper-engine-test-mock-gateway,run-helper-engine-test-established-t,run-helper-pf-anchor-smoke-check,real-pf-keeps-pre-existing-loopback,test-vpnc-script-branches-manual-fla,test-vpnc-script-route-plan-stubbed,quit-cleanup-descendant-processes-si,background-service-client-check-same,signed-control-channel-and-guarded-r,administrator-child-authenticates-it,release-signing-keychain-script-thro,boot-staleness-no-blocking-set-from,background-service-uid-ownership,drop-history-episodes-outcomes-retri,approval-card-when-it-shows-updates,other-vpn-proxy-notices-classificati,connections-page-classification-and,privileged-bundle-verification-and-q,third-party-notices-match-cargo-lock,own-connection-self-check-rule-give,private-settings-ipc-and-process-lif,installer-version-and-final-copy-pol,dns-forwarder-harness-domain-split-l,dns-picker-roles-and-measurements,credential-input-line-break-sanitiza,helper-update-single-flight-deferral,unified-background-service-restart-s
 
   # Script harnesses that build what they need themselves (cargo +
   # swiftc); split from `macos` so the slow ones run in parallel.
@@ -569,7 +675,9 @@ jobs:
           restore-keys: cargo-macos-debug-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/Cargo.lock') }}-
       - name: Rust tests (macOS, default features)
         working-directory: core
-        run: cargo test
+        run: |
+          cargo test
+          echo rust-tests-macos-default-features >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Kernel route ownership, loopback reconnection and floating pf states
         timeout-minutes: 2
         working-directory: core
@@ -587,14 +695,18 @@ jobs:
           sudo env GITHUB_ACTIONS=true "$test_bin" route_owner::proxy::tests::runner_proxy_routes_survive_interface_loss_as_rejects --exact --ignored
           sudo env GITHUB_ACTIONS=true "$test_bin" reroute::tests::runner_local_tcp_and_udp_cut --exact --ignored
           sudo env GITHUB_ACTIONS=true "$test_bin" pf_verify::tests::runner_real_floating_state_flush --exact --ignored
+          echo kernel-route-ownership-loopback-reco >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Proxied TCP and UDP through real macOS utun (DESIGN §95)
         timeout-minutes: 3
         run: |
           (cd core && cargo build --example proxy-tun-check)
           sudo env GITHUB_ACTIONS=true core/target/debug/examples/proxy-tun-check
+          echo proxied-tcp-and-udp-through-real-mac >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Proxy tunnel works when PF is changed (DESIGN §95)
         timeout-minutes: 3
-        run: sudo env GITHUB_ACTIONS=true scripts/proxy-tun-pf-test.sh core/target/debug/examples/proxy-tun-check
+        run: |
+          sudo env GITHUB_ACTIONS=true scripts/proxy-tun-pf-test.sh core/target/debug/examples/proxy-tun-check
+          echo proxy-tunnel-works-when-pf-is-change >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Proxy-only lifecycle, managed proxy engine and exit protection through real utun (DESIGN §95)
         timeout-minutes: 6
         run: |
@@ -605,20 +717,33 @@ jobs:
             AC_PROXY_ENGINE_BIN=/tmp/proxy-engine-bundle/bin/alwaysconnect-proxy \
             AC_PROXY_TEST_SERVER=/tmp/proxy-engine-server \
             scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-only-check
+          echo proxy-only-lifecycle-managed-proxy-e >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Background-service lifecycle (session harness, pfctl stand-in)
         # HelperSession + the network guard + engine with a logging pfctl
         # stub and fake-openconnect (DESIGN.md §二十五): every
         # disconnect/release path gives pf back. Real pf is Mac proof.
-        run: scripts/session-test.sh
+        run: |
+          scripts/session-test.sh
+          echo background-service-lifecycle-session >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Timing and concurrency session scenarios x10 (C-13, DESIGN §147.3)
         timeout-minutes: 5
-        run: scripts/timing-stress-test.sh --mode swift --runs 10
+        run: |
+          scripts/timing-stress-test.sh --mode swift --runs 10
+          echo timing-and-concurrency-session-scena >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: State x event orchestration matrix (C-04, DESIGN §146.1)
-        run: scripts/state-matrix-test.sh
+        run: |
+          scripts/state-matrix-test.sh
+          echo state-x-event-orchestration-matrix-c >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Upgrade while connected+egress and mixed App/Helper compatibility (C-06, DESIGN §146.3)
-        run: scripts/upgrade-compat-test.sh
+        run: |
+          scripts/upgrade-compat-test.sh
+          echo upgrade-while-connected-egress-and-m >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: State x event remaining matrix (C-04 rest, DESIGN §146.1)
-        run: scripts/state-matrix-rest-test.sh
+        run: |
+          scripts/state-matrix-rest-test.sh
+          echo state-x-event-remaining-matrix-c-04 >> "$RUNNER_TEMP/ci-job-markers.txt"
+      - name: Verify job completion markers and counts
+        run: python3 -I scripts/ci-job-verify.py --job macos-harness --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected rust-tests-macos-default-features,kernel-route-ownership-loopback-reco,proxied-tcp-and-udp-through-real-mac,proxy-tunnel-works-when-pf-is-change,proxy-only-lifecycle-managed-proxy-e,background-service-lifecycle-session,timing-and-concurrency-session-scena,state-x-event-orchestration-matrix-c,upgrade-while-connected-egress-and-m,state-x-event-remaining-matrix-c-04
       - name: Save the Cargo cache (macos-debug)
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v6
@@ -656,84 +781,133 @@ jobs:
       - name: Update check (GitHub releases list, local fake server)
         # Sources/App/UpdateChecker.swift + core update_check (DESIGN.md
         # §三十三). The real GitHub answer and the panel notice are Mac proof.
-        run: scripts/update-check-test.sh
+        run: |
+          scripts/update-check-test.sh
+          echo update-check-github-releases-list-lo >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Production test-env isolation and install.sh env whitelist
-        run: scripts/env-isolation-test.sh
+        run: |
+          scripts/env-isolation-test.sh
+          echo production-test-env-isolation-and-in >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Private descriptor creation and explicit child IO
-        run: scripts/private-descriptors-test.sh
+        run: |
+          scripts/private-descriptors-test.sh
+          echo private-descriptor-creation-and-expl >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Diagnostics file names no VPN (DESIGN.md §36.3)
-        run: scripts/diagnostics-redaction-test.sh
+        run: |
+          scripts/diagnostics-redaction-test.sh
+          echo diagnostics-file-names-no-vpn-design >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Clean uninstall (fake file system, commands logged)
         # scripts/uninstall.sh (DESIGN.md §31): what goes, what stays
         # (Cisco, foreign bundles), the from-App detach and wait. The real
         # removal and network restore on a Mac are Mac proof.
-        run: scripts/uninstall-test.sh
+        run: |
+          scripts/uninstall-test.sh
+          echo clean-uninstall-fake-file-system-com >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Network recovery fallback installation (stub launchctl)
-        run: scripts/network-fallback-test.sh
+        run: |
+          scripts/network-fallback-test.sh
+          echo network-recovery-fallback-installati >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Sleep, dark-wake, and clock-rollback contract (SIM-04)
-        run: scripts/sleep-wake-test.sh
+        run: |
+          scripts/sleep-wake-test.sh
+          echo sleep-dark-wake-and-clock-rollback-c >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Quit from any caller (terminateLater from main-queue blocks)
         # Sources/App/AppQuit.swift (DESIGN.md §37): the uninstall from
         # Settings and the one-click update quit from inside main-queue
         # blocks. The real quit on a Mac is Mac proof.
-        run: scripts/quit-test.sh
+        run: |
+          scripts/quit-test.sh
+          echo quit-from-any-caller-terminatelater >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Signal, notification, wake and NWPathMonitor matrix coverage
-        run: scripts/signal-and-notify-matrix-test.sh
+        run: |
+          scripts/signal-and-notify-matrix-test.sh
+          echo signal-notification-wake-and-nwpathm >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: One-line installer (install.sh, local fake releases)
         # DESIGN.md §三十五: release choice, checksum, refusals, replace,
         # stage-then-install, quarantine cleared. Quitting a real running
         # App and the real GitHub download are Mac proof.
-        run: scripts/install-test.sh
+        run: |
+          scripts/install-test.sh
+          echo one-line-installer-install-sh-local >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Split list rules (domains, geosite, geoip, networks; bundled data)
         # Sources/App/ListRules.swift with Sources/App/GeoData (DESIGN.md §26.13).
-        run: scripts/list-rules-test.sh
+        run: |
+          scripts/list-rules-test.sh
+          echo split-list-rules-domains-geosite-geo >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Saved App settings through nine managed proxy entrances (loopback)
         timeout-minutes: 10
         env:
           PROXY_ENGINE_STRICT_GO: '1'
           PROXY_ENGINE_RUN_TESTS: '1'
-        run: scripts/proxy-engine-interop-test.sh
+        run: |
+          scripts/proxy-engine-interop-test.sh
+          echo saved-app-settings-through-nine-mana >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Guest test-only sing-box server staging and HY2 loopback (no VM)
         timeout-minutes: 5
-        run: python3 -B scripts/vm-tests/test_proxy_server_staging.py -v
+        run: |
+          python3 -B scripts/vm-tests/test_proxy_server_staging.py -v
+          echo guest-test-only-sing-box-server-stag >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Proxy engine install rollback and legacy cleanup (stub launchctl)
-        run: scripts/service-swap-test.sh
+        run: |
+          scripts/service-swap-test.sh
+          echo proxy-engine-install-rollback-and-le >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Configuration sharing (export, import, undo; stand-in service and keychain)
         # Sources/App/ConfigShare.swift with the Rust core (DESIGN.md §七十五), in a
         # settings suite of its own. Two Macs sharing a real file are Mac proof (L36).
-        run: scripts/config-share-test.sh
+        run: |
+          scripts/config-share-test.sh
+          echo configuration-sharing-export-import >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: One keychain item for every secret (in-memory stand-in)
         # Sources/App/KeychainStore.swift (DESIGN.md §69.19): older items copied
         # in once, a refused vault never overwritten. No real keychain is touched.
-        run: scripts/secret-vault-test.sh
+        run: |
+          scripts/secret-vault-test.sh
+          echo one-keychain-item-for-every-secret-i >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Site-list updates (synthetic releases on a local feed)
         # Sources/App/GeoUpdater.swift (DESIGN.md §66.30): hash, catalogue and
         # lists-in-use checks, no download for an unchanged release. The real
         # GitHub release download is Mac proof.
-        run: scripts/geo-update-test.sh
+        run: |
+          scripts/geo-update-test.sh
+          echo site-list-updates-synthetic-releases >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: On-demand policy, connection orchestration and proxy startup recovery
-        run: scripts/on-demand-test.sh
+        run: |
+          scripts/on-demand-test.sh
+          echo on-demand-policy-connection-orchestr >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Egress notification actions and recovery (mock settings and delivery)
-        run: scripts/egress-notification-test.sh
+        run: |
+          scripts/egress-notification-test.sh
+          echo egress-notification-actions-and-reco >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Slow-pfctl overlap matrix (CI representative subset, DESIGN §145)
         timeout-minutes: 5
-        run: scripts/overlap-matrix-test.sh --profile ci --jobs 4
+        run: |
+          scripts/overlap-matrix-test.sh --profile ci --jobs 4
+          echo slow-pfctl-overlap-matrix-ci-represe >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Fault injection C-02/C-03 core flows (CI representative subset with fake route table, DESIGN §145.2)
         timeout-minutes: 16
         run: |
           CORE_FLOWS="connect-disconnect,routes-direct-lifecycle,drop-toggle,proxy-only-lifecycle"
           scripts/fault-injection-c02-test.sh --profile ci --jobs 4 --flow "$CORE_FLOWS"
           scripts/fault-injection-c03-test.sh --profile ci --jobs 4 --no-build --flow "$CORE_FLOWS"
+          echo fault-injection-c-02-c-03-core-flows >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Persisted-file seven-fault matrix (C-05, DESIGN §146.2)
-        run: scripts/persisted-files-test.sh
+        run: |
+          scripts/persisted-files-test.sh
+          echo persisted-file-seven-fault-matrix-c >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Historical release settings migration fixtures (C-06, DESIGN §146.3)
-        run: scripts/upgrade-migration-test.sh
+        run: |
+          scripts/upgrade-migration-test.sh
+          echo historical-release-settings-migratio >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Emergency recovery and uninstall fault injection (DESIGN §145.4)
         timeout-minutes: 25
-        run: EMERGENCY_FAULT_JOBS=4 scripts/emergency-fault-test.sh
+        run: |
+          EMERGENCY_FAULT_JOBS=4 scripts/emergency-fault-test.sh
+          echo emergency-recovery-and-uninstall-fau >> "$RUNNER_TEMP/ci-job-markers.txt"
 
   # Real openconnect against the mock gateway; needs the Xcode-built
   # background service, so it builds it too.
+      - name: Verify job completion markers and counts
+        run: python3 -I scripts/ci-job-verify.py --job macos-harness-2 --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected update-check-github-releases-list-lo,production-test-env-isolation-and-in,private-descriptor-creation-and-expl,diagnostics-file-names-no-vpn-design,clean-uninstall-fake-file-system-com,network-recovery-fallback-installati,sleep-dark-wake-and-clock-rollback-c,quit-from-any-caller-terminatelater,signal-notification-wake-and-nwpathm,one-line-installer-install-sh-local,split-list-rules-domains-geosite-geo,saved-app-settings-through-nine-mana,guest-test-only-sing-box-server-stag,proxy-engine-install-rollback-and-le,configuration-sharing-export-import,one-keychain-item-for-every-secret-i,site-list-updates-synthetic-releases,on-demand-policy-connection-orchestr,egress-notification-actions-and-reco,slow-pfctl-overlap-matrix-ci-represe,fault-injection-c-02-c-03-core-flows,persisted-file-seven-fault-matrix-c,historical-release-settings-migratio,emergency-recovery-and-uninstall-fau
   macos-openconnect:
     needs: [reuse, changes]
     if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.code == 'true' }}
@@ -741,7 +915,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Mock CSTP gateway protocol (loopback TLS, no tunnel device)
-        run: python3 -I scripts/mock-cstp-gateway-test.py
+        run: |
+          python3 -I scripts/mock-cstp-gateway-test.py
+          echo mock-cstp-gateway-protocol-loopback >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Restore the Cargo cache (macos-release)
         # Main's last run warms it; pull requests only read it (§82.4).
         uses: actions/cache/restore@v6
@@ -761,10 +937,9 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
       - name: Build (signing off — compile + link check only)
-        run: >-
-          xcodebuild -project AlwaysConnect.xcodeproj
-          -scheme AlwaysConnect -destination 'platform=macOS'
-          build CODE_SIGNING_ALLOWED=NO
+        run: |
+          xcodebuild -project AlwaysConnect.xcodeproj -scheme AlwaysConnect -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
+          echo build-signing-off-compile-link-check >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Install openconnect
         # approval-wait-test.sh skips without openconnect on PATH; the
         # bundle step copies Homebrew's build. Fail here instead.
@@ -778,14 +953,18 @@ jobs:
         run: |
           HELPER=$(find ~/Library/Developer/Xcode/DerivedData/AlwaysConnect-*/Build/Products/Debug -maxdepth 1 -name AlwaysConnectHelper -type f | head -1)
           scripts/approval-wait-test.sh "$HELPER"
+          echo own-connection-phone-approval-wait-r >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Mock CSTP gateway contract with real openconnect (DESIGN §149, SIM-01)
         timeout-minutes: 5
-        run: python3 -I scripts/ocserv-parity-test.py --mode mock-only
+        run: |
+          python3 -I scripts/ocserv-parity-test.py --mode mock-only
+          echo mock-cstp-gateway-contract-with-real >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Gateway behavior profiles and unrecognized variants (DESIGN §149, SIM-02)
         timeout-minutes: 6
         run: |
           HELPER=$(find ~/Library/Developer/Xcode/DerivedData/AlwaysConnect-*/Build/Products/Debug -maxdepth 1 -name AlwaysConnectHelper -type f | head -1)
           scripts/gateway-profiles-test.sh "$HELPER"
+          echo gateway-behavior-profiles-and-unreco >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Bundled openconnect is self-contained and works through the relay
         # DESIGN.md §27.3: the App ships openconnect with its libraries,
         # relinked to load only from the bundle (the script fails on any
@@ -796,10 +975,15 @@ jobs:
           scripts/bundle-openconnect.sh /tmp/oc-bundle
           /tmp/oc-bundle/bin/openconnect --version | head -1
           ALWAYSCONNECT_TEST_OPENCONNECT=/tmp/oc-bundle/bin/openconnect scripts/relay-test.sh "$HELPER"
+          echo bundled-openconnect-is-self-containe >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Connections settings scroll and resize (sample data)
-        run: scripts/connections-ui-test.sh
+        run: |
+          scripts/connections-ui-test.sh
+          echo connections-settings-scroll-and-resi >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Four-surface display consistency across all 12 states (C-15, DESIGN §146.5)
-        run: scripts/display-consistency-test.sh
+        run: |
+          scripts/display-consistency-test.sh
+          echo four-surface-display-consistency-acr >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Certificate relay harness (mock gateway demanding a client certificate)
         # Sources/App/CertificateRelay.swift with test certificates only
         # (DESIGN.md §二十三): CSTP reassembly, one TLS record per packet
@@ -812,12 +996,15 @@ jobs:
           HELPER=$(find ~/Library/Developer/Xcode/DerivedData/AlwaysConnect-*/Build/Products/Debug -maxdepth 1 -name AlwaysConnectHelper -type f | head -1)
           test -n "$HELPER"
           scripts/relay-test.sh "$HELPER"
+          echo certificate-relay-harness-mock-gatew >> "$RUNNER_TEMP/ci-job-markers.txt"
 
   # Intel Macs (DESIGN.md §七十九): the x86_64 App built natively on an
   # Intel runner with the openconnect the Intel package ships, then the
   # whole local check suite, real pf, and the bundle's architecture.
   # Install the same pinned Intel bottles as the release job, before the
   # version tag is pushed (DESIGN.md §79.2).
+      - name: Verify job completion markers and counts
+        run: python3 -I scripts/ci-job-verify.py --job macos-openconnect --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected mock-cstp-gateway-protocol-loopback,build-signing-off-compile-link-check,own-connection-phone-approval-wait-r,mock-cstp-gateway-contract-with-real,gateway-behavior-profiles-and-unreco,bundled-openconnect-is-self-containe,connections-settings-scroll-and-resi,four-surface-display-consistency-acr,certificate-relay-harness-mock-gatew
   macos-intel:
     needs: [reuse, changes]
     if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.intel == 'true' }}
@@ -839,19 +1026,28 @@ jobs:
           scripts/install-openconnect.sh
       - name: Rust tests (x86_64; socket table layout, gate, relay)
         working-directory: core
-        run: cargo test
+        run: |
+          cargo test
+          echo rust-tests-x86-64-socket-table-layou >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Build the x86_64 App and run every local check
         # Checks run side by side, one worker per core (DESIGN §八十二); Intel
         # now runs 70+ harnesses including C-04/C-05/C-06/SIM-01/SIM-02/proxy-engine.
         timeout-minutes: 85
-        run: scripts/build-local.sh --tests
+        run: |
+          set -o pipefail
+          scripts/build-local.sh --tests | tee "$RUNNER_TEMP/local-checks.log"
+          grep -q '^LOCAL_CHECKS_COMPLETE ' "$RUNNER_TEMP/local-checks.log"
+          echo build-the-x86-64-app-and-run-every-l >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Every program and library is x86_64, self-contained, GnuTLS with DTLS
-        run: scripts/check-app-bundle.sh .local-build/AlwaysConnect.app x86_64
+        run: |
+          scripts/check-app-bundle.sh .local-build/AlwaysConnect.app x86_64
+          echo every-program-and-library-is-x86-64 >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Bundled openconnect logs in through the relay (mock gateway)
         timeout-minutes: 8
         run: |
           ALWAYSCONNECT_TEST_OPENCONNECT="$PWD/.local-build/AlwaysConnect.app/Contents/Resources/openconnect/bin/openconnect" \
             scripts/relay-test.sh "$PWD/.local-build/AlwaysConnectHelper"
+          echo bundled-openconnect-logs-in-through >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Initialise default PF only on an empty CI runner
         run: |
           RULES=$(sudo -n /sbin/pfctl -s rules)
@@ -863,6 +1059,7 @@ jobs:
         run: |
           scripts/pf-dns-uid-test.sh --ci "$PWD/.local-build/AlwaysConnectHelper"
           sudo scripts/pf-loopback-test.sh "$PWD/.local-build/AlwaysConnectHelper"
+          echo real-pf-on-intel-dns-uid-barrier-loo >> "$RUNNER_TEMP/ci-job-markers.txt"
       - name: Proxy-only through real utun with bundled x86_64 managed proxy engine (DESIGN §95)
         timeout-minutes: 8
         run: |
@@ -873,11 +1070,14 @@ jobs:
             AC_PROXY_ENGINE_BIN="$PWD/.local-build/AlwaysConnect.app/Contents/Resources/proxy-engine/bin/alwaysconnect-proxy" \
             AC_PROXY_TEST_SERVER=/tmp/proxy-engine-server-x86_64 \
             scripts/proxy-redirect-test.sh core/target/debug/examples/proxy-only-check
+          echo proxy-only-through-real-utun-with-bu >> "$RUNNER_TEMP/ci-job-markers.txt"
 
   # Real macOS OS version & architecture install/tunnel/pf/uninstall E2E
   # (DESIGN §149, C-14, HWR-01..HWR-03, N1..N6): runs on macos-15 (ARM64),
   # macos-15-intel (x86_64), and macos-26 (ARM64) with an ephemeral
   # self-signed certificate created and destroyed within the job.
+      - name: Verify job completion markers and counts
+        run: python3 -I scripts/ci-job-verify.py --job macos-intel --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected rust-tests-x86-64-socket-table-layou,build-the-x86-64-app-and-run-every-l,every-program-and-library-is-x86-64,bundled-openconnect-logs-in-through,real-pf-on-intel-dns-uid-barrier-loo,proxy-only-through-real-utun-with-bu --require-line "$RUNNER_TEMP/local-checks.log:LOCAL_CHECKS_COMPLETE"
   macos-15-e2e:
     needs: [reuse, changes]
     if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' && needs.changes.outputs.os_e2e == 'true' }}
@@ -894,7 +1094,13 @@ jobs:
         run: brew install openconnect
       - name: Real macOS 15 ARM64 install, signed helper, CSTP utun, pf protection, proxy engine and uninstall
         timeout-minutes: 30
-        run: scripts/ci-macos-e2e-runner.sh
+        run: |
+          set -o pipefail
+          scripts/ci-macos-e2e-runner.sh | tee "$RUNNER_TEMP/e2e.log"
+          grep -q 'PASS \[7/7\]' "$RUNNER_TEMP/e2e.log"
+          echo real-macos-15-arm64-install-signed-h >> "$RUNNER_TEMP/ci-job-markers.txt"
+      - name: Verify job completion markers and counts
+        run: python3 -I scripts/ci-job-verify.py --job macos-15-e2e --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected real-macos-15-arm64-install-signed-h --require-line "$RUNNER_TEMP/e2e.log:PASS [7/7]"
 
   macos-15-intel-e2e:
     needs: [reuse, changes]
@@ -917,7 +1123,13 @@ jobs:
           scripts/install-openconnect.sh
       - name: Real macOS 15 Intel install, signed helper, CSTP utun, pf protection, proxy engine and uninstall
         timeout-minutes: 45
-        run: scripts/ci-macos-e2e-runner.sh
+        run: |
+          set -o pipefail
+          scripts/ci-macos-e2e-runner.sh | tee "$RUNNER_TEMP/e2e.log"
+          grep -q 'PASS \[7/7\]' "$RUNNER_TEMP/e2e.log"
+          echo real-macos-15-intel-install-signed-h >> "$RUNNER_TEMP/ci-job-markers.txt"
+      - name: Verify job completion markers and counts
+        run: python3 -I scripts/ci-job-verify.py --job macos-15-intel-e2e --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected real-macos-15-intel-install-signed-h --require-line "$RUNNER_TEMP/e2e.log:PASS [7/7]"
 
   macos-26-e2e:
     needs: [reuse, changes]
@@ -935,4 +1147,10 @@ jobs:
         run: brew install openconnect
       - name: Real macOS 26 ARM64 install, signed helper, CSTP utun, pf protection, proxy engine and uninstall
         timeout-minutes: 30
-        run: scripts/ci-macos-e2e-runner.sh
+        run: |
+          set -o pipefail
+          scripts/ci-macos-e2e-runner.sh | tee "$RUNNER_TEMP/e2e.log"
+          grep -q 'PASS \[7/7\]' "$RUNNER_TEMP/e2e.log"
+          echo real-macos-26-arm64-install-signed-h >> "$RUNNER_TEMP/ci-job-markers.txt"
+      - name: Verify job completion markers and counts
+        run: python3 -I scripts/ci-job-verify.py --job macos-26-e2e --markers "$RUNNER_TEMP/ci-job-markers.txt" --expected real-macos-26-arm64-install-signed-h --require-line "$RUNNER_TEMP/e2e.log:PASS [7/7]"

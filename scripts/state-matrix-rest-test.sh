@@ -10,7 +10,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 
 LIB="$ROOT/core/target/release/libalwaysconnect_core.a"
 (cd "$ROOT/core" && CARGO_BUILD_JOBS=4 nice -n 10 cargo build --release --quiet)
@@ -18,7 +19,7 @@ SOURCES=()
 for f in "$ROOT"/Sources/Helper/*.swift; do
     [ "$(basename "$f")" = HelperMain.swift ] || SOURCES+=("$f")
 done
-swiftc -O -parse-as-library -module-name StateMatrixRestHarness "${SOURCES[@]}" \
+swiftc -O -parse-as-library -module-name StateMatrixRestHarness ${SOURCES[@]+"${SOURCES[@]}"} \
     "$ROOT"/Sources/Shared/*.swift "$ROOT/core/scripts/StateMatrixRestHarness.swift" "$LIB" \
     -o "$WORK/harness" 2>&1 | grep -v "was built for newer 'macOS' version" || true
 [ -x "$WORK/harness" ] || { echo "FAIL build StateMatrixRestHarness"; exit 1; }
@@ -33,7 +34,7 @@ SCENARIOS=("$@")
 )
 
 FAILED=0
-for s in "${SCENARIOS[@]}"; do
+for s in ${SCENARIOS[@]+"${SCENARIOS[@]}"}; do
     if [ "$s" = "c04-rest-reset-and-uninstall" ]; then
         echo "== $s"
         # Part A: user.emergency_reset_script across 9 states (isolated reset-network.sh extraction).
@@ -124,3 +125,4 @@ PLIST
 done
 echo "state-matrix-rest-test failures: $FAILED"
 [ "$FAILED" -eq 0 ]
+DONE=1

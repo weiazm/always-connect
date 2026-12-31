@@ -4,7 +4,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 python3 - "$ROOT/scripts/reset-network.sh" "$WORK/reader.sh" <<'PY'
 from pathlib import Path
 import shlex, sys
@@ -961,3 +962,4 @@ PY
 )
 bash -n "$ROOT/scripts/reset-network.sh"
 echo 'PASS emergency recovery: process order, journal ownership, failure handling, root-private tmp, diskless bounded timeouts and shared PF preservation (stubbed)'
+DONE=1

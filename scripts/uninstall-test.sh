@@ -7,7 +7,8 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 UNINSTALL="$ROOT/scripts/uninstall.sh"
 WORK=$(mktemp -d /tmp/ac-uninstall-test.XXXXXX) || exit 1
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -509,5 +510,5 @@ PY
 [ $? -eq 0 ] && pass "timeout kills grandchildren, preserves partial output, leaves no orphan sleep/subshell (file + diskless)" || fail "timeout grandchild/output/orphan check"
 
 echo
-[ $FAILS = 0 ] && { echo "uninstall-test: all passed"; exit 0; }
+[ $FAILS = 0 ] && { echo "uninstall-test: all passed"; DONE=1; exit 0; }
 echo "uninstall-test: $FAILS failure(s)"; exit 1

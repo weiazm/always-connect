@@ -29,7 +29,8 @@ HELPER=${1:-$REPO/.local-build/AlwaysConnectHelper}
 [ -x "$HELPER" ] || { echo "FAIL build first (scripts/build-local.sh)"; exit 1; }
 command -v openconnect >/dev/null || { echo "SKIP no openconnect on PATH"; exit 0; }
 W=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$W"' EXIT
+DONE=0
+trap 'rc=$?; kill $(jobs -p) 2>/dev/null; rm -rf "$W"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 openssl req -x509 -newkey rsa:2048 -keyout "$W/ca-key.pem" -out "$W/ca.pem" -days 2 -nodes -subj "/CN=Mock Test CA" 2>/dev/null
 openssl req -newkey rsa:2048 -keyout "$W/key.pem" -out "$W/csr" -nodes -subj "/CN=localhost" 2>/dev/null
 printf "subjectAltName=IP:127.0.0.1,DNS:localhost" > "$W/ext"
@@ -105,7 +106,7 @@ run no-group 3 --groups & approval_pids+=("$!")
 run code-refusal 3 --question bare-refusal & approval_pids+=("$!")
 APPROVAL_MIN=60 run slow-bare-refusal 3 --question bare-refusal --approval-hold 6 & approval_pids+=("$!")
 setup_failed=0
-for pid in "${approval_pids[@]}"; do wait "$pid" || setup_failed=1; done
+for pid in ${approval_pids[@]+"${approval_pids[@]}"}; do wait "$pid" || setup_failed=1; done
 [ "$setup_failed" -eq 0 ] || exit 1
 
 check "approved: the held password shows as waiting for the phone" "$(has '^STATE awaiting-approval' approved)"
@@ -185,6 +186,7 @@ stops no-group '网关有多个登录组'
 grep -qE "246810|$WRONG|777001" "$W"/*.out && check "codes never in the output" no || check "codes never in the output" yes
 
 grep -q testpass "$W"/*.out && check "password never in the output" no || check "password never in the output" yes
-[ $FAILS -eq 0 ] || for f in "$W"/*.out; do echo "== $f"; grep -E '^(STATE|QUESTION|TERMINAL)' "$f"; done
+[ $FAILS -eq 0 ] || exit 1
+DONE=1 || for f in "$W"/*.out; do echo "== $f"; grep -E '^(STATE|QUESTION|TERMINAL)' "$f"; done
 echo "approval-wait FAILS=$FAILS"
 [ $FAILS -eq 0 ]

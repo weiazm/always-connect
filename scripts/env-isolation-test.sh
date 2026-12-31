@@ -6,7 +6,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 
 (cd "$ROOT/core" && cargo build --release --quiet)
 
@@ -27,7 +28,7 @@ COMMON_SOURCES=(
 )
 
 # Production-mode build (NO -D ALWAYSCONNECT_TEST_ENV, NO --features test-stubs).
-swiftc -O -parse-as-library "${COMMON_SOURCES[@]}" \
+swiftc -O -parse-as-library ${COMMON_SOURCES[@]+"${COMMON_SOURCES[@]}"} \
     -o "$WORK/prod-test" 2>&1 | awk '!/built for newer/'
 [ -x "$WORK/prod-test" ] || { echo "FAIL prod-test build"; exit 1; }
 
@@ -53,7 +54,8 @@ ALWAYSCONNECT_INSTALL_NO_OPEN="1" \
     "$WORK/prod-test"
 
 # Test-flag build: verifies 127.0.0.1 HTTP allowed only when opted in, external HTTP still refused.
-swiftc -O -D ALWAYSCONNECT_TEST_ENV -parse-as-library "${COMMON_SOURCES[@]}" \
+swiftc -O -D ALWAYSCONNECT_TEST_ENV -parse-as-library ${COMMON_SOURCES[@]+"${COMMON_SOURCES[@]}"} \
     -o "$WORK/flag-test" 2>&1 | awk '!/built for newer/'
 [ -x "$WORK/flag-test" ] || { echo "FAIL flag-test build"; exit 1; }
 "$WORK/flag-test"
+DONE=1

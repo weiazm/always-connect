@@ -153,6 +153,6 @@ LISTS=("$APP/Contents/Resources/openconnect/SOURCES" "$APP/Contents/Resources/pr
 if [ -n "${ALWAYSCONNECT_EXTRA_SOURCES:-}" ]; then
     LISTS+=("$ALWAYSCONNECT_EXTRA_SOURCES")
 fi
-"$ROOT/scripts/package-sources.sh" "$PLIST_VERSION" "${LISTS[@]}"
+"$ROOT/scripts/package-sources.sh" "$PLIST_VERSION" ${LISTS[@]+"${LISTS[@]}"}
 SRC_TAR="$ROOT/.local-build/AlwaysConnect-$PLIST_VERSION-third-party-sources.tar.gz"
 echo "next: gh release create $TAG \"$ZIP\" \"$ZIP.sha256\" \"$SRC_TAR\" (add --prerelease for a pre-release)"

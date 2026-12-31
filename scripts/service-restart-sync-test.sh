@@ -3,7 +3,8 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$work"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 
 python3 "$repo/core/scripts/service-restart-sync-fixture.py" "$repo" "$work/Client.swift"
 extra=()
@@ -17,3 +18,4 @@ swiftc -target "$(uname -m)-apple-macos15.0" -parse-as-library -module-name Serv
     "$work/Client.swift" ${extra[@]+"${extra[@]}"} "$repo/core/scripts/ServiceRestartSyncHarness.swift" \
     ${link_flags[@]+"${link_flags[@]}"} -o "$work/check"
 "$work/check"
+DONE=1

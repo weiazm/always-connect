@@ -34,7 +34,8 @@ case "$PROFILE" in
 esac
 
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 
 LIB="$ROOT/core/target/release/libalwaysconnect_core.a"
 if [ "$NO_BUILD" = "0" ] || [ ! -f "$LIB" ]; then
@@ -46,7 +47,7 @@ SOURCES=()
 for f in "$ROOT"/Sources/Helper/*.swift; do
     [ "$(basename "$f")" = HelperMain.swift ] || SOURCES+=("$f")
 done
-nice -n 10 swiftc -O -parse-as-library -module-name OverlapMatrixHarness "${SOURCES[@]}" \
+nice -n 10 swiftc -O -parse-as-library -module-name OverlapMatrixHarness ${SOURCES[@]+"${SOURCES[@]}"} \
     "$ROOT"/Sources/Shared/*.swift "$ROOT/core/scripts/OverlapMatrixHarness.swift" "$LIB" \
     -o "$WORK/harness" 2>&1 | grep -v "was built for newer 'macOS' version" || true
 [ -x "$WORK/harness" ] || { echo "FAIL build"; exit 1; }
@@ -67,7 +68,7 @@ if [ "$PROFILE" = "ci" ] && [ -z "$FILTER_PHASE" ] && [ -z "$FILTER_ACTION" ]; t
     CI_CELLS=()
     while IFS= read -r line; do
         [ -n "$line" ] && CI_CELLS+=("$line")
-    done < <(printf '%s\n' "${ALL_CELLS[@]}" | python3 -c '
+    done < <(printf '%s\n' ${ALL_CELLS[@]+"${ALL_CELLS[@]}"} | python3 -c '
 import sys
 cells = [line.strip().split(" ", 1) for line in sys.stdin if line.strip()]
 priority_actions = {"status", "disconnect", "drop-off", "connect-switch", "network-change"}
@@ -89,7 +90,7 @@ for idx, (p, a) in enumerate(cells):
 for p, a in chosen:
     print(f"{p} {a}")
 ')
-    ALL_CELLS=("${CI_CELLS[@]}")
+    ALL_CELLS=(${CI_CELLS[@]+"${CI_CELLS[@]}"})
 fi
 
 CELLS=()
@@ -97,18 +98,19 @@ if [ -n "$SHARD" ]; then
     K=${SHARD%%/*}
     N=${SHARD#*/}
     idx=0
-    for cell in "${ALL_CELLS[@]}"; do
+    for cell in ${ALL_CELLS[@]+"${ALL_CELLS[@]}"}; do
         if [ $(( idx % N + 1 )) -eq "$K" ]; then
             CELLS+=("$cell")
         fi
         idx=$((idx + 1))
     done
 else
-    CELLS=("${ALL_CELLS[@]}")
+    CELLS=(${ALL_CELLS[@]+"${ALL_CELLS[@]}"})
 fi
 
 if [ "$LIST_ONLY" = "1" ]; then
-    printf '%s\n' "${CELLS[@]}"
+    printf '%s\n' ${CELLS[@]+"${CELLS[@]}"}
+    DONE=1
     exit 0
 fi
 
@@ -145,7 +147,7 @@ run_cell() {
 
 STARTED=$(date +%s)
 for r in $(seq 1 "$REPEAT"); do
-    for cell in "${CELLS[@]}"; do
+    for cell in ${CELLS[@]+"${CELLS[@]}"}; do
         p=${cell%% *}
         a=${cell#* }
         while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 0.05; done
@@ -157,7 +159,7 @@ wait
 PASSED=0
 FAILED=0
 for r in $(seq 1 "$REPEAT"); do
-    for cell in "${CELLS[@]}"; do
+    for cell in ${CELLS[@]+"${CELLS[@]}"}; do
         p=${cell%% *}
         a=${cell#* }
         key="${r}_${p}__${a}"
@@ -172,3 +174,4 @@ done
 ELAPSED=$(( $(date +%s) - STARTED ))
 echo "overlap-matrix summary: total=$((PASSED + FAILED)) passed=$PASSED failed=$FAILED elapsed=${ELAPSED}s"
 [ "$FAILED" -eq 0 ]
+DONE=1

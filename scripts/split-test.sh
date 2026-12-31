@@ -63,7 +63,8 @@ fi
       sleep 3
   done ) &
 WD=$!
-trap 'kill $WD 2>/dev/null' EXIT
+DONE=0
+trap 'rc=$?; kill $WD 2>/dev/null; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 
 echo "== 1 connected"
 check "forwarder listens on 127.0.0.1:53" "$(lsof -nP -iUDP@127.0.0.1:53 2>/dev/null | grep -q . && echo yes || echo no)"
@@ -101,3 +102,5 @@ check "the listed site kept working during the drop ($direct_ok/$down)" "$([ $do
 check "session came back by itself" "$back"
 [ $back = yes ] || reset_now
 echo "split FAILS=$FAILS  (next: click 断开 in the panel, then: sudo scripts/split-test.sh --after-disconnect)"
+[ "$FAILS" = 0 ] || exit 1
+DONE=1

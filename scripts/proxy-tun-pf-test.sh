@@ -14,12 +14,17 @@ status() { "$PF" -s info 2>/dev/null | /usr/bin/awk '/^Status:/ { print $2 }'; }
 initial=$(status)
 [[ "$initial" == Enabled || "$initial" == Disabled ]]
 
+DONE=0
 restore() {
+    local rc=$?
+    set +e
     "$PF" -f /etc/pf.conf >/dev/null 2>&1
     case "$(status) $initial" in
         "Disabled Enabled") "$PF" -e >/dev/null 2>&1 ;;
         "Enabled Disabled") "$PF" -d >/dev/null 2>&1 ;;
     esac
+    [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1
+    exit "$rc"
 }
 trap restore EXIT
 
@@ -65,3 +70,4 @@ clear_children ""
 [[ "$(status)" == Enabled ]]
 echo "proxy TUN with PF child rules flushed"
 "$CHECK"
+DONE=1

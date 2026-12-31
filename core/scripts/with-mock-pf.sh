@@ -4,6 +4,10 @@
 set -eu
 [ "$(id -u)" != 0 ] || exit 77
 root=$(mktemp -d)
-trap 'rm -rf "$root"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$root"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 cp "$(dirname "$0")/fake-pfctl.sh" "$root/pfctl"
-ALWAYSCONNECT_TEST_ROOT="$root" "$@"
+child_rc=0
+ALWAYSCONNECT_TEST_ROOT="$root" "$@" || child_rc=$?
+DONE=1
+exit "$child_rc"

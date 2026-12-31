@@ -4,7 +4,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 
 # 1. alwaysconnect-gate SIGHUP / SIGINT / SIGTERM handler tests (Rust bin unit tests).
 (cd "$ROOT/core" && cargo test --bin alwaysconnect-gate signal_handler_sets_stop_on_sighup_sigint_and_sigterm --quiet)
@@ -69,8 +70,9 @@ for file in "$ROOT"/Sources/App/*.swift "$ROOT"/Sources/Shared/*.swift; do
     esac
 done
 swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library -module-name NotifyMatrixTest \
-    "${SOURCES[@]}" "$ROOT/core/scripts/NotifyMatrixTest.swift" \
+    ${SOURCES[@]+"${SOURCES[@]}"} "$ROOT/core/scripts/NotifyMatrixTest.swift" \
     "$ROOT/core/target/release/libalwaysconnect_core.a" \
     -o "$WORK/NotifyMatrixTest" 2>&1 | awk '!/was built for newer/'
 [ -x "$WORK/NotifyMatrixTest" ] || { echo "FAIL notify harness build"; exit 1; }
 "$WORK/NotifyMatrixTest"
+DONE=1

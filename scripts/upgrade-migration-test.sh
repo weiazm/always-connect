@@ -3,7 +3,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 (cd "$ROOT/core" && cargo build --release --quiet)
 sed 's/group\.com\.alwaysconnect\.app/com.example.alwaysconnect.upgrademigrationtest/g' \
     "$ROOT/Sources/Shared/Models.swift" > "$WORK/Models.swift"
@@ -18,8 +19,9 @@ swiftc -O -parse-as-library \
     "$ROOT/Sources/App/ProfileStore.swift" \
     "$ROOT/Sources/App/DropHistory.swift" \
     "$ROOT/Sources/App/CiscoProfiles.swift" \
-    "$WORK/Models.swift" "${SHARED[@]}" \
+    "$WORK/Models.swift" ${SHARED[@]+"${SHARED[@]}"} \
     "$ROOT/core/scripts/UpgradeMigrationTest.swift" \
     "$ROOT/core/target/release/libalwaysconnect_core.a" \
     -o "$WORK/test" 2>&1 | grep -v "built for newer" || true
 "$WORK/test" "$ROOT/core/scripts/fixtures/settings-migrations" "$WORK/settings-backup.json"
+DONE=1

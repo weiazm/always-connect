@@ -6,7 +6,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 SERVER=""
-trap '[ -n "$SERVER" ] && { kill "$SERVER" 2>/dev/null; wait "$SERVER" 2>/dev/null || true; }; rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; [ -n "$SERVER" ] && { kill "$SERVER" 2>/dev/null; wait "$SERVER" 2>/dev/null || true; }; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 cd "$ROOT"
 (cd core && cargo build --release --quiet)
 
@@ -56,7 +57,8 @@ for file in Sources/App/*.swift Sources/Shared/*.swift; do
         *) SOURCES+=("$file") ;;
     esac
 done
-swiftc -D ALWAYSCONNECT_TEST_ENV -target "$(uname -m)-apple-macos15.0" -parse-as-library -module-name GeoUpdateTest "${SOURCES[@]}" \
+swiftc -D ALWAYSCONNECT_TEST_ENV -target "$(uname -m)-apple-macos15.0" -parse-as-library -module-name GeoUpdateTest ${SOURCES[@]+"${SOURCES[@]}"} \
     core/scripts/GeoUpdateTest.swift core/target/release/libalwaysconnect_core.a \
     -o "$WORK/GeoUpdateTest" > "$WORK/swift.log" 2>&1 || { cat "$WORK/swift.log"; exit 1; }
 ALWAYSCONNECT_GEO_DIR="$WORK/geo" ALWAYSCONNECT_GEO_FEED="http://127.0.0.1:$PORT" "$WORK/GeoUpdateTest" "$WORK/feed"
+DONE=1

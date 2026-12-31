@@ -26,9 +26,14 @@ W=$(mktemp -d /tmp/ac-relay.XXXXXX)
 # The relay's log goes here, not into the user's ~/Library/Logs.
 export ALWAYSCONNECT_RELAY_LOG="$W/relay.log"
 PIDS=()
+DONE=0
 cleanup() {
+    local rc=$?
+    set +e
     for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
     rm -rf "$W"
+    [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1
+    exit "$rc"
 }
 trap cleanup EXIT
 FAILS=0
@@ -90,7 +95,7 @@ start_relay() { # listen upstream [identity.p12 [renewal.p12 [mode]]] -> sets RE
     RELAY_PID=$!
     PIDS+=($RELAY_PID)
     for _ in $(seq 1 40); do grep -q "^READY\|^SKIP" "$W/relay-$1.out" && break; sleep 0.25; done
-    if grep -q "^SKIP" "$W/relay-$1.out"; then echo "SKIP relay: $(cat "$W/relay-$1.out")"; exit 0; fi
+    if grep -q "^SKIP" "$W/relay-$1.out"; then echo "SKIP relay: $(cat "$W/relay-$1.out")"; DONE=1; exit 0; fi
     read -r _ RELAY_IP RELAY_PIN < <(grep "^READY" "$W/relay-$1.out")
     [ -n "${RELAY_PIN:-}" ] || { echo "FAIL relay start: $(cat "$W/relay-$1.out")"; exit 1; }
 }
@@ -273,4 +278,5 @@ grep -q "credential password" "$W/direct.out" && ! grep -q mockcookie123 "$W/dir
     pass "without the relay the gateway refuses openconnect" || fail "direct login unexpectedly worked"
 
 echo "relay FAILS=$FAILS"
-[ "$FAILS" = 0 ]
+[ "$FAILS" = 0 ] || exit 1
+DONE=1

@@ -3,7 +3,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 
 LIB="$ROOT/core/target/release/libalwaysconnect_core.a"
 (cd "$ROOT/core" && cargo build --release --quiet)
@@ -11,7 +12,7 @@ SOURCES=()
 for f in "$ROOT"/Sources/Helper/*.swift; do
     [ "$(basename "$f")" = HelperMain.swift ] || SOURCES+=("$f")
 done
-swiftc -O -parse-as-library -module-name UpgradeCompatHarness "${SOURCES[@]}" \
+swiftc -O -parse-as-library -module-name UpgradeCompatHarness ${SOURCES[@]+"${SOURCES[@]}"} \
     "$ROOT"/Sources/Shared/*.swift "$ROOT/core/scripts/UpgradeCompatHarness.swift" "$LIB" \
     -o "$WORK/harness" 2>&1 | grep -v "was built for newer 'macOS' version" || true
 [ -x "$WORK/harness" ] || { echo "FAIL build"; exit 1; }
@@ -24,7 +25,7 @@ SCENARIOS=(
 )
 
 FAILED=0
-for s in "${SCENARIOS[@]}"; do
+for s in ${SCENARIOS[@]+"${SCENARIOS[@]}"}; do
     T="$WORK/$s"
     mkdir -p "$T"
     cp "$ROOT/core/scripts/fake-pfctl.sh" "$T/pfctl"
@@ -39,3 +40,4 @@ for s in "${SCENARIOS[@]}"; do
 done
 echo "upgrade-compat-test failures: $FAILED"
 [ "$FAILED" -eq 0 ]
+DONE=1

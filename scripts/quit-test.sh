@@ -8,7 +8,8 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 swiftc -O -parse-as-library "$ROOT/Sources/App/AppQuit.swift" "$ROOT/core/scripts/QuitTest.swift" -o "$WORK/quit-test" 2>&1 \
     | grep -v "built for newer" || true
 [ -x "$WORK/quit-test" ] || { echo "FAIL build"; exit 1; }
@@ -27,3 +28,4 @@ run background exits
 run direct exits
 run plain-gcd hangs
 [ $FAILS = 0 ] && echo "quit: all passed" || { echo "quit: $FAILS failed"; exit 1; }
+DONE=1

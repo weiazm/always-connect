@@ -3,7 +3,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 cd "$WORK"
 swiftc -D EGRESS_PROBE_TEST -parse-as-library "$ROOT/Sources/Helper/EgressProbe.swift" \
     "$ROOT/core/scripts/EgressPeerProbeHarness.swift" -o probe
@@ -84,3 +85,4 @@ assert "prod-lo0.example.invalid" in names
 assert not any(n.startswith("blocked-") for n in names)
 print("PASS numeric peer retains the original TLS identity and HTTP Host; production lo0 guard restricts to 127.0.0.1")
 PY
+DONE=1

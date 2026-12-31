@@ -16,7 +16,8 @@ SERVER=""
 . "$ROOT/scripts/lib-test-identity.sh"
 # The scratch defaults suite's emptied plist file stays behind otherwise.
 SUITE_PLIST="$HOME/Library/Preferences/com.alwaysconnect.update-install-test.plist"
-trap '[ -n "$SERVER" ] && kill $SERVER 2>/dev/null; test_identity_cleanup; defaults delete com.alwaysconnect.update-install-test >/dev/null 2>&1 || true; rm -f "$SUITE_PLIST"; rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; [ -n "$SERVER" ] && kill $SERVER 2>/dev/null; test_identity_cleanup; defaults delete com.alwaysconnect.update-install-test >/dev/null 2>&1 || true; rm -f "$SUITE_PLIST"; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 FAILS=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
@@ -352,3 +353,4 @@ if ls -d "${TMPDIR:-/tmp}"/alwaysconnect-install.* >/dev/null 2>&1; then
 else pass no-scratch-left; fi
 
 [ "$FAILS" = 0 ] && echo "install-test: all passed" || { echo "install-test: $FAILS failed"; exit 1; }
+DONE=1

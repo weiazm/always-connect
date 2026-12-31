@@ -24,7 +24,8 @@ if security find-identity -p codesigning | grep -q "\"$NAME\""; then
 fi
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$TMP"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 cat >"$TMP/cert.cnf" <<EOF
 [req]
 distinguished_name=dn
@@ -47,3 +48,4 @@ openssl pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
     -out "$TMP/id.p12" -passout pass:import
 security import "$TMP/id.p12" -P import -T /usr/bin/codesign
 security find-identity -p codesigning | grep "\"$NAME\""
+DONE=1

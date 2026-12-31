@@ -4,7 +4,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 SUPPORT="$WORK/Application Support/AlwaysConnect"
 FALLBACK_DIR="$SUPPORT/network-fallback"
 FALLBACK_LABEL=com.alwaysconnect.app.network-fallback
@@ -24,7 +25,7 @@ install() {
             *) args+=("$1"); shift ;;
         esac
     done
-    /usr/bin/install "${args[@]}"
+    /usr/bin/install ${args[@]+"${args[@]}"}
 }
 chown() {
     if [ "$1" = "-R" ]; then [ "$2" = "root:wheel" ]; else [ "$1" = "root:wheel" ]; fi
@@ -110,3 +111,4 @@ for path in files:
 assert checked >= 5, f"expected at least 5 static codesign requirements, found {checked}"
 print(f"PASS verified {checked} static codesign -R requirements with /usr/bin/csreq")
 PY
+DONE=1

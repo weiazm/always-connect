@@ -47,9 +47,9 @@ for line in sys.stdin:
 
     local i
     for i in $(seq 1 "$RUNS"); do
-        if ! "$bin" --quiet "${filters[@]}" >/dev/null 2>&1; then
+        if ! "$bin" --quiet ${filters[@]+"${filters[@]}"} >/dev/null 2>&1; then
             echo "FAIL timing-stress (rust) on run $i/$RUNS:" >&2
-            "$bin" "${filters[@]}" || true
+            "$bin" ${filters[@]+"${filters[@]}"} || true
             exit 1
         fi
     done
@@ -70,7 +70,7 @@ run_swift() {
     for f in "$ROOT"/Sources/Helper/*.swift; do
         [ "$(basename "$f")" = HelperMain.swift ] || sources+=("$f")
     done
-    swiftc -O -parse-as-library -module-name SessionHarness "${sources[@]}" \
+    swiftc -O -parse-as-library -module-name SessionHarness ${sources[@]+"${sources[@]}"} \
         "$ROOT"/Sources/Shared/*.swift "$ROOT/core/scripts/SessionHarness.swift" "$lib" \
         -o "$work/harness" 2>&1 | grep -v "was built for newer 'macOS' version" || true
     [ -x "$work/harness" ] || { echo "FAIL timing-stress swift build" >&2; exit 1; }
@@ -92,7 +92,7 @@ run_swift() {
     for i in $(seq 1 "$RUNS"); do
         local round_dir="$work/r$i"
         mkdir -p "$round_dir"
-        for s in "${scenarios[@]}"; do
+        for s in ${scenarios[@]+"${scenarios[@]}"}; do
             while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
             (
                 t="$round_dir/$s"
@@ -110,7 +110,7 @@ run_swift() {
             ) &
         done
         wait
-        for s in "${scenarios[@]}"; do
+        for s in ${scenarios[@]+"${scenarios[@]}"}; do
             if [ -e "$round_dir/$s/failed" ]; then
                 echo "FAIL timing-stress (swift) scenario=$s on run $i/$RUNS:" >&2
                 cat "$round_dir/$s/out.log" "$round_dir/$s/err.log" >&2 || true

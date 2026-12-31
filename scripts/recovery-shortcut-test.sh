@@ -3,7 +3,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 REFRESH="$ROOT/scripts/refresh-recovery-shortcut.sh"
 [ -f "$REFRESH" ] || { echo 'FAIL no installer path to refresh an existing recovery copy'; exit 1; }
 SOURCE="$ROOT/scripts/reset-network.sh"
@@ -87,3 +88,4 @@ if /bin/bash "$REFRESH" "$WORK/unrelated" "$TARGET" 2>/dev/null; then echo 'FAIL
 cmp -s "$WORK/original" "$TARGET"
 [ "$(find "$WORK/Desktop" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 1 ]
 echo 'PASS existing recovery copy refreshed; absent, foreign and linked paths preserved (temporary files only)'
+DONE=1

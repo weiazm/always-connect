@@ -6,7 +6,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 swiftc -O -parse-as-library "$ROOT/Sources/App/ApprovalPromptTracker.swift" \
     "$ROOT/core/scripts/ApprovalPromptTest.swift" -o "$WORK/test"
 "$WORK/test"
@@ -15,3 +16,4 @@ engine=$(sed -n 's/.*const CHALLENGE_WAIT_SECS: f64 = \([0-9]*\)\.0;/\1/p' "$ROO
 card=$(sed -n 's/.*static let codeLimit: TimeInterval = \([0-9]*\)$/\1/p' "$ROOT/Sources/App/ApprovalPromptTracker.swift")
 [ -n "$engine" ] && [ "$engine" = "$card" ] || { echo "FAIL the card counts $card s, the engine waits $engine s"; exit 1; }
 echo "PASS the card and the engine agree on the time to answer"
+DONE=1

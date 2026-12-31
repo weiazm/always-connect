@@ -13,7 +13,8 @@ REAL_OC=${ALWAYSCONNECT_TEST_OPENCONNECT:-$(command -v openconnect || true)}
 [ -x "$REAL_OC" ] || { echo "SKIP no openconnect on PATH"; exit 0; }
 
 W=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$W"' EXIT
+DONE=0
+trap 'rc=$?; kill $(jobs -p) 2>/dev/null || true; rm -rf "$W"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 
 openssl req -x509 -newkey rsa:2048 -keyout "$W/ca-key.pem" -out "$W/ca.pem" -days 2 -nodes -subj "/CN=Gateway Profiles CA" 2>/dev/null
 openssl req -newkey rsa:2048 -keyout "$W/key.pem" -out "$W/csr" -nodes -subj "/CN=localhost" 2>/dev/null
@@ -104,7 +105,9 @@ run_profile html-200-portal 2 --html-status 200 & pids+=("$!")
 (
     ctrl="$W/kick-ctrl"
     mkdir -p "$ctrl" "$W/kicked-unknown"
-    printf '0.2\nCustom gateway policy disconnect #9942\n' > "$ctrl/kick-reason"
+    # Give openconnect DTLS setup + kick-hook.sh enough time under CPU contention
+    # to emit AC_HOOK connect before the server sends its short-lived kick.
+    printf '1.5\nCustom gateway policy disconnect #9942\n' > "$ctrl/kick-reason"
     python3 -B "$REPO/scripts/vm-tests/mock_cstp_gateway.py" \
         --listen 127.0.0.1 --port 0 --cert "$W/cert.pem" --key "$W/key.pem" --control-dir "$ctrl" \
         > "$W/kicked-unknown.mock" 2>&1 &
@@ -155,7 +158,7 @@ WRAP
 ) & pids+=("$!")
 
 setup_failed=0
-for pid in "${pids[@]}"; do wait "$pid" || setup_failed=1; done
+for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || setup_failed=1; done
 [ "$setup_failed" -eq 0 ] || exit 1
 
 # Assertions: documented profiles.
@@ -205,4 +208,5 @@ if [ "$FAILS" -ne 0 ]; then
     done
 fi
 echo "gateway-profiles FAILS=$FAILS"
-[ "$FAILS" -eq 0 ]
+[ "$FAILS" -eq 0 ] || exit 1
+DONE=1

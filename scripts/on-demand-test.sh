@@ -3,7 +3,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 (cd "$ROOT/core" && cargo build --release --quiet)
 swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
     "$ROOT/Sources/App/OnDemand.swift" "$ROOT/Sources/App/NetworkFacts.swift" "$ROOT/Sources/App/ProxyOnlyStartup.swift" \
@@ -24,3 +25,4 @@ swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library \
 # Compile the actual system shell without executing permissions or probes.
 swiftc -target "$(uname -m)-apple-macos15.0" -parse-as-library -typecheck \
     "$ROOT/Sources/App/OnDemand.swift" "$ROOT/Sources/App/NetworkFacts.swift" "$ROOT/Sources/Shared/PhysicalConnectivity.swift"
+DONE=1

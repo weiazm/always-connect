@@ -5,7 +5,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+DONE=0
+trap 'rc=$?; rm -rf "$WORK"; [ "$DONE" = 1 ] || [ "$rc" != 0 ] || rc=1; exit "$rc"' EXIT
 (cd "$ROOT/core" && cargo build --release --quiet)
 sed 's/group\.com\.alwaysconnect\.app/com.example.alwaysconnect.persistedfilestest/g' \
     "$ROOT/Sources/Shared/Models.swift" > "$WORK/Models.swift"
@@ -23,8 +24,9 @@ swiftc -O -parse-as-library \
     "$ROOT/Sources/Helper/TestSeam.swift" \
     "$ROOT/Sources/Helper/CookieStore.swift" \
     "$ROOT/Sources/Helper/VpncScript.swift" \
-    "$WORK/Models.swift" "${SHARED[@]}" \
+    "$WORK/Models.swift" ${SHARED[@]+"${SHARED[@]}"} \
     "$ROOT/core/scripts/PersistedFilesTest.swift" \
     "$ROOT/core/target/release/libalwaysconnect_core.a" \
     -o "$WORK/test" 2>&1 | grep -v "built for newer" || true
 "$WORK/test" "$WORK/scratch"
+DONE=1
