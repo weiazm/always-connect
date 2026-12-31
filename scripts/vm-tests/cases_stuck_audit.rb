@@ -88,8 +88,8 @@ def case_own_tun_34(scratch)
   end
 end
 
-# OWN-TUN-35 (stuck-audit #4): Saving a changed username in Settings while drop protection is on
-# and App is waiting for physical network (protectedLoginRetryPending).
+# OWN-TUN-35 (stuck-audit #4a): Saving a changed username + new password in Settings while drop
+# protection is on and App is waiting for physical network (protectedLoginRetryPending).
 # On unfixed code, retry cancels itself on username mismatch while leaving the network held.
 def case_own_tun_35(scratch)
   connected_case(scratch, 'OWN-TUN-35') do |session|
@@ -118,15 +118,75 @@ def case_own_tun_35(scratch)
             "OWN-TUN-35: VNC save did not persist username vm-cstp-fixture-2 (got #{saved_user.strip.inspect})")
 
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      wait_until(35, 'OWN-TUN-35: saving new username while waiting for network stalled auto-reconnect') do
-        connected_state == 'connected' && own_tun_interface
+      begin
+        wait_until(35, 'OWN-TUN-35: saving new username+password while waiting for network stalled auto-reconnect') do
+          connected_state == 'connected' && own_tun_interface
+        end
+      rescue StandardError => err
+        st = cli_json('status') rescue {}
+        raise "#{err.message} (status_before_cleanup=#{JSON.generate(st)})"
       end
       elapsed = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2)
       own_tun_dns(session.directory, session.options)
-      { reconnected_after_account_save_seconds: elapsed, state: connected_state }
+      { saved_username: saved_user.strip, reconnected_after_account_save_seconds: elapsed, state: connected_state }
     ensure
       cli('disconnect') rescue nil
       wait_until(10, 'OWN-TUN-35: cleanup disconnect did not settle') { connected_state == 'disconnected' } rescue nil
+      protection_request(session.id, 'restore-dhcp-service', seconds: 28) rescue nil
+      cli('drop-protection', 'on') rescue nil
+    end
+  end
+end
+
+# OWN-TUN-37 (stuck-audit #4b): Changing ONLY username with blank password while waiting for network.
+# On unfixed d12fb6cf, saveCredentialsFromUI checks hasCredentials against the OLD username, skips
+# KeychainStore.save, overwrites username to one with no keychain entry, and stalls auto-reconnect.
+# Fixed code rejects the save with a password prompt, keeps the original account, and reconnects.
+def case_own_tun_37(scratch)
+  connected_case(scratch, 'OWN-TUN-37') do |session|
+    begin
+      original_user, = Open3.capture3('/usr/bin/defaults', 'read', 'group.com.alwaysconnect.app', 'username')
+      original_user = original_user.strip
+      check(!original_user.empty?, 'OWN-TUN-37: original stored username is empty')
+
+      cli('drop-protection', 'on')
+      cli('disconnect')
+      wait_until(12, 'OWN-TUN-37: initial disconnect did not settle') do
+        connected_state == 'disconnected' && !own_tun_interface
+      end
+
+      lifecycle_mark(session.id, 'settings-open-ready')
+      lifecycle_wait(session.id, 'settings-ready', 35)
+
+      VMFaults.with_fault('link-down', seconds: 25) do
+        cli('connect')
+        wait_until(8, 'OWN-TUN-37: App did not hold network while waiting for physical network') do
+          cli_json('status').dig('drop_protection', 'holding') == true
+        end
+        lifecycle_mark(session.id, 'waiting-for-network')
+        lifecycle_wait(session.id, 'account-saved', 18)
+      end
+
+      saved_user, = Open3.capture3('/usr/bin/defaults', 'read', 'group.com.alwaysconnect.app', 'username')
+      check(saved_user.strip == original_user,
+            "OWN-TUN-37: changing username with blank password overwrote stored username (#{original_user.inspect} -> #{saved_user.strip.inspect})")
+
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      begin
+        wait_until(35, 'OWN-TUN-37: rejected blank-password username edit stalled auto-reconnect with original account') do
+          connected_state == 'connected' && own_tun_interface
+        end
+      rescue StandardError => err
+        st = cli_json('status') rescue {}
+        raise "#{err.message} (status_before_cleanup=#{JSON.generate(st)})"
+      end
+      elapsed = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(2)
+      own_tun_dns(session.directory, session.options)
+      { original_username: original_user, kept_username: saved_user.strip,
+        reconnected_with_original_account_seconds: elapsed, state: connected_state }
+    ensure
+      cli('disconnect') rescue nil
+      wait_until(10, 'OWN-TUN-37: cleanup disconnect did not settle') { connected_state == 'disconnected' } rescue nil
       protection_request(session.id, 'restore-dhcp-service', seconds: 28) rescue nil
       cli('drop-protection', 'on') rescue nil
     end
@@ -175,4 +235,4 @@ def case_own_tun_36(scratch)
   end
 end
 
-public :case_own_tun_33, :case_own_tun_34, :case_own_tun_35, :case_own_tun_36
+public :case_own_tun_33, :case_own_tun_34, :case_own_tun_35, :case_own_tun_36, :case_own_tun_37

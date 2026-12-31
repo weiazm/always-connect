@@ -24,7 +24,7 @@ from ui_settings_cases import SettingsUI
 
 TUNNEL_CASES = frozenset({
     "EGR-19", "EGR-32", "OWN-TUN-32",
-    "OWN-TUN-33", "OWN-TUN-34", "OWN-TUN-35", "OWN-TUN-36",
+    "OWN-TUN-33", "OWN-TUN-34", "OWN-TUN-35", "OWN-TUN-36", "OWN-TUN-37",
     "SLP-03", "ADD-02",
 })
 
@@ -112,15 +112,14 @@ def case_own_tun_34(guest, output):
     return connected_cases._run(guest, output, "OWN-TUN-34", timeout=220)
 
 
-def case_own_tun_35(guest, output):
-    """stuck-audit #4: Save modified username in Settings while drop protection is on and waiting for network."""
+def _run_account_save_while_waiting(guest, output, case_id, *, with_password):
     host = _host()
 
     def watch(guest, output):
         try:
             # Step 1 (SSH up): open Settings -> 账号 and cache VNC coordinates before link-down cuts SSH.
             open_ready = output / "settings-open-ready"
-            host.wait_for_guest_case(guest, "OWN-TUN-35", output / "exit-code", ready=open_ready, timeout=120)
+            host.wait_for_guest_case(guest, case_id, output / "exit-code", ready=open_ready, timeout=120)
             _require(open_ready.is_file(), "Guest exited before settings-open-ready")
             ui = SettingsUI(guest, output)
             ui.settings("账号")
@@ -147,9 +146,9 @@ def case_own_tun_35(guest, output):
             (output / "settings-ready").touch()
 
             # Step 2 (during link-down, SSH down): drive Settings strictly over VNC (no SSH).
-            # Button("保存") carries .keyboardShortcut(.defaultAction), so <return> commits the form.
+            # Button("保存") carries .keyboardShortcut(.defaultAction), so <enter> commits the form.
             wait_ready = output / "waiting-for-network"
-            host.wait_for_guest_case(guest, "OWN-TUN-35", output / "exit-code", ready=wait_ready, timeout=60)
+            host.wait_for_guest_case(guest, case_id, output / "exit-code", ready=wait_ready, timeout=60)
             _require(wait_ready.is_file(), "Guest exited before waiting-for-network")
             connection, secret = guest.console()
             with connection:
@@ -158,20 +157,32 @@ def case_own_tun_35(guest, output):
                     screen.click(*user_pt)
                     time.sleep(0.07)
                 time.sleep(0.3)
-                screen.macro("vm-cstp-fixture-2")
-                time.sleep(0.25)
-                for _ in range(3):
+                if with_password:
+                    screen.macro("vm-cstp-fixture-2")
+                    time.sleep(0.25)
+                    # Single click into empty SecureField (matches SettingsUI.field replace=False).
                     screen.click(*pass_pt)
-                    time.sleep(0.07)
-                time.sleep(0.3)
-                screen.macro("vm-cstp-pass-2<enter>")
-                time.sleep(0.8)
+                    time.sleep(0.3)
+                    screen.macro("vm-cstp-pass-2<enter>")
+                else:
+                    screen.macro("vm-cstp-fixture-2<enter>")
+                time.sleep(1.0)
             (output / "account-saved").touch()
         except Exception as err:
             (output / "orchestration-failed").write_text(str(err), encoding="utf-8")
             raise
 
-    return connected_cases._run(guest, output, "OWN-TUN-35", link_fault=True, during=watch, timeout=260)
+    return connected_cases._run(guest, output, case_id, link_fault=True, during=watch, timeout=260)
+
+
+def case_own_tun_35(guest, output):
+    """stuck-audit #4a: Save modified username + new password in Settings while waiting for network."""
+    return _run_account_save_while_waiting(guest, output, "OWN-TUN-35", with_password=True)
+
+
+def case_own_tun_37(guest, output):
+    """stuck-audit #4b: Change ONLY username with blank password while waiting for network."""
+    return _run_account_save_while_waiting(guest, output, "OWN-TUN-37", with_password=False)
 
 
 def case_own_tun_36(guest, output):

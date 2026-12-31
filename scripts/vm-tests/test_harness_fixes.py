@@ -551,7 +551,7 @@ puts JSON.generate(cases)
         obs_start = obs_src.index("when 'restore-dhcp-service'")
         obs_end = obs_src.index("rescue StandardError", obs_start)
         obs_body = obs_src[obs_start:obs_end]
-        self.assertIn("target_route = route || (%w[OFF-01 CHAOS-01 OWN-TUN-35].include?(case_id) ? network : nil)", obs_body)
+        self.assertIn("target_route = route || (%w[OFF-01 CHAOS-01 OWN-TUN-35 OWN-TUN-37].include?(case_id) ? network : nil)", obs_body)
 
         q_src = (Path(__file__).parent / "cases_quality.rb").read_text()
         q_start = q_src.index("def case_egr_16(")
