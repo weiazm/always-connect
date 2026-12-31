@@ -34,6 +34,8 @@ extension HelperClient {
                 }
             } else if protectsDrops || networkHeld {
                 loginProtectionNotice = "服务器已切换，本次登录已取消。请先恢复直连。"
+            } else {
+                _ = connectWithStoredCredentials()  // nothing is held: wait for the new server instead (§173)
             }
             return
         }
@@ -137,6 +139,14 @@ extension HelperClient {
         RelayLog.write("login: step failed: " + reason)
         Observability.record(.loginPreparationFailed, kind)
         watchLogin("failed")
+        // The watch covers a login that holds the network. With protection
+        // off, a session being recovered keeps trying too (§173).
+        if !protectsDrops, state == .reconnecting, kind != .credentialUnavailable, loginIntentActive,
+           !preparingEngine, !gatewayTrustFailed, onDemand.permitsConnection(), let username = ProfileStore.loadUsername(),
+           let delay = protectedLoginRetry.wait(for: .service, start: .automatic) {
+            scheduleProtectedLoginRetry(after: delay, session: sessions.start(), server: ProfileStore.loadProfile().server,
+                                        username: username, start: .automatic, allowLookup: false, requireDropProtection: false)
+        }
     }
 
     /// F-09: apply saved password, Group, username or certificate changes to
@@ -243,46 +253,6 @@ extension HelperClient {
         }
     }
 
-    /// 断线保护 for the own connection (DESIGN.md §26.19): sent before
-    /// every own connection and on every change. Only to a service
-    /// with this App's code: an unknown method drops the whole XPC
-    /// connection (§26.14).
-    func pushDropProtection(completion: (() -> Void)? = nil) {
-        let on = ProfileStore.loadAppSettings().isDropProtectionOn
-        guard !HelperInstaller.installedHelperOutdated else {
-            helperIgnoresDropSetting = !on
-            completion?()
-            return
-        }
-        ask({ $0.setDropProtection(on, withReply: $1) }) { answer in
-            // Only an outdated helper ignores drop protection; a 3 s timeout on a
-            // matching helper is transient and must not lock the UI into the
-            // outdated-helper warning (DESIGN §155).
-            self.helperIgnoresDropSetting = false
-            if answer == nil { self.refreshHeld() }
-            completion?()
-        }
-    }
-
-    /// The switch changed: the reminder and the status line follow it.
-    private func refreshAfterDropSetting() {
-        refreshHeld()
-        updateHoldReminder()
-        objectWillChange.send()
-    }
-
-    func updateHoldReminder() {
-        let paused = (state == .reconnecting || state == .disconnected) && networkHeld
-        if !paused {
-            holdReminder?.invalidate()
-            holdReminder = nil
-        } else if holdReminder == nil {
-            holdReminder = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in
-                Notifier.shared.remindHeld()
-            }
-        }
-    }
-
     func disconnectByUser() {
         restartSessionGeneration &+= 1
         cancelProtectedLoginRetry()
@@ -372,28 +342,6 @@ extension HelperClient {
         let current = relay
         relay = nil
         return current
-    }
-
-    /// The panel or the General page flipped drop protection: apply it
-    /// to the live session at once by telling the background service
-    /// (§26.19).
-    func dropProtectionChanged() {
-        if AppRole.isSettings { SettingsLink.shared.send("dropProtectionChanged"); return }
-        resetGatewayPreparation()
-        updateEgressMonitoring()
-        syncPreProtectionNotice()
-        if !ProfileStore.loadAppSettings().isDropProtectionOn {
-            if pendingProtectedStart != nil || protectedLoginRetryPending { disconnect() }
-            rejectedLoginHeld = false
-            loginProtectionNotice = nil
-            if state == .disconnected { loginIntentActive = false }
-        } else if state != .connected, loginIntentActive || state != .disconnected {
-            // A previously unprotected login cannot keep running on an unverified path.
-            // Applying the login barrier precedes the engine's next authentication.
-            _ = connectWithStoredCredentials()
-            return
-        }
-        pushDropProtection { [weak self] in self?.refreshAfterDropSetting() }
     }
 
     /// Quit = VPN off and the plain direct network (DESIGN.md §21.5):
@@ -761,9 +709,14 @@ extension HelperClient {
             guard self.loginIntentActive, (self.state == .disconnected || self.state == .reconnecting),
                   !self.preparingEngine, self.pendingProtectedStart == nil, self.sessions.isCurrent(session),
                   !self.endingApp, !self.resettingNetwork, (!requireDropProtection || self.protectsDrops),
-                  !self.gatewayTrustFailed, self.onDemand.permitsConnection(),
-                  ProfileStore.loadProfile().server == server, ProfileStore.loadUsername() == username else {
+                  !self.gatewayTrustFailed, self.onDemand.permitsConnection() else {
                 self.cancelProtectedLoginRetry(); return
+            }
+            guard ProfileStore.loadProfile().server == server, ProfileStore.loadUsername() == username else {
+                // Another account or server was saved while this one waited: log in with that (§173).
+                self.cancelProtectedLoginRetry()
+                _ = self.startStoredConnection(allowLookup: allowLookup, start: start)
+                return
             }
             let ready = !self.protectedLoginRetry.waitingForNetwork || PhysicalNetwork.current() != nil
             switch self.protectedLoginRetry.timerFired(physicalReady: ready) {

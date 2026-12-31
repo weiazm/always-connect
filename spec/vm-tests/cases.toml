@@ -9186,6 +9186,29 @@ refs = ["DESIGN §一百六十九"]
 notes = "2026-12-31 对账时读代码发现：起线程失败被忽略，放行计时永远不走。没有在真实环境里碰到过。"
 
 [[case]]
+id = "DROP-25"
+feature = "drop-protection"
+type = "regression"
+priority = "P1"
+method = "mock"
+group = "host-mock"
+isolation = "shared"
+cuts_network = false
+requires = []
+entry = "mock:scripts/on-demand-test.sh"
+timeout_sec = 240
+title = "后台服务重启后等网络时关掉断线保护：放开直连并继续重连（模拟）"
+run = ["scripts/on-demand-test.sh", "scripts/round2-app-fixes-test.sh"]
+expect = [
+  "关掉保护立即放开网络，状态仍是正在重连，网络就绪后只登录一次，不再封网，也不给后台服务发断开",
+  "后台服务当时没应答时再告诉它一次，放开后继续登录；第一次登录还在等时同样继续",
+  "密码被拒、证书被拒、用户断开时不续连；关了又开时按有保护的方式登录",
+  "保护关着重连时准备步骤失败会继续试；等待期间换服务器或用户名时用新的继续",
+]
+refs = ["DESIGN §一百七十三"]
+notes = "CHAOS-01 seed=20270203 两次都在第 7 步停在未连接：第 5 步重启后台服务，网络未就绪时关掉断线保护，App 断开后不再重连，也没有提示。"
+
+[[case]]
 id = "SVC-25"
 feature = "background-service"
 type = "regression"

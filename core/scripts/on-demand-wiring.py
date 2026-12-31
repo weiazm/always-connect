@@ -41,6 +41,7 @@ methods = [
     'func watchLogin(', 'var loginAwaitsEngine:', 'func loginStepFailed(',
     'static func ownLoginError(', 'func clearOwnLoginError(', 'private func updateOwnLoginError(',
     'func refreshStatus()', 'func refreshHeld()', 'func resumeOwnSessionIfOrphaned(',
+    'func dropProtectionChanged()', 'private func continueWithoutProtection()',
     'func updateNetworkHeld(for', 'func applyCredentialsToRunningSession(',
 ]
 body = '\n'.join(block(source, marker) for marker in methods)
@@ -123,7 +124,8 @@ enum ProfileStore {
         lastUpdatingEgress = updatingEgress
     }
     static func loadProfile() -> Profile { profile }
-    static func loadUsername() -> String? { "fixture-user" }
+    static var username: String? = "fixture-user"
+    static func loadUsername() -> String? { username }
 }
 enum HelperInstaller { static var installedHelperMatchesBundle = true }
 struct Tracker { func noteUserStop() {} }
@@ -380,6 +382,19 @@ final class Client {
         ProfileStore.settings = Settings(onDemandEnabled: true, onDemandRules: [rule])
     }
     func resetConnection() {}
+    func updateEgressMonitoring() {}
+    func syncPreProtectionNotice() {}
+    func refreshAfterDropSetting() { refreshHeld() }
+    /// The service lets go of the network when protection goes off; silent = no answer.
+    func pushDropProtection(completion: (() -> Void)? = nil) {
+        dropPushes.append(protectsDrops)
+        if rpcSilent { completion?(); return }
+        proxy.enqueue {
+            if !self.protectsDrops { self.proxy.held = false }
+            completion?()
+        }
+    }
+    var dropPushes: [Bool] = []
     func updateHoldReminder() {}
     func ensureConnection(onError: (() -> Void)? = nil, _ body: (Proxy) -> Void) { body(proxy) }
     func takeRelay() -> Relay? { let current = relay; relay = nil; return current }
@@ -1502,6 +1517,161 @@ final class ViewLifecycle {
         _ = overlapProtected.connectWithStoredCredentials(manual: true)
         check(overlapProtected.starts == 2 && overlapProtected.proxy.opens == 2,
               "§160: immediate reconnect after disconnect starts cleanly (starts=\(overlapProtected.starts))")
+
+        // §173: the service restarts under a live session, the network is not
+        // back yet, and the user turns drop protection off (CHAOS-01 seed 20270203).
+        func setProtection(_ client: Client, _ on: Bool) {
+            ProfileStore.settings.isDropProtectionOn = on
+            client.dropProtectionChanged()
+        }
+        /// Answers the App's question whether the network is held, as the service would.
+        func answerHeld(_ client: Client, silent: Bool = false) {
+            while !client.holdReplies.isEmpty { client.holdReplies.removeFirst()(silent ? nil : client.proxy.held) }
+        }
+        func recovering() -> Client {
+            DispatchQueue.main.timers = []
+            ProfileStore.settings = Settings(onDemandEnabled: false, onDemandRules: [])
+            ProfileStore.profile = Profile()
+            ProfileStore.username = "fixture-user"
+            PhysicalNetwork.available = false
+            let client = Client()
+            ProfileStore.settings.onDemandEnabled = false
+            client.onDemand.configure(enabled: false, rules: [])
+            client.exerciseCommonLogin = true
+            client.state = .connected
+            client.awaitingRestartRecovery = true
+            client.proxy.code = Client.State.disconnected.rawValue
+            client.scheduleRestartRecovery(wasActive: true)
+            DispatchQueue.main.pass(2)
+            check(client.state == .reconnecting && client.protectedLoginRetryPending && client.proxy.held && client.starts == 0,
+                  "§173: after a service restart the login waits for the network, held")
+            return client
+        }
+        for networkBack in [true, false] {
+            let client = recovering()
+            PhysicalNetwork.available = networkBack
+            setProtection(client, false)
+            check(client.dropPushes == [false] && !client.proxy.held, "§173: turning protection off opens the network at once")
+            answerHeld(client)
+            if !networkBack {
+                check(client.state == .reconnecting && client.protectedLoginRetryPending && client.starts == 0,
+                      "§173: without a network it keeps waiting")
+                PhysicalNetwork.available = true
+                client.protectedLoginPathChanged()
+            }
+            check(client.state == .reconnecting && client.loginIntentActive && client.starts == 1,
+                  "§173: it goes on reconnecting (network back first: \(networkBack), starts=\(client.starts))")
+            DispatchQueue.main.pass(60)
+            check(client.starts == 1 && !client.proxy.held && client.proxy.opens == 1 && client.loginProtectionNotice == nil
+                  && !client.proxy.calls.contains("disconnect"),
+                  "§173: one login, never held again, and the service keeps the session (no second phone request)")
+        }
+        // The service is still restarting: it does not answer yet.
+        let absent = recovering()
+        PhysicalNetwork.available = true
+        absent.rpcSilent = true
+        setProtection(absent, false)
+        answerHeld(absent, silent: true)
+        check(absent.starts == 0 && absent.protectedLoginRetryPending && absent.proxy.held, "§173: no answer yet: still waiting")
+        absent.rpcSilent = false
+        DispatchQueue.main.pass(4)
+        check(!absent.proxy.held && absent.dropPushes == [false, false], "§173: the service is told again and lets go")
+        answerHeld(absent)
+        // The missed answer made the App read the state again: "disconnected", so this
+        // goes the way of a first login and looks at the gateway before it signs in.
+        absent.loginPreparation.phase = .ready
+        absent.loginPreparation.done?()
+        check(absent.starts == 1 && !absent.proxy.held && !absent.proxy.calls.contains("disconnect"), "§173: then it reconnects")
+        // The first login, started by the user, waiting for the service or for its hold.
+        for asked in [true, false] {
+            DispatchQueue.main.timers = []
+            ProfileStore.settings = Settings(onDemandEnabled: false, onDemandRules: [])
+            PhysicalNetwork.available = true
+            let first = Client()
+            ProfileStore.settings.onDemandEnabled = false
+            first.onDemand.configure(enabled: false, rules: [])
+            first.exerciseCommonLogin = true
+            if asked { first.rpcSilent = true } else { first.proxy.blocked = true }
+            _ = first.connectWithStoredCredentials(manual: true)
+            check(first.protectedLoginRetryPending == asked && (first.pendingProtectedStart != nil) == !asked, "§173: the first login waits")
+            first.rpcSilent = false
+            setProtection(first, false)
+            check(first.protectedLoginRetryPending && first.loginIntentActive, "§173: it still counts as connecting")
+            first.proxy.blocked = false
+            first.proxy.drain()
+            answerHeld(first)      // after letting go
+            answerHeld(first)      // before the direct login
+            first.loginPreparation.phase = .ready
+            first.loginPreparation.done?()
+            check(first.starts == 1 && !first.proxy.held && first.state == .disconnected && !first.proxy.calls.contains("disconnect"),
+                  "§173: the first login goes on without protection (starts=\(first.starts))")
+        }
+        // What must not go on.
+        let refused = recovering()
+        PhysicalNetwork.available = true
+        refused.onDemand.credentialsRefused()
+        setProtection(refused, false)
+        answerHeld(refused)
+        DispatchQueue.main.pass(60)
+        check(refused.starts == 0 && !refused.loginIntentActive && !refused.proxy.held && !refused.protectedLoginRetryPending,
+              "§173: a refused password is not tried again")
+        let untrusted = recovering()
+        PhysicalNetwork.available = true
+        untrusted.gatewayTrustFailed = true
+        setProtection(untrusted, false)
+        answerHeld(untrusted)
+        DispatchQueue.main.pass(60)
+        check(untrusted.starts == 0 && !untrusted.loginIntentActive && !untrusted.proxy.held, "§173: nor after a rejected certificate")
+        for stopFirst in [true, false] {
+            let stopped = recovering()
+            PhysicalNetwork.available = true
+            if stopFirst { stopped.disconnect() }
+            stopped.proxy.blocked = !stopFirst
+            setProtection(stopped, false)
+            if !stopFirst { stopped.disconnect() }  // before the service answered
+            stopped.proxy.blocked = false
+            stopped.proxy.drain()
+            answerHeld(stopped)
+            DispatchQueue.main.pass(60)
+            check(stopped.starts == 0 && !stopped.loginIntentActive && !stopped.proxy.held && !stopped.protectedLoginRetryPending,
+                  "§173: a disconnect wins, \(stopFirst ? "before" : "right after") turning protection off")
+        }
+        // Off and on again before the service answered, and while waiting for the network.
+        for waitsForNetwork in [false, true] {
+            let toggled = recovering()
+            PhysicalNetwork.available = !waitsForNetwork
+            toggled.proxy.blocked = !waitsForNetwork
+            setProtection(toggled, false)
+            if waitsForNetwork { answerHeld(toggled) }
+            setProtection(toggled, true)
+            toggled.proxy.blocked = false
+            toggled.proxy.drain()
+            answerHeld(toggled)
+            check(waitsForNetwork ? toggled.proxy.held && toggled.starts == 0 : toggled.starts == 1 && toggled.networkHeld,
+                  "§173: turned on again, the login is protected at once (waits for the network: \(waitsForNetwork))")
+        }
+        // The relay cannot be prepared yet (no DNS): a recovering session tries again.
+        let noDNS = recovering()
+        PhysicalNetwork.available = true
+        setProtection(noDNS, false)
+        answerHeld(noDNS)
+        for round in 2...4 {
+            noDNS.loginStepFailed("解析不到网关地址，请检查网络", kind: .relayUnavailable)
+            check(noDNS.protectedLoginRetryPending, "§173: a failed step is tried again")
+            DispatchQueue.main.pass(30)
+            check(noDNS.starts == round && !noDNS.proxy.held, "§173: retry \(round - 1) starts one login")
+        }
+        noDNS.loginStepFailed("未能读取钥匙串中的登录密码", kind: .credentialUnavailable)
+        check(!noDNS.protectedLoginRetryPending, "§173: a password that cannot be read is not retried")
+        // Another account saved while waiting.
+        let renamed = recovering()
+        ProfileStore.username = "another-user"
+        PhysicalNetwork.available = true
+        renamed.protectedLoginPathChanged()
+        check(renamed.starts == 1 && renamed.networkHeld, "§173: another account saved while waiting is used, not dropped")
+        ProfileStore.username = "fixture-user"
+        ProfileStore.settings.isDropProtectionOn = true
+        PhysicalNetwork.available = true
 
         print("\(count) production I/O wiring assertions passed")
     }

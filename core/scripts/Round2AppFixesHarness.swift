@@ -122,6 +122,16 @@ struct Round2AppFixesHarness {
             check(cRetry.disconnectCalls.isEmpty, "Low-1: retry-pending hold stays fail-closed (no automatic disconnect)")
             check(cRetry.loginProtectionNotice?.contains("请先恢复直连") == true,
                   "Low-1: retry-pending switchServer prompts user to restore direct")
+
+            // §173: with protection off nothing is held; the wait moves to the new server.
+            let cDirect = resetEnv()
+            ProfileStore.settings.isDropProtectionOn = false
+            cDirect.state = .disconnected
+            cDirect.loginIntentActive = true
+            cDirect.protectedLoginRetryPending = true
+            cDirect.switchServer(to: "vpn-b.example")
+            check(cDirect.connectCalls == [false] && cDirect.disconnectCalls.isEmpty && cDirect.loginProtectionNotice == nil,
+                  "§173: switching the server of an unprotected waiting login keeps connecting (calls=\(cDirect.connectCalls))")
         }
 
         // 4. Low-5: saveEgress failure while Helper is outdated explicitly instructs updating Helper.
