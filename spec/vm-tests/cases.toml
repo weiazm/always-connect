@@ -10365,6 +10365,33 @@ expect = [
 refs = ["DESIGN §147.1"]
 
 [[case]]
+id = "PRX-41"
+feature = "split-proxy"
+type = "regression"
+priority = "P1"
+tier = "release"
+method = "vm"
+group = "own-tunnel"
+harness = "batch"
+entry = "py:no_real_mac_cases:case_prx_41"
+isolation = "shared"
+cuts_network = true
+requires = ["own_cstp", "guarded_run"]
+timeout_sec = 240
+title = "已连 VPN、断线保护开着时打开分流代理，第一条连接马上能通"
+steps = [
+  "连接模拟 CSTP 网关并开启断线保护，代理先关着",
+  "连续 5 轮：打开分流代理，同时不停直接问本机 DNS 转发",
+  "代理网站一拿到代理用的地址，立刻发起一条 HTTPS 连接，限时 2 秒",
+]
+expect = [
+  "5 轮的第一条连接都在 2 秒内经代理打开",
+  "全程断线保护保持开启",
+]
+refs = ["DESIGN §178"]
+notes = "2026-12-31 随机演练 CHAOS-01 seed=20270101、20270103 第 1 步：打开代理后第一条连接卡满 7 秒。本机用例 core/src/split_proxy/redirect.rs 的 tests 覆盖应答顺序。"
+
+[[case]]
 id = "EGR-32"
 feature = "egress"
 type = "regression"

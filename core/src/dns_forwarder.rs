@@ -420,7 +420,7 @@ impl Inner {
             }
             self.self_probe.note_ordinary_query();
         }
-        let resolve = || self.resolve_in_session(query, Some(session));
+        let resolve = || self.once_routed(self.resolve_in_session(query, Some(session)), session);
         match question(query) {
             Some(q) if q.qtype == TYPE_A => self.unanswered.watch(&trim_dots(&q.name), resolve, |answer| {
                 if !answer_succeeded(answer.as_deref()) { return Outcome::Unanswered; }
@@ -429,6 +429,17 @@ impl Inner {
             }),
             _ => resolve(),
         }
+    }
+
+    /// Our address for a proxied name leaves only when the routes behind it
+    /// are in place (DESIGN §178). Nothing is locked while it waits.
+    fn once_routed(&self, answer: Option<Vec<u8>>, session: &std::sync::atomic::AtomicBool) -> Option<Vec<u8>> {
+        let ours = answer.as_deref().is_some_and(|answer| ipv4_answers(answer).into_iter().any(crate::split_proxy::is_fake));
+        if !ours { return answer; }
+        let proxy = self.proxy.read().unwrap().clone()?;
+        let routed = proxy.wait_until_routed() && session.load(Ordering::Acquire)
+            && self.proxy.read().unwrap().as_ref().is_some_and(|now| Arc::ptr_eq(now, &proxy));
+        answer.filter(|_| routed)
     }
 
     pub(crate) fn system_dns_bypassed(&self) -> bool {

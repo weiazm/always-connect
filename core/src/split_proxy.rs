@@ -39,6 +39,7 @@ pub mod managed;
 pub(crate) mod owner;
 mod probe;
 mod protocol;
+mod readiness;
 pub mod redirect;
 mod relay;
 mod reroute_eval;
@@ -382,6 +383,8 @@ pub struct Routing {
     /// Harnesses whose stand-in proxies share the test's own process.
     same_process_proxies: std::sync::atomic::AtomicBool,
     pool: Mutex<Pool>,
+    /// Answers wait here while the routes that carry them are installed.
+    readiness: readiness::Readiness,
     notice: Mutex<Option<(Instant, String)>>,
     logged: Mutex<HashMap<String, Instant>>,
     connections: AtomicU64,

@@ -25,7 +25,7 @@ from ui_settings_cases import SettingsUI
 TUNNEL_CASES = frozenset({
     "EGR-19", "EGR-32", "OWN-TUN-32",
     "OWN-TUN-33", "OWN-TUN-34", "OWN-TUN-35", "OWN-TUN-36", "OWN-TUN-37",
-    "SLP-03", "ADD-02",
+    "SLP-03", "ADD-02", "PRX-41",
 })
 
 
@@ -77,6 +77,10 @@ def _cancel_admin_prompt(guest, output, *, delay_before_cancel=0.0):
 
 def case_add_02(guest, output):
     return connected_cases._run(guest, output, "ADD-02")
+
+
+def case_prx_41(guest, output):
+    return connected_cases._run(guest, output, "PRX-41")
 
 
 def case_egr_32(guest, output):
