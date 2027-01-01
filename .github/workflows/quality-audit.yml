@@ -65,7 +65,7 @@ jobs:
           exit "$rc"
       - name: Upload Rust TSan log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rust-tsan-report
           path: rust-tsan.log
@@ -86,7 +86,7 @@ jobs:
           exit "$rc"
       - name: Upload Swift TSan log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: swift-tsan-report
           path: swift-tsan.log
@@ -143,7 +143,7 @@ jobs:
           PY
       - name: Upload coverage artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rust-coverage-report
           path: |
@@ -297,7 +297,7 @@ jobs:
           fi
       - name: Upload mutation results for ${{ matrix.module }} (${{ matrix.shard }})
         if: ${{ always() && (inputs.mutants_module == 'all' || contains(format(',{0},', inputs.mutants_module), format(',{0},', matrix.module))) }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mutants-${{ matrix.module }}-${{ matrix.shard_id }}
           path: core/mutants.out
